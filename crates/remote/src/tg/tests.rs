@@ -42,6 +42,18 @@ fn user_json(id: i64, first_name: &str, username: &str, is_premium: bool) -> Val
     })
 }
 
+/// A drive already signed in (`AuthState::Ready`), as every online operation needs.
+fn signed_in_drive(mock: &Arc<MockTdJson>, account_dir: &Path) -> TelegramDrive {
+    let drive = test_drive(mock, account_dir);
+    mock.push_update(json!({
+        "@type": "updateAuthorizationState",
+        "authorization_state": { "@type": "authorizationStateReady" }
+    }));
+    mock.push_response("getMe", user_json(1, "Test", "test", false));
+    assert_eq!(drive.poll_auth_state(0.01).unwrap(), AuthState::Ready);
+    drive
+}
+
 #[test]
 fn auth_phone_otp_2fa_and_premium_size_limits() {
     let tmp = tempfile::tempdir().unwrap();
@@ -270,7 +282,7 @@ fn sync_creates_drive_channel_and_second_device_hydrates_from_pinned_manifest() 
 
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());
-    let drive = test_drive(&mock, &tmp.path().join("acct_hydrate"));
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_hydrate"));
 
     // No existing channel in getChats -> auto-creates private ARC Drive channel.
     mock.push_response("getChats", json!({ "@type": "chats", "chat_ids": [] }));
@@ -333,7 +345,7 @@ fn sync_falls_back_to_caption_recovery_and_inbox_when_pin_missing_or_corrupt() {
 
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());
-    let drive = test_drive(&mock, &tmp.path().join("acct_recover"));
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_recover"));
 
     // Existing Drive Channel discovered via [arc-drive:v1] signature.
     mock.push_response(
@@ -407,7 +419,7 @@ fn flush_manifest_compare_and_merges_remote_revision_and_retries_flood_wait() {
 
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());
-    let drive = test_drive(&mock, &tmp.path().join("acct_merge_flood"));
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_merge_flood"));
 
     // Seed initial channel + revision 1.
     mock.push_response("getChats", json!({ "@type": "chats", "chat_ids": [] }));
@@ -497,7 +509,7 @@ fn reconcile_missing_message_cleans_local_entry_without_telegram_delete() {
 
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());
-    let drive = test_drive(&mock, &tmp.path().join("acct_reconcile"));
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_reconcile"));
     drive.set_online(false);
 
     drive
@@ -530,7 +542,12 @@ fn reconcile_missing_message_cleans_local_entry_without_telegram_delete() {
     );
 
     // Must not have called deleteMessages on Telegram.
-    assert!(mock.sent_requests().is_empty());
+    assert!(
+        !mock
+            .sent_requests()
+            .iter()
+            .any(|(_, req)| req["@type"] == "deleteMessages")
+    );
 
     drive
         .with_store(|store| {
@@ -556,7 +573,7 @@ fn upload_dedup_collision_policies_and_lossless_caption_metadata() {
 
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());
-    let drive = test_drive(&mock, &tmp.path().join("acct_upload_dedup"));
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_upload_dedup"));
     seed_ready_channel(&mock, &drive, -100111);
 
     let file_a = tmp.path().join("photo.png");
@@ -697,7 +714,7 @@ fn recorded_delete_ids(mock: &MockTdJson) -> Vec<Vec<i64>> {
 fn trash_soft_delete_restore_empty_trash_and_live_edit_enforce_refcount() {
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());
-    let drive = test_drive(&mock, &tmp.path().join("acct_refcount"));
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_refcount"));
     seed_ready_channel(&mock, &drive, -100222);
 
     let orig = tmp.path().join("doc.txt");
@@ -798,7 +815,7 @@ fn offline_browse_search_cache_online_mutations_retry_backoff_and_deleted_msg_er
 
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());
-    let drive = test_drive(&mock, &tmp.path().join("acct_offline"));
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_offline"));
     seed_ready_channel(&mock, &drive, -100333);
 
     let src = tmp.path().join("notes.txt");
@@ -1027,7 +1044,7 @@ fn e2e_setup_device_a(
 
 fn e2e_verify_device_b(acct_b: &Path, manifest_json: &str, doc_caption: &str) {
     let mock_b = Arc::new(MockTdJson::new());
-    let drive_b = test_drive(&mock_b, acct_b);
+    let drive_b = signed_in_drive(&mock_b, acct_b);
     mock_b.push_response(
         "getChats",
         json!({ "@type": "chats", "chat_ids": [-100888] }),
@@ -1202,7 +1219,7 @@ fn large_document_manifest_is_tagged_and_never_leaks_into_inbox_or_recovery() {
 
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());
-    let drive = test_drive(&mock, &tmp.path().join("acct_doc_manifest"));
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_doc_manifest"));
     seed_ready_channel(&mock, &drive, -100999);
 
     // Seed enough entries so serialized Manifest JSON exceeds Telegram's 4096-char text limit.
@@ -1295,7 +1312,7 @@ fn offline_upload_stream_cleans_up_staged_file_after_queue_completion() {
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());
     let acct_dir = tmp.path().join("acct_staging_cleanup");
-    let drive = test_drive(&mock, &acct_dir);
+    let drive = signed_in_drive(&mock, &acct_dir);
     seed_ready_channel(&mock, &drive, -100666);
 
     // Go offline and call upload_stream -> stages file under <account_dir>/staging/.

@@ -35,6 +35,35 @@ fn git_commit() -> String {
         .map_or_default(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// Copies a vendored Windows `tdjson.dll` (when present under `third_party/tdlib/win32-x64/`)
+/// into Cargo's active profile target directory (`target/<profile>/tdjson.dll`) so `cargo run`
+/// and packaged builds find TDLib beside `arke.exe` automatically without manual setup.
+fn stage_windows_tdjson(manifest: &Path) {
+    let vendor_dll = manifest.join("../../third_party/tdlib/win32-x64/tdjson.dll");
+    if !vendor_dll.is_file() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", vendor_dll.display());
+    let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        return;
+    };
+    let Some(profile_dir) = Path::new(&out_dir)
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(Path::parent)
+    else {
+        return;
+    };
+    let dest = profile_dir.join("tdjson.dll");
+    let same_size = std::fs::metadata(&vendor_dll)
+        .ok()
+        .zip(std::fs::metadata(&dest).ok())
+        .is_some_and(|(a, b)| a.len() == b.len());
+    if !same_size {
+        let _ = std::fs::copy(&vendor_dll, &dest);
+    }
+}
+
 /// What's new in an RC or nightly build: its changes aren't in the changelogs yet, so the
 /// pending changesets go into `OUT_DIR/pending_changesets.txt` (separated by a U+001E line) for
 /// `whats_new.rs`. Stable and dev builds get an empty file.
@@ -339,6 +368,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    stage_windows_tdjson(&manifest);
     // File versions are four numbers only: 0.2.0-rc.1 -> 0,2,0,0
     let numbers: Vec<u32> = version
         .split(['-', '+'])

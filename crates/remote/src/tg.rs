@@ -516,6 +516,17 @@ impl TelegramDrive {
         Ok(())
     }
 
+    /// Like [`Self::require_online`], and the account must also be signed in (`AuthState::Ready`):
+    /// before that TDLib rejects every request (`setTdlibParameters` first) and local metadata
+    /// must not be edited as if it belonged to a signed-in drive.
+    pub(crate) fn require_ready(&self) -> RemoteResult<()> {
+        self.require_online()?;
+        if self.auth_state() != AuthState::Ready {
+            return Err(RemoteError::NeedsLogin);
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_store<T>(
         &self,
         f: impl FnOnce(&DriveStore) -> RemoteResult<T>,

@@ -190,7 +190,7 @@ impl TelegramDrive {
 
     /// Deterministic timestamp variant of [`Self::mkdir`] for testing.
     pub fn mkdir_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<()> {
-        self.require_online()?;
+        self.require_ready()?;
         let canonical = normalize_non_root_path(drive_path)?;
         reject_virtual_trash_path(&canonical)?;
         self.with_store(|store| {
@@ -208,7 +208,7 @@ impl TelegramDrive {
 
     /// Deterministic timestamp variant of [`Self::rename`] for testing.
     pub fn rename_at(&self, from_path: &str, to_path: &str, now_ms: i64) -> RemoteResult<()> {
-        self.require_online()?;
+        self.require_ready()?;
         let from = normalize_non_root_path(from_path)?;
         let to = normalize_non_root_path(to_path)?;
         reject_virtual_trash_path(&from)?;
@@ -230,7 +230,7 @@ impl TelegramDrive {
 
     /// Deterministic timestamp variant of [`Self::move_to_trash`] for testing.
     pub fn move_to_trash_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<Vec<TrashEntry>> {
-        self.require_online()?;
+        self.require_ready()?;
         let canonical = normalize_non_root_path(drive_path)?;
         reject_virtual_trash_path(&canonical)?;
         let trashed =
@@ -256,7 +256,7 @@ impl TelegramDrive {
         target_path_override: Option<&str>,
         now_ms: i64,
     ) -> RemoteResult<DriveNode> {
-        self.require_online()?;
+        self.require_ready()?;
         if let Some(override_path) = target_path_override {
             let norm = normalize_non_root_path(override_path)?;
             reject_virtual_trash_path(&norm)?;
@@ -282,7 +282,7 @@ impl TelegramDrive {
         trash_id: &str,
         now_ms: i64,
     ) -> RemoteResult<Vec<i64>> {
-        self.require_online()?;
+        self.require_ready()?;
         let channel = self.ensure_drive_channel()?;
         let unreferenced = self.with_store(|store| {
             Ok(store
@@ -302,7 +302,7 @@ impl TelegramDrive {
 
     /// Deterministic timestamp variant of [`Self::empty_trash`] for testing.
     pub fn empty_trash_at(&self, now_ms: i64) -> RemoteResult<Vec<i64>> {
-        self.require_online()?;
+        self.require_ready()?;
         let channel = self.ensure_drive_channel()?;
         let unreferenced = self.with_store(|store| Ok(store.metadata().empty_trash(now_ms)?))?;
         self.delete_unreferenced_messages(channel.chat_id, &unreferenced)?;
@@ -319,7 +319,7 @@ impl TelegramDrive {
 
     /// Deterministic timestamp variant of [`Self::permanent_delete`] for testing.
     pub fn permanent_delete_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<Vec<i64>> {
-        self.require_online()?;
+        self.require_ready()?;
         let canonical = normalize_non_root_path(drive_path)?;
         reject_virtual_trash_path(&canonical)?;
         let channel = self.ensure_drive_channel()?;
@@ -629,7 +629,7 @@ impl TelegramDrive {
         }
 
         // 2. Cache miss requires an active connection to Telegram.
-        self.require_online()?;
+        self.require_ready()?;
         let channel = self.ensure_drive_channel()?;
 
         let msg = match self.client.get_message(channel.chat_id, msg_id) {

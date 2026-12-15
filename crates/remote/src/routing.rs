@@ -200,31 +200,51 @@ mod tests {
         })
     }
 
-    #[test]
-    fn telegram_drive_urls_route_through_routing_fs() {
-        use std::io::Read as _;
-        use std::time::Duration;
-
+    fn make_signed_in_routing_drive(
+        mock: &Arc<crate::tg_ffi::MockTdJson>,
+        dir: std::path::PathBuf,
+    ) -> Arc<crate::tg::TelegramDrive> {
         use serde_json::json;
-
-        use crate::tg::{TelegramDrive, TelegramDriveConfig};
-        use crate::tg_ffi::{MockTdJson, TdClientConfig, TdJsonTransport};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let mock = Arc::new(MockTdJson::new());
-        let mut cfg = TelegramDriveConfig::new(tmp.path().join("acct_routing"));
+        let mut cfg = crate::tg::TelegramDriveConfig::new(dir);
         cfg.sleep_on_flood_wait = false;
         let drive = Arc::new(
-            TelegramDrive::with_transport(
-                Arc::clone(&mock) as Arc<dyn TdJsonTransport>,
-                TdClientConfig {
-                    request_timeout: Duration::from_millis(200),
+            crate::tg::TelegramDrive::with_transport(
+                Arc::clone(mock) as Arc<dyn crate::tg_ffi::TdJsonTransport>,
+                crate::tg_ffi::TdClientConfig {
+                    request_timeout: std::time::Duration::from_millis(200),
                     receive_poll_secs: 0.01,
                 },
                 cfg,
             )
             .unwrap(),
         );
+        mock.push_update(json!({
+            "@type": "updateAuthorizationState",
+            "authorization_state": { "@type": "authorizationStateReady" }
+        }));
+        mock.push_response(
+            "getMe",
+            json!({
+                "@type": "user", "id": 1, "first_name": "T", "last_name": "",
+                "usernames": { "active_usernames": ["t"] },
+                "phone_number": "+1", "is_premium": false
+            }),
+        );
+        drive.poll_auth_state(0.01).unwrap();
+        drive
+    }
+
+    #[test]
+    fn telegram_drive_urls_route_through_routing_fs() {
+        use std::io::Read as _;
+
+        use serde_json::json;
+
+        use crate::tg_ffi::MockTdJson;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockTdJson::new());
+        let drive = make_signed_in_routing_drive(&mock, tmp.path().join("acct_routing"));
 
         let remotes = Remotes::with_telegram(
             crate::RemotesConfig {

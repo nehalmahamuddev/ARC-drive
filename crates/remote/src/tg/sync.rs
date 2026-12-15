@@ -29,7 +29,7 @@ impl TelegramDrive {
         if let Some(existing) = self.drive_channel() {
             return Ok(existing);
         }
-        self.require_online()?;
+        self.require_ready()?;
         let channel = self
             .client
             .find_or_create_drive_channel(self.config.chat_list_limit)?;
@@ -50,7 +50,7 @@ impl TelegramDrive {
 
     /// Deterministic timestamp variant of [`Self::sync`] for testing.
     pub fn sync_at(&self, now_ms: i64) -> RemoteResult<SyncReport> {
-        self.require_online()?;
+        self.require_ready()?;
         let channel = self.ensure_drive_channel()?;
 
         let pinned = self.client.get_chat_pinned_message(channel.chat_id)?;
@@ -77,7 +77,7 @@ impl TelegramDrive {
 
     /// Deterministic timestamp variant of [`Self::sync_inbox`] for testing.
     pub fn sync_inbox_at(&self, now_ms: i64) -> RemoteResult<usize> {
-        self.require_online()?;
+        self.require_ready()?;
         let channel = self.ensure_drive_channel()?;
         let history = self.fetch_full_channel_history(channel.chat_id)?;
 
@@ -208,7 +208,7 @@ impl TelegramDrive {
 
     /// Deterministic timestamp variant of [`Self::flush_manifest_now`] for testing.
     pub fn flush_manifest_now_at(&self, now_ms: i64) -> RemoteResult<ManifestFlushResult> {
-        self.require_online()?;
+        self.require_ready()?;
         let channel = self.ensure_drive_channel()?;
 
         let (dirty, mut candidate) = self.with_store(|store| {

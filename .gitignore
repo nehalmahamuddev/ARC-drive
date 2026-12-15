@@ -2,3 +2,4 @@
 *.pdb
 /dist
 /dist-fast
+/third_party/tdlib/

@@ -534,11 +534,14 @@ impl TgRuntime {
         let Some(rt) = cx.try_global::<Self>() else {
             return false;
         };
-        let ready = rt
-            .drive
-            .as_ref()
-            .is_some_and(|d| d.auth_state() == AuthState::Ready);
-        !ready && !rt.has_cached_metadata
+        match rt.drive.as_ref() {
+            // TDLib loaded: the gate shows until the session is Ready. The sign-in view starts
+            // TDLib (`setTdlibParameters`), which restores a saved session by itself; a cached
+            // `metadata.db` alone proves no session (an earlier unsigned run leaves one too).
+            Some(drive) => drive.auth_state() != AuthState::Ready,
+            // TDLib missing: only an offline Metadata Cache makes the drive browsable.
+            None => !rt.has_cached_metadata,
+        }
     }
 
     /// Wakes the background upload/manifest worker immediately (e.g., after live-edit save-back
@@ -590,6 +593,17 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    fn signed_in_test_drive(mock: &Arc<MockTdJson>, account_dir: &Path) -> Arc<TelegramDrive> {
+        let drive = test_drive(mock, account_dir);
+        mock.push_update(json!({
+            "@type": "updateAuthorizationState",
+            "authorization_state": { "@type": "authorizationStateReady" }
+        }));
+        mock.push_response("getMe", user_json(1, "Test", "test", false));
+        assert_eq!(drive.poll_auth_state(0.01).unwrap(), AuthState::Ready);
+        drive
     }
 
     fn user_json(id: i64, first_name: &str, username: &str, is_premium: bool) -> Value {
@@ -913,7 +927,7 @@ mod tests {
     fn global_search_routes_to_telegram_sqlite_fts5_without_indexd() {
         let tmp = tempfile::tempdir().unwrap();
         let mock = Arc::new(MockTdJson::new());
-        let drive = test_drive(&mock, &tmp.path().join("acct_fts"));
+        let drive = signed_in_test_drive(&mock, &tmp.path().join("acct_fts"));
 
         // Hydrate SQLite Metadata Cache + FTS5 via a pinned Manifest sync.
         let chat_id = -100_888_001_i64;
@@ -1076,7 +1090,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let mock = Arc::new(MockTdJson::new());
-        let drive = test_drive(&mock, &tmp.path().join("acct_move_safety"));
+        let drive = signed_in_test_drive(&mock, &tmp.path().join("acct_move_safety"));
         let progress = OpProgress::default();
 
         // 1. Offline upload: must return completed = false so Move never deletes the local file.
