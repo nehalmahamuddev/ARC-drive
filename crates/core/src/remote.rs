@@ -1,9 +1,10 @@
-//! Remote locations (SFTP, WebDAV, phones and other portable devices over MTP) as paths.
+//! Remote locations (SFTP, WebDAV, phones over MTP, and ARC Drive over Telegram) as paths.
 //!
 //! A remote folder travels through Arke as an ordinary `PathBuf` holding its URL, like
-//! `sftp://alice@nas:2222/home/alice`, `https://dav.example.com/files` or
+//! `sftp://alice@nas:2222/home/alice`, `https://dav.example.com/files`,
 //! `mtp://pixel-7-3fa2c1/Internal shared storage/DCIM` (a phone: the host is the device's key,
-//! see `arke-remote`'s `mtp.rs`). History, tabs, the
+//! see `arke-remote`'s `mtp.rs`), or `tg://drive/Photos/2020` (ARC Drive stored in the user's
+//! private Telegram Drive Channel). History, tabs, the
 //! sidebar and the directory service then work unchanged; only the few places that take paths
 //! apart (path bar input, parent, breadcrumbs) ask this module first.
 //!
@@ -25,6 +26,8 @@ pub enum Scheme {
     Davs,
     /// A phone or other portable device on this PC, over Windows Portable Devices (`mtp://`).
     Mtp,
+    /// ARC Drive stored inside the user's private Telegram Drive Channel (`tg://`).
+    Telegram,
 }
 
 impl Scheme {
@@ -34,8 +37,8 @@ impl Scheme {
             Self::Sftp => 22,
             Self::Dav => 80,
             Self::Davs => 443,
-            // No port: a device on this PC.
-            Self::Mtp => 0,
+            // No port: a device on this PC (MTP) or an ARC Drive Telegram Drive Channel.
+            Self::Mtp | Self::Telegram => 0,
         }
     }
 
@@ -46,6 +49,7 @@ impl Scheme {
             Self::Dav => "http",
             Self::Davs => "https",
             Self::Mtp => "mtp",
+            Self::Telegram => "tg",
         }
     }
 
@@ -59,12 +63,18 @@ impl Scheme {
         matches!(self, Self::Mtp)
     }
 
+    /// ARC Drive backed by the user's Telegram Drive Channel (`tg://`).
+    pub const fn is_telegram(self) -> bool {
+        matches!(self, Self::Telegram)
+    }
+
     fn parse(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "sftp" | "ssh" => Some(Self::Sftp),
             "http" | "dav" | "webdav" => Some(Self::Dav),
             "https" | "davs" | "webdavs" => Some(Self::Davs),
             "mtp" => Some(Self::Mtp),
+            "tg" => Some(Self::Telegram),
             _ => None,
         }
     }
@@ -350,6 +360,256 @@ mod tests {
             "mtp://pixel-7-3fa2c1"
         );
         assert!(u.scheme.is_mtp() && !u.scheme.is_dav());
+    }
+
+    #[test]
+    fn parses_telegram_drive_urls() {
+        assert_eq!(Scheme::Telegram.as_str(), "tg");
+        assert_eq!(Scheme::Telegram.default_port(), 0);
+        assert!(Scheme::Telegram.is_telegram());
+        assert!(!Scheme::Telegram.is_dav());
+        assert!(!Scheme::Telegram.is_mtp());
+        for other in [Scheme::Sftp, Scheme::Dav, Scheme::Davs, Scheme::Mtp] {
+            assert!(!other.is_telegram(), "{other:?} should not be telegram");
+        }
+
+        let root = url("tg://drive");
+        assert_eq!(root.scheme, Scheme::Telegram);
+        assert_eq!(root.user, None);
+        assert_eq!(root.host, "drive");
+        assert_eq!(root.port, 0);
+        assert_eq!(root.path, "/");
+        assert!(root.is_root());
+        assert_eq!(root.to_string(), "tg://drive");
+        assert_eq!(url("TG://DRIVE/").to_string(), "tg://drive");
+
+        let photos = url("tg://drive/Photos/2020/");
+        assert_eq!(photos.scheme, Scheme::Telegram);
+        assert_eq!(photos.host, "drive");
+        assert_eq!(photos.port, 0);
+        assert_eq!(photos.path, "/Photos/2020");
+        assert_eq!(photos.to_string(), "tg://drive/Photos/2020");
+
+        let inbox = url("tg://drive/Inbox");
+        assert_eq!(inbox.path, "/Inbox");
+        assert_eq!(inbox.to_string(), "tg://drive/Inbox");
+
+        let trash = url("tg://drive/.trash");
+        assert_eq!(trash.path, "/.trash");
+        assert_eq!(trash.to_string(), "tg://drive/.trash");
+
+        assert!(is_remote(Path::new("tg://drive")));
+        assert!(is_remote(Path::new("TG://drive/Inbox")));
+        assert!(is_remote(Path::new(r"tg:\\drive\Photos\2020")));
+        assert!(!is_remote(Path::new("tg:/drive")));
+        assert!(!is_remote(Path::new(r"C:\tg")));
+
+        for bad in [
+            "tg://",
+            "tg:/drive",
+            "tg://drive:0/Photos",
+            "tg://bad host/Photos",
+        ] {
+            assert!(RemoteUrl::from_path(Path::new(bad)).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn telegram_drive_round_trips_slashes_and_windows_backslashes() {
+        let root = url("tg://drive/").to_path();
+        assert_eq!(root, PathBuf::from("tg://drive"));
+
+        let photos_joined = root.join("Photos").join("2020");
+        let parsed = RemoteUrl::from_path(&photos_joined).unwrap();
+        assert_eq!(parsed.scheme, Scheme::Telegram);
+        assert_eq!(parsed.host, "drive");
+        assert_eq!(parsed.path, "/Photos/2020");
+        assert_eq!(
+            canonical(photos_joined),
+            PathBuf::from("tg://drive/Photos/2020")
+        );
+
+        assert_eq!(
+            canonical(PathBuf::from(r"tg:\\drive\Photos\2020\")),
+            PathBuf::from("tg://drive/Photos/2020")
+        );
+        assert_eq!(
+            canonical(PathBuf::from(r"tg:\\DRIVE\Inbox")),
+            PathBuf::from("tg://drive/Inbox")
+        );
+        assert_eq!(
+            canonical(PathBuf::from(r"tg:\\drive\.trash\old file.txt")),
+            PathBuf::from("tg://drive/.trash/old file.txt")
+        );
+        assert_eq!(
+            canonical(PathBuf::from(r"tg:\\drive\Photos\.\2020\..\2021\\")),
+            PathBuf::from("tg://drive/Photos/2021")
+        );
+
+        // `Path::parent` of a joined child returns the exact canonical parent, including at root.
+        assert_eq!(root.join("Inbox").parent(), Some(root.as_path()));
+        assert_eq!(root.join(".trash").parent(), Some(root.as_path()));
+        let photos = url("tg://drive/Photos").to_path();
+        assert_eq!(photos.join("2020").parent(), Some(photos.as_path()));
+        assert_eq!(photos.parent(), Some(root.as_path()));
+    }
+
+    #[test]
+    fn telegram_drive_parent_join_normalize_and_parse_input() {
+        let photos = url("tg://drive/Photos/2020");
+        assert_eq!(photos.name(), Some("2020"));
+        assert!(!photos.is_root());
+
+        let up = photos.parent().unwrap();
+        assert_eq!(up.to_string(), "tg://drive/Photos");
+        assert_eq!(up.name(), Some("Photos"));
+
+        let root = up.parent().unwrap();
+        assert_eq!(root.to_string(), "tg://drive");
+        assert!(root.is_root());
+        assert_eq!(root.name(), None);
+        assert!(root.parent().is_none());
+
+        assert_eq!(
+            root.join("Photos/2020").to_string(),
+            "tg://drive/Photos/2020"
+        );
+        assert_eq!(
+            root.join(r"Photos\2020").to_string(),
+            "tg://drive/Photos/2020"
+        );
+        assert_eq!(
+            photos.join("../2021/./trip.jpg").to_string(),
+            "tg://drive/Photos/2021/trip.jpg"
+        );
+        assert_eq!(photos.join(r"..\..\Inbox").to_string(), "tg://drive/Inbox");
+        assert_eq!(root.join(".trash").to_string(), "tg://drive/.trash");
+        assert_eq!(
+            photos.join("../../../..").to_string(),
+            "tg://drive",
+            "never escapes above the Drive root"
+        );
+
+        assert_eq!(photos.with_path("/.trash").to_string(), "tg://drive/.trash");
+        assert_eq!(
+            photos.with_path(r"\Inbox\doc.pdf").to_string(),
+            "tg://drive/Inbox/doc.pdf"
+        );
+        assert_eq!(photos.with_path("/").to_string(), "tg://drive");
+
+        let typed = RemoteUrl::parse_input(" \"tg://drive/My%20Photos/2020/\" ").unwrap();
+        assert_eq!(typed.path, "/My Photos/2020");
+        assert_eq!(typed.to_string(), "tg://drive/My Photos/2020");
+
+        let literal = url("tg://drive/My%20Photos/2020");
+        assert_eq!(literal.path, "/My%20Photos/2020");
+    }
+
+    #[test]
+    fn telegram_drive_display_breadcrumbs_and_origin() {
+        let root_crumbs = url("tg://drive").breadcrumbs();
+        assert_eq!(
+            root_crumbs,
+            vec![("drive".to_owned(), PathBuf::from("tg://drive"))]
+        );
+
+        let photos_crumbs = url("tg://drive/Photos/2020").breadcrumbs();
+        assert_eq!(
+            photos_crumbs,
+            vec![
+                ("drive".to_owned(), PathBuf::from("tg://drive")),
+                ("Photos".to_owned(), PathBuf::from("tg://drive/Photos")),
+                ("2020".to_owned(), PathBuf::from("tg://drive/Photos/2020")),
+            ]
+        );
+
+        let inbox_crumbs = url("tg://drive/Inbox").breadcrumbs();
+        assert_eq!(
+            inbox_crumbs,
+            vec![
+                ("drive".to_owned(), PathBuf::from("tg://drive")),
+                ("Inbox".to_owned(), PathBuf::from("tg://drive/Inbox")),
+            ]
+        );
+
+        let trash_crumbs = url("tg://drive/.trash").breadcrumbs();
+        assert_eq!(
+            trash_crumbs,
+            vec![
+                ("drive".to_owned(), PathBuf::from("tg://drive")),
+                (".trash".to_owned(), PathBuf::from("tg://drive/.trash")),
+            ]
+        );
+
+        let photos = url("tg://drive/Photos/2020");
+        let inbox = url("tg://drive/Inbox");
+        let trash = url("tg://drive/.trash");
+        assert_eq!(photos.origin(), "tg://drive");
+        assert!(photos.same_origin(&inbox));
+        assert!(photos.same_origin(&trash));
+        assert!(!photos.same_origin(&url("sftp://drive/Photos/2020")));
+        assert!(!photos.same_origin(&url("mtp://drive/Photos/2020")));
+    }
+
+    #[test]
+    fn telegram_drive_integrates_with_core_path_helpers() {
+        use crate::path::{self, PathMove};
+
+        let root = Path::new("tg://drive");
+        let photos_2020 = Path::new("tg://drive/Photos/2020");
+        let inbox = Path::new("tg://drive/Inbox");
+        let trash = Path::new("tg://drive/.trash");
+
+        assert_eq!(
+            path::resolve_input(root, "Photos/2020"),
+            Some(PathBuf::from("tg://drive/Photos/2020"))
+        );
+        assert_eq!(
+            path::resolve_input(photos_2020, "../2021"),
+            Some(PathBuf::from("tg://drive/Photos/2021"))
+        );
+        assert_eq!(
+            path::resolve_input(root, ".trash"),
+            Some(PathBuf::from("tg://drive/.trash"))
+        );
+        assert_eq!(
+            path::normalize(Path::new(r"tg:\\DRIVE\Photos\2020\..\2021\.")),
+            PathBuf::from("tg://drive/Photos/2021")
+        );
+
+        assert_eq!(path::parent(root), None);
+        assert_eq!(path::parent(inbox), Some(PathBuf::from("tg://drive")));
+        assert_eq!(path::parent(trash), Some(PathBuf::from("tg://drive")));
+        assert_eq!(
+            path::parent(photos_2020),
+            Some(PathBuf::from("tg://drive/Photos"))
+        );
+
+        let crumbs = path::breadcrumbs(photos_2020);
+        let labels: Vec<_> = crumbs.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["drive", "Photos", "2020"]);
+
+        assert_eq!(
+            path::key(Path::new(r"tg:\\DRIVE\Photos\2020\")),
+            "tg://drive/Photos/2020"
+        );
+        assert!(path::same(
+            Path::new("tg://drive/Photos/2020/"),
+            Path::new(r"tg:\\DRIVE\Photos\2020")
+        ));
+        assert!(path::is_within(photos_2020, Path::new("tg://drive/Photos")));
+        assert!(path::is_within(inbox, root));
+        assert!(path::is_within(trash, root));
+        assert!(!path::is_within(
+            Path::new("tg://drive/Photos2"),
+            Path::new("tg://drive/Photos")
+        ));
+
+        assert_eq!(
+            path::apply_move(photos_2020, &PathMove::Up(2)),
+            Some(PathBuf::from("tg://drive"))
+        );
+        assert_eq!(path::apply_move(photos_2020, &PathMove::Up(3)), None);
     }
 
     #[test]
