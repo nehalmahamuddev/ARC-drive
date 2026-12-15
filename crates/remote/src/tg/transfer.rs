@@ -628,6 +628,22 @@ impl TelegramDrive {
             return Ok(hit);
         }
 
+        // Zero-byte files (e.g. Explorer "New file") live purely in the Manifest without a
+        // Telegram document attachment because Telegram rejects 0-byte document uploads.
+        if node.size == 0 || msg_id == 0 {
+            let ext = (!node.extension.is_empty()).then_some(node.extension.as_str());
+            let put = self.with_store(|store| {
+                Ok(store.content_cache().put_bytes(
+                    &cache_key,
+                    CacheEntryKind::File,
+                    ext,
+                    &[],
+                    now_ms,
+                )?)
+            })?;
+            return Ok(put.path);
+        }
+
         // 2. Cache miss requires an active connection to Telegram.
         self.require_ready()?;
         let channel = self.ensure_drive_channel()?;
@@ -697,7 +713,11 @@ impl TelegramDrive {
             .with_store(|store| Ok(store.metadata().find_dedup_target(&sha256)?))
             .map_err(UploadFailure::Fatal)?;
 
-        let (message_id, telegram_file_id, deduplicated) = if let Some(hit) = dedup_hit {
+        let (message_id, telegram_file_id, deduplicated) = if file_size == 0 {
+            // Telegram rejects 0-byte `inputMessageDocument` uploads; track empty files directly
+            // in the Manifest until non-empty content is saved via live-edit or replacement.
+            (0, "empty".to_owned(), false)
+        } else if let Some(hit) = dedup_hit {
             (hit.telegram_message_id, hit.telegram_file_id, true)
         } else {
             let channel = self.ensure_drive_channel().map_err(UploadFailure::Fatal)?;
@@ -779,10 +799,11 @@ impl TelegramDrive {
     }
 
     fn delete_unreferenced_messages(&self, chat_id: i64, message_ids: &[i64]) -> RemoteResult<()> {
-        if message_ids.is_empty() {
+        let real_ids: Vec<i64> = message_ids.iter().copied().filter(|&id| id > 0).collect();
+        if real_ids.is_empty() {
             return Ok(());
         }
-        self.retry_flood_wait(|| self.client.delete_messages(chat_id, message_ids, true))
+        self.retry_flood_wait(|| self.client.delete_messages(chat_id, &real_ids, true))
     }
 
     fn cleanup_if_staged(&self, path: &Path) {

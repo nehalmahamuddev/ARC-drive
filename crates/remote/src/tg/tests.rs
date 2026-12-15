@@ -618,7 +618,8 @@ fn upload_dedup_collision_policies_and_lossless_caption_metadata() {
     assert_eq!(send_reqs.len(), 1);
     let content = &send_reqs[0]["input_message_content"];
     assert_eq!(content["@type"], "inputMessageDocument");
-    assert_eq!(content["disable_content_type_detection"], true);
+    assert_eq!(content["document"]["@type"], "inputDocument");
+    assert_eq!(content["document"]["disable_content_type_detection"], true);
     let parsed_cap = parse_caption(content["caption"]["text"].as_str().unwrap()).unwrap();
     assert_eq!(parsed_cap.path, "/Photos/photo.png");
     assert_eq!(parsed_cap.sha256.as_deref(), Some(out1.sha256.as_str()));

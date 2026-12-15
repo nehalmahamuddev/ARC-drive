@@ -249,6 +249,7 @@ pub struct TelegramDrive {
     config: TelegramDriveConfig,
     store: RwLock<Option<DriveStore>>,
     online: AtomicBool,
+    pub(crate) channel_lock: Mutex<()>,
     runtime: Mutex<DriveRuntimeState>,
 }
 
@@ -279,6 +280,7 @@ impl TelegramDrive {
             config,
             store: RwLock::new(Some(store)),
             online,
+            channel_lock: Mutex::new(()),
             runtime: Mutex::new(DriveRuntimeState {
                 user_profile: None,
                 drive_channel: None,

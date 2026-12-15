@@ -24,6 +24,15 @@ use crate::tg_ffi::types::{
 /// Maximum number of unsolicited TDLib updates buffered before dropping the oldest entry.
 const MAX_BUFFERED_UPDATES: usize = 1024;
 
+/// Maximum number of non-title-matching channels probed via `getSupergroupFullInfo` during Drive
+/// Channel discovery so accounts subscribed to hundreds of public channels do not stall for 30s.
+const MAX_FALLBACK_CHANNEL_PROBES: usize = 15;
+
+/// Extended transfer timeout (30 minutes) used for real document uploads and synchronous downloads.
+const LARGE_TRANSFER_TIMEOUT: Duration = Duration::from_mins(30);
+
+type PendingSendOutcome = Result<Value, TdError>;
+
 /// Timing configuration for [`TdClient`] request/response polling.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TdClientConfig {
@@ -48,6 +57,9 @@ struct ClientState {
     updates: VecDeque<Value>,
     /// In-flight `@extra` request keys mapped to their delivered response (`None` while waiting).
     pending: HashMap<String, Option<Value>>,
+    /// In-flight `(chat_id, provisional_message_id)` sends awaiting `updateMessageSendSucceeded`
+    /// or `updateMessageSendFailed`.
+    pending_sends: HashMap<(i64, i64), Option<PendingSendOutcome>>,
     /// True while a thread is actively blocked inside `transport.receive(...)`.
     receiving: bool,
 }
@@ -92,6 +104,37 @@ impl Drop for PendingGuard<'_> {
         if self.active {
             let mut state = self.client.state.lock();
             state.pending.remove(&self.extra);
+            drop(state);
+        }
+    }
+}
+
+/// Ensures an in-flight `(chat_id, old_message_id)` key is removed from `pending_sends` on drop.
+struct PendingSendGuard<'a> {
+    client: &'a TdClient,
+    key: (i64, i64),
+    active: bool,
+}
+
+impl<'a> PendingSendGuard<'a> {
+    fn new(client: &'a TdClient, key: (i64, i64)) -> Self {
+        Self {
+            client,
+            key,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingSendGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.client.state.lock();
+            state.pending_sends.remove(&self.key);
             drop(state);
         }
     }
@@ -145,6 +188,7 @@ impl TdClient {
                 is_premium: None,
                 updates: VecDeque::new(),
                 pending: HashMap::new(),
+                pending_sends: HashMap::new(),
                 receiving: false,
             }),
             notify: Condvar::new(),
@@ -211,7 +255,24 @@ impl TdClient {
     /// Sends a JSON request tagged with a unique `@extra` token and waits for the correlated
     /// response, safely routing concurrent in-flight responses and unsolicited updates across
     /// threads.
-    pub fn request_raw(&self, method: &str, mut request: Value) -> TdResult<Value> {
+    pub fn request_raw(&self, method: &str, request: Value) -> TdResult<Value> {
+        self.request_raw_with_timeout(method, request, self.config.request_timeout)
+    }
+
+    fn upload_timeout(&self) -> Duration {
+        if self.config.request_timeout >= Duration::from_secs(5) {
+            self.config.request_timeout.max(LARGE_TRANSFER_TIMEOUT)
+        } else {
+            self.config.request_timeout
+        }
+    }
+
+    fn request_raw_with_timeout(
+        &self,
+        method: &str,
+        mut request: Value,
+        timeout: Duration,
+    ) -> TdResult<Value> {
         let seq = self.next_extra.fetch_add(1, Ordering::Relaxed);
         let extra = format!("arc-{seq}");
 
@@ -237,7 +298,7 @@ impl TdClient {
 
         self.transport.send(self.client_id, &payload)?;
 
-        let deadline = Instant::now() + self.config.request_timeout;
+        let deadline = Instant::now() + timeout;
         loop {
             let received_now = {
                 let mut state = self.state.lock();
@@ -533,6 +594,9 @@ impl TdClient {
                 actual: chat_list_resp.to_string(),
             })?;
 
+        let mut title_matches = Vec::new();
+        let mut fallbacks = Vec::new();
+
         for id_val in chat_ids {
             let Some(chat_id) = id_val.as_i64() else {
                 continue;
@@ -562,14 +626,32 @@ impl TdClient {
             let Some(supergroup_id) = chat_type.get("supergroup_id").and_then(Value::as_i64) else {
                 continue;
             };
+            let title = chat_info
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(DRIVE_CHANNEL_TITLE)
+                .to_owned();
 
-            let full_info = self.request_raw(
+            if title
+                .to_ascii_lowercase()
+                .contains(&DRIVE_CHANNEL_TITLE.to_ascii_lowercase())
+            {
+                title_matches.push((chat_id, supergroup_id, title));
+            } else if fallbacks.len() < MAX_FALLBACK_CHANNEL_PROBES {
+                fallbacks.push((chat_id, supergroup_id, title));
+            }
+        }
+
+        for (chat_id, supergroup_id, title) in title_matches.into_iter().chain(fallbacks) {
+            let Ok(full_info) = self.request_raw(
                 "getSupergroupFullInfo",
                 json!({
                     "@type": "getSupergroupFullInfo",
                     "supergroup_id": supergroup_id,
                 }),
-            )?;
+            ) else {
+                continue;
+            };
             let description = full_info
                 .get("description")
                 .and_then(Value::as_str)
@@ -577,11 +659,6 @@ impl TdClient {
                 .to_owned();
 
             if description.contains(DRIVE_CHANNEL_SIGNATURE) {
-                let title = chat_info
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(DRIVE_CHANNEL_TITLE)
-                    .to_owned();
                 return Ok(Some(DriveChannel {
                     chat_id,
                     supergroup_id,
@@ -676,18 +753,21 @@ impl TdClient {
                 "input_message_content": {
                     "@type": "inputMessageDocument",
                     "document": {
-                        "@type": "inputFileLocal",
-                        "path": req.local_path.to_string_lossy(),
+                        "@type": "inputDocument",
+                        "document": {
+                            "@type": "inputFileLocal",
+                            "path": req.local_path.to_string_lossy(),
+                        },
+                        "disable_content_type_detection": true,
                     },
                     "caption": {
                         "@type": "formattedText",
                         "text": req.caption,
                     },
-                    "disable_content_type_detection": true,
                 },
             }),
         )?;
-        TdMessage::from_td_json(&resp)
+        self.await_sent_message("sendMessage(document)", resp, self.upload_timeout())
     }
 
     /// Sends a plain text message (`inputMessageText`) to `chat_id`.
@@ -715,7 +795,7 @@ impl TdClient {
                 },
             }),
         )?;
-        TdMessage::from_td_json(&resp)
+        self.await_sent_message("sendMessage(text)", resp, self.config.request_timeout)
     }
 
     /// Pins a message (such as the Drive Channel's Manifest message) via `pinChatMessage`.
@@ -809,7 +889,12 @@ impl TdClient {
 
     /// Downloads a file via TDLib's `downloadFile`.
     pub fn download_file(&self, options: DownloadOptions) -> TdResult<TdFile> {
-        let resp = self.request_raw(
+        let timeout = if options.synchronous {
+            self.upload_timeout()
+        } else {
+            self.config.request_timeout
+        };
+        let resp = self.request_raw_with_timeout(
             "downloadFile",
             json!({
                 "@type": "downloadFile",
@@ -819,6 +904,7 @@ impl TdClient {
                 "limit": options.limit,
                 "synchronous": options.synchronous,
             }),
+            timeout,
         )?;
         TdFile::from_td_json(&resp)
     }
@@ -857,6 +943,98 @@ impl TdClient {
 
     // ─── Internal helpers ─────────────────────────────────────────────────────────────────────
 
+    /// Waits for TDLib's `updateMessageSendSucceeded` (or `updateMessageSendFailed`) whenever
+    /// `sendMessage` returns a provisional pending message (`sending_state` object), so callers
+    /// receive the permanent server `message.id` and `remote.id` before pinning or persisting.
+    fn await_sent_message(
+        &self,
+        method: &str,
+        provisional: Value,
+        timeout: Duration,
+    ) -> TdResult<TdMessage> {
+        let is_pending = provisional
+            .get("sending_state")
+            .is_some_and(Value::is_object);
+        if !is_pending {
+            return TdMessage::from_td_json(&provisional);
+        }
+
+        let old_id = provisional
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| TdError::UnexpectedResponse {
+                expected: "message.id",
+                actual: provisional.to_string(),
+            })?;
+        let chat_id = provisional
+            .get("chat_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let key = (chat_id, old_id);
+
+        {
+            let mut state = self.state.lock();
+            if let Some(pos) = state
+                .updates
+                .iter()
+                .position(|u| parse_send_update(u).is_some_and(|(k, _)| k == key))
+                && let Some(buffered) = state.updates.remove(pos)
+                && let Some((_, outcome)) = parse_send_update(&buffered)
+            {
+                drop(state);
+                return TdMessage::from_td_json(&outcome?);
+            }
+            state.pending_sends.insert(key, None);
+        }
+        let mut send_guard = PendingSendGuard::new(self, key);
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let poll_secs = {
+                let mut state = self.state.lock();
+                if let Some(outcome) = state.pending_sends.get_mut(&key).and_then(Option::take) {
+                    state.pending_sends.remove(&key);
+                    drop(state);
+                    send_guard.disarm();
+                    return TdMessage::from_td_json(&outcome?);
+                }
+
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(TdError::Timeout {
+                        method: method.to_owned(),
+                    });
+                }
+
+                if state.receiving {
+                    self.notify.wait_until(&mut state, deadline);
+                    continue;
+                }
+
+                state.receiving = true;
+                drop(state);
+                deadline
+                    .saturating_duration_since(now)
+                    .as_secs_f64()
+                    .min(self.config.receive_poll_secs)
+            };
+
+            let got_message = self.pump_receive_holding_flag(poll_secs)?;
+            if !got_message {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(TdError::Timeout {
+                        method: method.to_owned(),
+                    });
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(1));
+                std::thread::sleep(sleep_for);
+            }
+        }
+    }
+
     /// Performs one `transport.receive` while `ClientState::receiving` is held by the caller,
     /// routes any received message to its pending waiter or unsolicited queue, and clears
     /// `receiving` + wakes all waiters via [`ReceivingGuard`].
@@ -894,12 +1072,23 @@ impl TdClient {
             None
         };
 
+        let send_update = if client_matches {
+            parse_send_update(&msg)
+        } else {
+            None
+        };
+
         let result = {
             let mut state = self.state.lock();
             if let Some(extra) = extra_key
                 && let Some(slot) = state.pending.get_mut(&extra)
             {
                 *slot = Some(msg);
+                None
+            } else if let Some((send_key, outcome)) = send_update
+                && let Some(slot) = state.pending_sends.get_mut(&send_key)
+            {
+                *slot = Some(outcome);
                 None
             } else {
                 if let Some(auth) = new_auth {
@@ -916,6 +1105,45 @@ impl TdClient {
 
         self.notify.notify_all();
         result
+    }
+}
+
+fn parse_send_update(value: &Value) -> Option<((i64, i64), PendingSendOutcome)> {
+    let kind = value.get("@type").and_then(Value::as_str)?;
+    match kind {
+        "updateMessageSendSucceeded" => {
+            let old_id = value.get("old_message_id").and_then(Value::as_i64)?;
+            let final_msg = value.get("message")?;
+            let chat_id = final_msg
+                .get("chat_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            Some(((chat_id, old_id), Ok(final_msg.clone())))
+        }
+        "updateMessageSendFailed" => {
+            let old_id = value.get("old_message_id").and_then(Value::as_i64)?;
+            let chat_id = value
+                .get("message")
+                .and_then(|m| m.get("chat_id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let err_val = value.get("error");
+            let code = err_val
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64)
+                .and_then(|c| i32::try_from(c).ok())
+                .unwrap_or(400);
+            let message = err_val
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("message send failed")
+                .to_owned();
+            Some((
+                (chat_id, old_id),
+                Err(TdError::classify_td_error(code, message)),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -1234,7 +1462,7 @@ mod tests {
                 "type": { "@type": "chatTypePrivate", "user_id": 101 }
             }),
         );
-        // Chat -100202: unrelated channel without signature (skip)
+        // Chat -100202: unrelated channel without "ARC Drive" title (probed only after title matches)
         mock.push_response(
             "getChat",
             json!({
@@ -1248,14 +1476,7 @@ mod tests {
                 }
             }),
         );
-        mock.push_response(
-            "getSupergroupFullInfo",
-            json!({
-                "@type": "supergroupFullInfo",
-                "description": "Just a regular channel"
-            }),
-        );
-        // Chat -100303: ARC Drive private channel with [arc-drive:v1]
+        // Chat -100303: ARC Drive private channel with [arc-drive:v1] (checked first by title!)
         mock.push_response(
             "getChat",
             json!({
@@ -1363,7 +1584,11 @@ mod tests {
             "inputMessageDocument"
         );
         assert_eq!(
-            upload_req["input_message_content"]["disable_content_type_detection"],
+            upload_req["input_message_content"]["document"]["@type"],
+            "inputDocument"
+        );
+        assert_eq!(
+            upload_req["input_message_content"]["document"]["disable_content_type_detection"],
             true
         );
 
@@ -1667,5 +1892,44 @@ mod tests {
         assert_eq!(file.id, 77);
         assert_eq!(file.size, 7700);
         assert_eq!(client.auth_state(), AuthState::Ready);
+    }
+
+    #[test]
+    fn pending_send_message_waits_for_update_message_send_succeeded() {
+        let mock = Arc::new(MockTdJson::new());
+        let client = test_client(&mock);
+        let chat_id = -100_999_888_i64;
+
+        mock.push_response(
+            "sendMessage",
+            json!({
+                "@type": "message",
+                "id": 1_048_576,
+                "chat_id": chat_id,
+                "date": 1_760_000_000,
+                "sending_state": { "@type": "messageSendingStatePending", "sending_id": 0 },
+                "content": {
+                    "@type": "messageText",
+                    "text": { "@type": "formattedText", "text": "manifest" }
+                }
+            }),
+        );
+        mock.push_update(json!({
+            "@type": "updateMessageSendSucceeded",
+            "old_message_id": 1_048_576,
+            "message": {
+                "@type": "message",
+                "id": 9_437_184_000_i64,
+                "chat_id": chat_id,
+                "date": 1_760_000_001,
+                "content": {
+                    "@type": "messageText",
+                    "text": { "@type": "formattedText", "text": "manifest" }
+                }
+            }
+        }));
+
+        let sent = client.send_text_message(chat_id, "manifest", true).unwrap();
+        assert_eq!(sent.id, 9_437_184_000_i64);
     }
 }

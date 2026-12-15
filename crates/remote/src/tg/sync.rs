@@ -30,6 +30,10 @@ impl TelegramDrive {
             return Ok(existing);
         }
         self.require_ready()?;
+        let _guard = self.channel_lock.lock();
+        if let Some(existing) = self.drive_channel() {
+            return Ok(existing);
+        }
         let channel = self
             .client
             .find_or_create_drive_channel(self.config.chat_list_limit)?;
