@@ -127,73 +127,128 @@ pub(crate) const fn collision_policy_for_landing(
     }
 }
 
+/// Outcome of uploading a local file or folder tree to ARC Drive (`tg://drive/...`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TgUploadOutcome {
+    /// True only when every file in the tree actually finished uploading (or was skipped by
+    /// policy), meaning a Move operation may safely recycle the local source. False when any
+    /// upload remains queued (offline or deferred for retry) or when a directory symlink was
+    /// skipped.
+    pub(crate) completed: bool,
+    /// True when a directory symlink inside the tree was skipped.
+    pub(crate) skipped_symlink: bool,
+}
+
 /// Uploads a local file or folder tree to ARC Drive (`tg://drive/...`) using [`TelegramDrive`]'s
 /// durable SQLite `Upload Queue`, SHA-256 deduplication, and explicit [`CollisionPolicy`].
-fn upload_tree_telegram(
+///
+/// Only reports `completed == true` once the enqueued `job.id` itself finishes (`Uploaded` or
+/// `Skipped`); if the drive is offline or `job.id` is deferred for retry, returns
+/// `completed == false` so Move operations never delete a local file still needed by the
+/// durable `Upload Queue`.
+pub(crate) fn upload_tree_telegram(
     drive: &arke_remote::tg::TelegramDrive,
     local: &Path,
     url: &RemoteUrl,
     policy: arke_remote::tg_store::CollisionPolicy,
-    sink: &Sink<'_>,
-) -> Result<bool, RemoteError> {
+    progress: &OpProgress,
+) -> Result<TgUploadOutcome, RemoteError> {
+    let sink = Sink(progress);
     if sink.cancelled() {
         return Err(RemoteError::Cancelled);
     }
     let meta = std::fs::symlink_metadata(local)?;
     if meta.is_dir() {
+        let mut completed = drive.is_online();
+        let mut skipped_symlink = false;
         if drive.is_online() {
             match drive.mkdir(&url.path) {
                 Ok(()) | Err(RemoteError::Exists) => {}
                 Err(err) => return Err(err),
             }
         }
-        let mut whole = true;
         for item in std::fs::read_dir(local)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
-            whole &= upload_tree_telegram(drive, &item.path(), &url.join(&name), policy, sink)?;
+            let child =
+                upload_tree_telegram(drive, &item.path(), &url.join(&name), policy, progress)?;
+            completed &= child.completed;
+            skipped_symlink |= child.skipped_symlink;
         }
         sink.item_done();
-        return Ok(whole);
+        return Ok(TgUploadOutcome {
+            completed,
+            skipped_symlink,
+        });
     }
     if meta.is_symlink() && std::fs::metadata(local).is_ok_and(|m| m.is_dir()) {
-        return Ok(false);
+        return Ok(TgUploadOutcome {
+            completed: false,
+            skipped_symlink: true,
+        });
     }
     let len = std::fs::metadata(local)?.len();
     // Enforce Telegram's 2 GB / 4 GB single-file limit upfront (ADR-0003).
     arke_remote::tg_ffi::validate_file_size(len, drive.is_premium())?;
-    let _job = drive.enqueue_upload(arke_remote::tg_store::EnqueueUpload {
+    let job = drive.enqueue_upload(arke_remote::tg_store::EnqueueUpload {
         local_source_path: local.to_path_buf(),
         target_drive_path: url.path.clone(),
         collision_policy: policy,
         is_live_edit: false,
     })?;
+    let mut completed = false;
     if drive.is_online() {
-        match drive.process_upload_queue_once()? {
-            arke_remote::tg::QueueStepOutcome::Uploaded { outcome, .. } => {
-                sink.add_bytes(outcome.size);
+        let mut deferred_others = HashSet::new();
+        loop {
+            if sink.cancelled() {
+                return Err(RemoteError::Cancelled);
             }
-            arke_remote::tg::QueueStepOutcome::Skipped { .. }
-            | arke_remote::tg::QueueStepOutcome::Empty
-            | arke_remote::tg::QueueStepOutcome::Offline
-            | arke_remote::tg::QueueStepOutcome::DeferredRetry { .. } => {}
-            arke_remote::tg::QueueStepOutcome::RejectedTooLarge {
-                size,
-                limit,
-                is_premium,
-                ..
-            } => {
-                return Err(arke_remote::tg_ffi::TdError::FileTooLarge {
+            match drive.process_upload_queue_once()? {
+                arke_remote::tg::QueueStepOutcome::Uploaded { job_id, outcome } => {
+                    if job_id == job.id {
+                        sink.add_bytes(outcome.size);
+                        completed = true;
+                        break;
+                    }
+                }
+                arke_remote::tg::QueueStepOutcome::Skipped { job_id, .. } => {
+                    if job_id == job.id {
+                        completed = true;
+                        break;
+                    }
+                }
+                arke_remote::tg::QueueStepOutcome::RejectedTooLarge {
+                    job_id,
                     size,
                     limit,
                     is_premium,
+                } => {
+                    if job_id == job.id {
+                        return Err(arke_remote::tg_ffi::TdError::FileTooLarge {
+                            size,
+                            limit,
+                            is_premium,
+                        }
+                        .into());
+                    }
                 }
-                .into());
+                arke_remote::tg::QueueStepOutcome::DeferredRetry { job_id, .. } => {
+                    if job_id == job.id || !deferred_others.insert(job_id) {
+                        break;
+                    }
+                }
+                arke_remote::tg::QueueStepOutcome::Empty
+                | arke_remote::tg::QueueStepOutcome::Offline => {
+                    break;
+                }
             }
         }
     }
     sink.item_done();
-    Ok(true)
+    Ok(TgUploadOutcome {
+        completed,
+        skipped_symlink: false,
+    })
 }
 
 /// Copies a local file or folder to `url` (which must not exist yet). Whether nothing was left
@@ -1308,10 +1363,11 @@ impl RemoteShell {
                     let drive = remotes.telegram().ok_or(RemoteError::NeedsLogin)?;
                     let url = folder.join(&name);
                     let policy = collision_policy_for_landing(&item.landing);
-                    let whole = upload_tree_telegram(&drive, &item.source, &url, policy, &sink)?;
-                    if is_move && whole {
+                    let outcome =
+                        upload_tree_telegram(&drive, &item.source, &url, policy, progress)?;
+                    if is_move && outcome.completed {
                         moved_local.push(item.source.clone());
-                    } else if is_move {
+                    } else if is_move && outcome.skipped_symlink {
                         failed.push(kept_for_links(&item.source));
                     }
                 }

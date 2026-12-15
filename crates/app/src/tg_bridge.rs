@@ -1067,4 +1067,104 @@ mod tests {
             "tg:// media files should produce a thumbnail key"
         );
     }
+
+    #[test]
+    fn upload_tree_telegram_only_marks_completed_when_enqueued_job_finishes() {
+        use crate::remote_shell::upload_tree_telegram;
+        use crate::shell::OpProgress;
+        use arke_core::remote::RemoteUrl;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockTdJson::new());
+        let drive = test_drive(&mock, &tmp.path().join("acct_move_safety"));
+        let progress = OpProgress::default();
+
+        // 1. Offline upload: must return completed = false so Move never deletes the local file.
+        drive.set_online(false);
+        let offline_src = tmp.path().join("offline.txt");
+        std::fs::write(&offline_src, b"offline payload").unwrap();
+        let offline_url = RemoteUrl::from_path(Path::new("tg://drive/offline.txt")).unwrap();
+        let offline_res = upload_tree_telegram(
+            &drive,
+            &offline_src,
+            &offline_url,
+            CollisionPolicy::Replace,
+            &progress,
+        )
+        .unwrap();
+        assert!(!offline_res.completed);
+        assert!(!offline_res.skipped_symlink);
+        assert_eq!(drive.pending_uploads_count().unwrap(), 1);
+
+        // 2. Online with earlier FIFO job + FLOOD_WAIT DeferredRetry on our new job:
+        //    earlier job succeeds, our new job hits FLOOD_WAIT -> must return completed = false!
+        drive.set_online(true);
+        let chat_id = -100_777_001_i64;
+        mock.push_response(
+            "getChats",
+            json!({ "@type": "chats", "chat_ids": [chat_id] }),
+        );
+        mock.push_response(
+            "getChat",
+            json!({
+                "@type": "chat",
+                "id": chat_id,
+                "title": "ARC Drive",
+                "type": { "@type": "chatTypeSupergroup", "supergroup_id": 777_001, "is_channel": true }
+            }),
+        );
+        mock.push_response(
+            "getSupergroupFullInfo",
+            json!({
+                "@type": "supergroupFullInfo",
+                "description": "ARC Drive [arc-drive:v1]"
+            }),
+        );
+        // First sendMessage completes the earlier FIFO job (`offline.txt`),
+        // second sendMessage hits FLOOD_WAIT on `deferred.txt`.
+        mock.push_response(
+            "sendMessage",
+            doc_message_json(7001, chat_id, "offline.txt", 15),
+        );
+        mock.push_response(
+            "sendMessage",
+            json!({ "@type": "error", "code": 420, "message": "FLOOD_WAIT_30" }),
+        );
+
+        let deferred_src = tmp.path().join("deferred.txt");
+        std::fs::write(&deferred_src, b"deferred payload").unwrap();
+        let deferred_url = RemoteUrl::from_path(Path::new("tg://drive/deferred.txt")).unwrap();
+        let deferred_res = upload_tree_telegram(
+            &drive,
+            &deferred_src,
+            &deferred_url,
+            CollisionPolicy::Replace,
+            &progress,
+        )
+        .unwrap();
+        assert!(
+            !deferred_res.completed,
+            "DeferredRetry on the moved file must not report completed"
+        );
+        assert!(!deferred_res.skipped_symlink);
+
+        // 3. Online success for the newly enqueued job itself returns completed = true.
+        mock.push_response(
+            "sendMessage",
+            doc_message_json(7002, chat_id, "done.txt", 12),
+        );
+        let ok_src = tmp.path().join("done.txt");
+        std::fs::write(&ok_src, b"done payload").unwrap();
+        let ok_url = RemoteUrl::from_path(Path::new("tg://drive/done.txt")).unwrap();
+        let ok_res = upload_tree_telegram(
+            &drive,
+            &ok_src,
+            &ok_url,
+            CollisionPolicy::Replace,
+            &progress,
+        )
+        .unwrap();
+        assert!(ok_res.completed);
+        assert!(!ok_res.skipped_symlink);
+    }
 }
