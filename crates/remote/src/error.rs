@@ -148,6 +148,49 @@ impl From<RemoteError> for io::Error {
     }
 }
 
+impl From<crate::tg_ffi::TdError> for RemoteError {
+    fn from(err: crate::tg_ffi::TdError) -> Self {
+        use crate::tg_ffi::TdError;
+        match err {
+            TdError::Timeout { .. } => Self::Timeout,
+            TdError::InvalidAuthState { .. } | TdError::Api { code: 401, .. } => Self::NeedsLogin,
+            TdError::Api { code: 403, .. } => Self::Denied,
+            TdError::Api { code: 404, .. } => Self::NotFound,
+            TdError::Api {
+                code: 400,
+                ref message,
+            } if is_auth_rejection(message) => Self::LoginFailed,
+            TdError::Retryable { ref message, .. } if is_network_drop(message) => Self::Lost,
+            TdError::Io(io_err) => Self::Local(io_err),
+            other => Self::Server(other.to_string()),
+        }
+    }
+}
+
+impl From<crate::tg_store::StoreError> for RemoteError {
+    fn from(err: crate::tg_store::StoreError) -> Self {
+        use crate::tg_store::StoreError;
+        match err {
+            StoreError::NotFound(_) => Self::NotFound,
+            StoreError::AlreadyExists(_) => Self::Exists,
+            StoreError::Io(io_err) => Self::Local(io_err),
+            other => Self::Server(other.to_string()),
+        }
+    }
+}
+
+fn is_auth_rejection(message: &str) -> bool {
+    let upper = message.to_ascii_uppercase();
+    upper.contains("PHONE_CODE_INVALID")
+        || upper.contains("PHONE_CODE_EXPIRED")
+        || upper.contains("PASSWORD_HASH_INVALID")
+}
+
+fn is_network_drop(message: &str) -> bool {
+    let upper = message.to_ascii_uppercase();
+    upper.contains("CONNECTION") || upper.contains("NETWORK")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +206,40 @@ mod tests {
         assert_eq!(kind, FailKind::Offline);
         let (_, kind) = arke_core::net::describe(&RemoteError::NeedsLogin.into_io(), true);
         assert_eq!(kind, FailKind::NeedsLogin);
+    }
+
+    #[test]
+    fn maps_td_and_store_errors_to_remote_errors() {
+        use crate::tg_ffi::TdError;
+        use crate::tg_store::StoreError;
+
+        assert!(matches!(
+            RemoteError::from(TdError::Timeout {
+                method: "getMe".into()
+            }),
+            RemoteError::Timeout
+        ));
+        assert!(matches!(
+            RemoteError::from(TdError::Api {
+                code: 400,
+                message: "PHONE_CODE_INVALID".into()
+            }),
+            RemoteError::LoginFailed
+        ));
+        assert!(matches!(
+            RemoteError::from(TdError::Api {
+                code: 404,
+                message: "Not Found".into()
+            }),
+            RemoteError::NotFound
+        ));
+        assert!(matches!(
+            RemoteError::from(StoreError::AlreadyExists("/Docs".into())),
+            RemoteError::Exists
+        ));
+        assert!(matches!(
+            RemoteError::from(StoreError::NotFound("/Missing".into())),
+            RemoteError::NotFound
+        ));
     }
 }

@@ -1,6 +1,7 @@
-//! [`RoutingFs`]: the app's `Fs`. Remote URLs go to [`Remotes`], everything else to the local
-//! file system. Remote folders are not watched (no change notifications over SFTP/WebDAV);
-//! Arke relists them after its own changes and on F5.
+//! [`RoutingFs`]: the app's `Fs`. Remote URLs (`sftp://`, `http(s)://`, `mtp://`, and ARC Drive
+//! `tg://`) go to [`Remotes`], everything else to the local file system. Remote folders are not
+//! watched (no OS change notifications over remote protocols); Arke relists them after its own
+//! changes and on F5.
 
 use std::io;
 use std::path::Path;
@@ -171,6 +172,139 @@ mod tests {
         assert_eq!(
             fs.listed_name(Path::new("http://u@10.0.0.5/files/a.txt")),
             None
+        );
+    }
+
+    fn tg_hello_doc_message(chat_id: i64, msg_id: i64, size: u64) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "message",
+            "id": msg_id,
+            "chat_id": chat_id,
+            "date": 1_760_000_000,
+            "content": {
+                "@type": "messageDocument",
+                "document": {
+                    "@type": "document",
+                    "file_name": "hello.txt",
+                    "mime_type": "text/plain",
+                    "document": {
+                        "@type": "file",
+                        "id": 1,
+                        "size": size,
+                        "expected_size": size,
+                        "local": { "path": "", "is_downloading_active": false, "is_downloading_completed": false, "downloaded_size": 0 },
+                        "remote": { "id": "rem_9001", "unique_id": "u_9001", "is_uploading_active": false, "is_uploading_completed": true, "uploaded_size": size }
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn telegram_drive_urls_route_through_routing_fs() {
+        use std::io::Read as _;
+        use std::time::Duration;
+
+        use serde_json::json;
+
+        use crate::tg::{TelegramDrive, TelegramDriveConfig};
+        use crate::tg_ffi::{MockTdJson, TdClientConfig, TdJsonTransport};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockTdJson::new());
+        let mut cfg = TelegramDriveConfig::new(tmp.path().join("acct_routing"));
+        cfg.sleep_on_flood_wait = false;
+        let drive = Arc::new(
+            TelegramDrive::with_transport(
+                Arc::clone(&mock) as Arc<dyn TdJsonTransport>,
+                TdClientConfig {
+                    request_timeout: Duration::from_millis(200),
+                    receive_poll_secs: 0.01,
+                },
+                cfg,
+            )
+            .unwrap(),
+        );
+
+        let remotes = Remotes::with_telegram(
+            crate::RemotesConfig {
+                known_hosts: None,
+                cache_dir: tmp.path().join("hub_cache"),
+                secrets: Arc::new(crate::creds::NoSecrets),
+                transport: Arc::new(NoHttp),
+                portable: Arc::new(crate::mtp::NoDevices),
+            },
+            Arc::clone(&drive),
+        );
+        assert!(remotes.telegram().is_some());
+
+        let payload = b"hello from routing";
+        mock.push_response("getChats", json!({ "@type": "chats", "chat_ids": [] }));
+        mock.push_response(
+            "createNewSupergroupChat",
+            json!({
+                "@type": "chat",
+                "id": -1004242,
+                "title": "ARC Drive",
+                "type": { "@type": "chatTypeSupergroup", "supergroup_id": 4242, "is_channel": true }
+            }),
+        );
+        mock.push_response(
+            "sendMessage",
+            tg_hello_doc_message(-1004242, 9001, payload.len() as u64),
+        );
+
+        let file_url = RemoteUrl::from_path(Path::new("tg://drive/Notes/hello.txt")).unwrap();
+        remotes
+            .upload_file(
+                Path::new("hello.txt"),
+                &file_url,
+                &mut &payload[..],
+                payload.len() as u64,
+                &crate::NoProgress,
+            )
+            .unwrap();
+
+        let fs = RoutingFs::new(FakeFs::new(), Arc::clone(&remotes));
+        drive.set_online(false);
+
+        let root_items: Vec<Entry> = fs
+            .read_dir(Path::new("tg://drive"))
+            .unwrap()
+            .collect::<io::Result<_>>()
+            .unwrap();
+        assert_eq!(root_items.len(), 1);
+        assert_eq!(&*root_items[0].name, "Notes");
+
+        let stat = fs.stat(Path::new("tg://drive/Notes/hello.txt")).unwrap();
+        assert_eq!(stat.kind, EntryKind::File);
+        assert_eq!(stat.size, payload.len() as u64);
+        assert_eq!(
+            fs.read_head(Path::new("tg://drive/Notes/hello.txt"), 5)
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            fs.read(Path::new("tg://drive/Notes/hello.txt"), 1024)
+                .unwrap(),
+            payload
+        );
+
+        let mut opened = fs.open(Path::new("tg://drive/Notes/hello.txt")).unwrap();
+        let mut buf = Vec::new();
+        opened.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, payload);
+
+        assert!(!fs.folds_case(Path::new("tg://drive/Notes")));
+        assert_eq!(
+            fs.listed_name(Path::new("tg://drive/Notes/hello.txt")),
+            None
+        );
+        assert_eq!(
+            fs.watch(Path::new("tg://drive"), Box::new(|_| {}))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
         );
     }
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use arke_core::remote::{RemoteUrl, Scheme};
 use arke_core::{Entry, EntryKind};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use sha2::Digest as _;
 
 use crate::creds::SecretStore;
@@ -18,6 +18,7 @@ use crate::error::{HostKey, RemoteError, RemoteResult};
 use crate::known_hosts::KnownHosts;
 use crate::mtp::{Device, Portable};
 use crate::sftp::{self, SftpConn, SshAuth};
+use crate::tg::TelegramDrive;
 
 /// One SFTP request (listing a folder may take a while on slow links).
 const OP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -81,6 +82,8 @@ pub struct Remotes {
     /// to ([`crate::redirect::server_of`] form, #381).
     redirects: Mutex<HashMap<String, HashSet<String>>>,
     conns: Mutex<HashMap<String, Slot>>,
+    /// Active ARC Drive Telegram backend (`tg://`), attached on login and cleared on logout.
+    telegram: RwLock<Option<Arc<TelegramDrive>>>,
 }
 
 async fn timed<T>(limit: Duration, fut: impl Future<Output = RemoteResult<T>>) -> RemoteResult<T> {
@@ -113,6 +116,15 @@ pub fn local_name(name: &str) -> String {
 impl Remotes {
     /// Starts the runtime for SSH (two worker threads, idle until used). Touches no network.
     pub fn new(config: RemotesConfig) -> Arc<Self> {
+        Self::new_inner(config, None)
+    }
+
+    /// Starts [`Remotes`] with an attached [`TelegramDrive`] backend for `tg://` URLs.
+    pub fn with_telegram(config: RemotesConfig, telegram: Arc<TelegramDrive>) -> Arc<Self> {
+        Self::new_inner(config, Some(telegram))
+    }
+
+    fn new_inner(config: RemotesConfig, telegram: Option<Arc<TelegramDrive>>) -> Arc<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("remote-io")
@@ -132,7 +144,22 @@ impl Remotes {
             insecure: Mutex::default(),
             redirects: Mutex::default(),
             conns: Mutex::default(),
+            telegram: RwLock::new(telegram),
         })
+    }
+
+    /// Returns the attached ARC Drive [`TelegramDrive`] backend, if signed in.
+    pub fn telegram(&self) -> Option<Arc<TelegramDrive>> {
+        self.telegram.read().as_ref().map(Arc::clone)
+    }
+
+    /// Attaches (or detaches on logout) the active [`TelegramDrive`] backend for `tg://` URLs.
+    pub fn set_telegram(&self, telegram: Option<Arc<TelegramDrive>>) {
+        *self.telegram.write() = telegram;
+    }
+
+    fn require_telegram(&self) -> RemoteResult<Arc<TelegramDrive>> {
+        self.telegram().ok_or(RemoteError::NeedsLogin)
     }
 
     /// Runs a future on the SSH runtime from a background thread.
@@ -315,9 +342,12 @@ impl Remotes {
         self.portable.devices()
     }
 
-    /// The small picture a phone has of one of its photos or videos (#1009), without downloading
-    /// the file; `None` when it has none, and for servers.
+    /// The small picture a phone or ARC Drive has of one of its photos or videos (#1009),
+    /// without downloading the file; `None` when it has none, and for servers.
     pub fn thumbnail(&self, url: &RemoteUrl) -> RemoteResult<Option<Vec<u8>>> {
+        if url.scheme.is_telegram() {
+            return self.require_telegram()?.thumbnail(&url.path);
+        }
         if url.scheme.is_mtp() {
             self.portable.thumbnail(&url.host, &url.path)
         } else {
@@ -341,6 +371,9 @@ impl Remotes {
 
     /// The folder's items as the server or device gives them.
     fn list_as_given(&self, url: &RemoteUrl) -> RemoteResult<Vec<Entry>> {
+        if url.scheme.is_telegram() {
+            return self.require_telegram()?.list_dir(&url.path);
+        }
         if url.scheme.is_mtp() {
             let objects = self.portable.list(&url.host, &url.path)?;
             return Ok(objects.iter().map(crate::mtp::Object::entry).collect());
@@ -357,6 +390,9 @@ impl Remotes {
 
     /// One item.
     pub fn stat(&self, url: &RemoteUrl) -> RemoteResult<Entry> {
+        if url.scheme.is_telegram() {
+            return self.require_telegram()?.stat(&url.path);
+        }
         if url.scheme.is_mtp() {
             return Ok(self.portable.stat(&url.host, &url.path)?.entry());
         }
@@ -372,6 +408,9 @@ impl Remotes {
 
     /// Up to `len` bytes from the start of a file (text previews).
     pub fn read_head(&self, url: &RemoteUrl, len: u64) -> RemoteResult<Vec<u8>> {
+        if url.scheme.is_telegram() {
+            return self.require_telegram()?.read_head(&url.path, len);
+        }
         if url.scheme.is_mtp() {
             let mut out = Vec::new();
             self.portable
@@ -390,6 +429,9 @@ impl Remotes {
 
     /// Creates a folder.
     pub fn mkdir(&self, url: &RemoteUrl) -> RemoteResult<()> {
+        if url.scheme.is_telegram() {
+            return self.require_telegram()?.mkdir(&url.path);
+        }
         if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
         }
@@ -408,6 +450,13 @@ impl Remotes {
         if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
         }
+        if url.scheme.is_telegram() {
+            let tg = self.require_telegram()?;
+            if tg.stat(&url.path).is_ok() {
+                return Err(RemoteError::Exists);
+            }
+            return tg.upload_stream(&url.path, &mut std::io::empty(), 0, &NoProgress);
+        }
         if self.stat(url).is_ok() {
             return Err(RemoteError::Exists);
         }
@@ -416,6 +465,14 @@ impl Remotes {
 
     /// Renames or moves on the same server; never replaces an existing item.
     pub fn rename(&self, from: &RemoteUrl, to: &RemoteUrl) -> RemoteResult<()> {
+        if from.scheme.is_telegram() {
+            if !to.scheme.is_telegram() {
+                return Err(RemoteError::Server(
+                    "cannot rename across different remote schemes".into(),
+                ));
+            }
+            return self.require_telegram()?.rename(&from.path, &to.path);
+        }
         if from.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
         }
@@ -430,9 +487,15 @@ impl Remotes {
         })
     }
 
-    /// Deletes permanently (folders with everything in them). There is no recycle bin on a
-    /// server: the caller must have confirmed.
+    /// Deletes an item (permanently on SFTP/WebDAV, or into virtual Trash for ARC Drive `tg://`,
+    /// where paths under `/.trash` are deleted permanently).
     pub fn delete(&self, url: &RemoteUrl, sink: &dyn TransferSink) -> RemoteResult<()> {
+        if url.scheme.is_telegram() {
+            if sink.cancelled() {
+                return Err(RemoteError::Cancelled);
+            }
+            return self.require_telegram()?.delete_path(&url.path);
+        }
         if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
         }
@@ -516,13 +579,17 @@ impl Remotes {
     }
 
     /// Streams one file into `out`, in order, as it arrives. Stops when `sink` says cancel or
-    /// `out` fails (its error is returned). Nothing is cached.
+    /// `out` fails (its error is returned). Nothing is cached for SFTP/WebDAV/MTP; ARC Drive
+    /// (`tg://`) uses its bounded LRU Content Cache.
     pub fn download_to(
         &self,
         url: &RemoteUrl,
         out: &mut dyn std::io::Write,
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
+        if url.scheme.is_telegram() {
+            return self.require_telegram()?.download_to(&url.path, out, sink);
+        }
         if url.scheme.is_mtp() {
             return self
                 .portable
@@ -567,6 +634,11 @@ impl Remotes {
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
         let _ = source;
+        if url.scheme.is_telegram() {
+            return self
+                .require_telegram()?
+                .upload_stream(&url.path, reader, len, sink);
+        }
         if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
         }
@@ -614,6 +686,9 @@ impl Remotes {
     /// A local copy of a remote file in the download cache, fetched only if the server's copy
     /// changed (size or time). For previews and for opening in other apps.
     pub fn fetch(&self, url: &RemoteUrl, max: u64) -> RemoteResult<PathBuf> {
+        if url.scheme.is_telegram() {
+            return self.require_telegram()?.fetch_to_cache(&url.path, max);
+        }
         let entry = self.stat(url)?;
         if entry.is_dir_like() {
             return Err(RemoteError::Server("not a file".into()));
@@ -660,6 +735,11 @@ impl Remotes {
     /// Whether this server speaks WebDAV.
     pub const fn is_dav(url: &RemoteUrl) -> bool {
         matches!(url.scheme, Scheme::Dav | Scheme::Davs)
+    }
+
+    /// Whether this location is backed by ARC Drive over Telegram (`tg://`).
+    pub const fn is_telegram(url: &RemoteUrl) -> bool {
+        url.scheme.is_telegram()
     }
 }
 

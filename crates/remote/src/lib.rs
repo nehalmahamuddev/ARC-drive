@@ -38,6 +38,7 @@ pub mod testing;
 pub mod testing_dav;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing_mtp;
+pub mod tg;
 pub mod tg_ffi;
 pub mod tg_store;
 #[cfg(windows)]
@@ -46,3 +47,4 @@ pub mod wpd;
 pub use error::{HostKey, RemoteError, RemoteResult};
 pub use hub::{NoProgress, Remotes, RemotesConfig, TransferSink};
 pub use routing::RoutingFs;
+pub use tg::{TelegramDrive, TelegramDriveConfig};

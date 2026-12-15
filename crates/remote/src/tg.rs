@@ -1,0 +1,596 @@
+//! High-level ARC Drive v1 orchestrator combining [`TdClient`] and [`DriveStore`].
+//!
+//! Coordinates Telegram authentication (phone + OTP, 2FA, QR, logout), private `ARC Drive`
+//! Drive Channel discovery/creation, pinned Manifest hydration & 3-way merge, Caption Metadata
+//! recovery + virtual `/Inbox`, offline SQLite Metadata Cache + FTS5 search, bounded 2 GiB LRU
+//! Content Cache, SHA-256 deduplicated uploads with active+Trash reference counting, durable
+//! Upload Queue retries, live-edit save-back, and throttled Manifest commits.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use arke_core::{Entry, EntryKind};
+use parking_lot::{Mutex, RwLock};
+
+use crate::error::{RemoteError, RemoteResult};
+use crate::tg_ffi::{
+    AuthState, DriveChannel, TdClient, TdClientConfig, TdError, TdJsonTransport, TdLibSearchConfig,
+    TdlibParameters, UserProfile,
+};
+use crate::tg_store::{
+    DriveNode, DriveStore, DriveStoreConfig, Manifest, MergeConflict, TrashEntry, normalize_path,
+};
+
+mod sync;
+#[cfg(test)]
+mod tests;
+mod transfer;
+
+/// Default Telegram Desktop API ID used when no environment override is provided.
+pub const DEFAULT_TG_API_ID: i32 = 2040;
+
+/// Default Telegram Desktop API hash used when no environment override is provided.
+pub const DEFAULT_TG_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
+
+/// Canonical virtual Trash folder path inside `tg://drive`.
+pub const TRASH_PATH: &str = "/.trash";
+
+/// Canonical virtual Inbox folder path inside `tg://drive` for unmanaged channel files.
+pub const INBOX_PATH: &str = crate::tg_store::INBOX_PATH;
+
+/// Default maximum chat list size scanned during Drive Channel discovery.
+pub const DEFAULT_CHAT_LIST_LIMIT: i32 = 200;
+
+/// Default page size when scanning Drive Channel history for recovery or `/Inbox`.
+pub const DEFAULT_HISTORY_PAGE_SIZE: i32 = 100;
+
+/// Default maximum number of automatic retries on Telegram `FLOOD_WAIT` responses.
+pub const DEFAULT_MAX_FLOOD_WAIT_RETRIES: u32 = 3;
+
+/// Telegram API credentials (`api_id` and `api_hash`) passed to TDLib's `setTdlibParameters`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelegramApiCredentials {
+    /// Telegram API ID from `my.telegram.org`.
+    pub api_id: i32,
+    /// Telegram API hash from `my.telegram.org`.
+    pub api_hash: String,
+}
+
+impl Default for TelegramApiCredentials {
+    fn default() -> Self {
+        Self {
+            api_id: DEFAULT_TG_API_ID,
+            api_hash: DEFAULT_TG_API_HASH.to_owned(),
+        }
+    }
+}
+
+impl TelegramApiCredentials {
+    /// Loads Telegram API credentials from `ARC_DRIVE_TG_API_ID` / `TELEGRAM_API_ID` and
+    /// `ARC_DRIVE_TG_API_HASH` / `TELEGRAM_API_HASH`, falling back to built-in defaults.
+    pub fn from_env_or_default() -> Self {
+        let api_id = std::env::var("ARC_DRIVE_TG_API_ID")
+            .or_else(|_| std::env::var("TELEGRAM_API_ID"))
+            .ok()
+            .and_then(|raw| raw.trim().parse::<i32>().ok())
+            .filter(|&id| id > 0)
+            .unwrap_or(DEFAULT_TG_API_ID);
+
+        let api_hash = std::env::var("ARC_DRIVE_TG_API_HASH")
+            .or_else(|_| std::env::var("TELEGRAM_API_HASH"))
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_TG_API_HASH.to_owned());
+
+        Self { api_id, api_hash }
+    }
+}
+
+/// Configuration for creating a [`TelegramDrive`] instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelegramDriveConfig {
+    /// Telegram API ID and hash for TDLib initialization.
+    pub credentials: TelegramApiCredentials,
+    /// Root per-account local directory holding `metadata.db`, `content_cache/`, `tdlib/`, and
+    /// upload staging files. Wiped completely on Logout.
+    pub account_dir: PathBuf,
+    /// Local SQLite store, Content Cache budget (default 2 GiB), and Manifest throttle policy.
+    pub store: DriveStoreConfig,
+    /// Number of chats scanned when discovering an existing `ARC Drive` channel.
+    pub chat_list_limit: i32,
+    /// Number of messages fetched per page during Caption Metadata history recovery.
+    pub history_page_size: i32,
+    /// Maximum automatic retry attempts when Telegram responds with `FLOOD_WAIT`.
+    pub max_flood_wait_retries: u32,
+    /// Whether to sleep for the `FLOOD_WAIT` interval between Manifest commit retries.
+    ///
+    /// Set to `false` in unit tests for instant deterministic backoff verification.
+    pub sleep_on_flood_wait: bool,
+    /// Whether to connect to Telegram test data centers.
+    pub use_test_dc: bool,
+    /// Initial online/offline connectivity state.
+    pub online: bool,
+}
+
+impl TelegramDriveConfig {
+    /// Creates a default ARC Drive configuration stored under `account_dir`.
+    pub fn new(account_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            credentials: TelegramApiCredentials::from_env_or_default(),
+            account_dir: account_dir.into(),
+            store: DriveStoreConfig::default(),
+            chat_list_limit: DEFAULT_CHAT_LIST_LIMIT,
+            history_page_size: DEFAULT_HISTORY_PAGE_SIZE,
+            max_flood_wait_retries: DEFAULT_MAX_FLOOD_WAIT_RETRIES,
+            sleep_on_flood_wait: true,
+            use_test_dc: false,
+            online: true,
+        }
+    }
+}
+
+/// Result returned by [`TelegramDrive::logout`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogoutSummary {
+    /// Number of pending uploads that existed in the durable Upload Queue when logout ran.
+    pub pending_uploads_discarded: u64,
+    /// Whether TDLib's `logOut` RPC completed successfully.
+    pub tdlib_logged_out: bool,
+    /// Local account directory that was wiped from disk.
+    pub wiped_dir: PathBuf,
+}
+
+/// Summary returned by [`TelegramDrive::sync`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Active private `ARC Drive` channel.
+    pub channel: DriveChannel,
+    /// Resulting Manifest revision hydrated into SQLite.
+    pub manifest_revision: u64,
+    /// Pinned Manifest message ID in the Drive Channel, if one exists.
+    pub manifest_message_id: Option<i64>,
+    /// True when the pinned Manifest was missing or corrupted and rebuilt from Caption Metadata.
+    pub recovered_from_history: bool,
+    /// Number of managed files recovered from Caption Metadata (0 when hydrated from pin).
+    pub recovered_managed_files: usize,
+    /// Number of unmanaged files surfaced in virtual `/Inbox` during recovery.
+    pub recovered_inbox_files: usize,
+    /// Any last-write-wins conflicts resolved when merging local and remote Manifests.
+    pub merge_conflicts: Vec<MergeConflict>,
+}
+
+/// Summary returned when committing and pinning a Manifest revision to Telegram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestFlushResult {
+    /// Revision number written to Telegram.
+    pub revision: u64,
+    /// Message ID of the newly pinned Manifest message.
+    pub message_id: i64,
+    /// Conflicts resolved via compare-and-merge if another device committed concurrently.
+    pub conflicts: Vec<MergeConflict>,
+}
+
+/// Details of a single completed file upload or deduplicated reference creation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadOutcome {
+    /// Final canonical Drive path after applying [`crate::tg_store::CollisionPolicy`].
+    pub path: String,
+    /// File size in bytes.
+    pub size: u64,
+    /// Lowercase hex SHA-256 content hash.
+    pub sha256: String,
+    /// Telegram message ID referenced by this file in the Drive Channel.
+    pub message_id: i64,
+    /// Telegram remote file identifier.
+    pub telegram_file_id: String,
+    /// True when an identical SHA-256 was already stored and network upload was skipped (ADR-0005).
+    pub deduplicated: bool,
+    /// Superseded Telegram message ID that reached ref-count 0 and was deleted, if any.
+    pub deleted_superseded_message_id: Option<i64>,
+}
+
+/// Outcome of processing a single job from the durable Upload Queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueStepOutcome {
+    /// No eligible jobs are ready right now.
+    Empty,
+    /// Drive is currently offline; queued jobs remain untouched for later retry.
+    Offline,
+    /// Job was skipped due to [`crate::tg_store::CollisionPolicy::Skip`].
+    Skipped {
+        /// Queue job identifier.
+        job_id: i64,
+        /// Existing target Drive path.
+        target_path: String,
+    },
+    /// Job completed (either via SHA-256 dedup or lossless Telegram document upload).
+    Uploaded {
+        /// Queue job identifier.
+        job_id: i64,
+        /// Upload details.
+        outcome: UploadOutcome,
+    },
+    /// Job hit a retryable error (`FLOOD_WAIT` or transient network failure) and was scheduled for
+    /// backoff retry.
+    DeferredRetry {
+        /// Queue job identifier.
+        job_id: i64,
+        /// Delay in milliseconds until `next_retry_at`.
+        retry_after_ms: u64,
+        /// Diagnostic error text.
+        error: String,
+    },
+    /// Job exceeded Telegram's native 2 GB / 4 GB single-file limit (ADR-0003) and was rejected.
+    RejectedTooLarge {
+        /// Queue job identifier.
+        job_id: i64,
+        /// Actual file size in bytes.
+        size: u64,
+        /// Applicable Telegram account limit in bytes.
+        limit: u64,
+        /// Whether the account has Telegram Premium.
+        is_premium: bool,
+    },
+}
+
+struct DriveRuntimeState {
+    user_profile: Option<UserProfile>,
+    drive_channel: Option<DriveChannel>,
+    last_synced_manifest: Option<Manifest>,
+    staging_seq: u64,
+}
+
+/// ARC Drive v1 orchestrator bridging [`TdClient`] and per-account [`DriveStore`].
+pub struct TelegramDrive {
+    client: Arc<TdClient>,
+    config: TelegramDriveConfig,
+    store: RwLock<Option<DriveStore>>,
+    online: AtomicBool,
+    runtime: Mutex<DriveRuntimeState>,
+}
+
+impl std::fmt::Debug for TelegramDrive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rt = self.runtime.lock();
+        f.debug_struct("TelegramDrive")
+            .field("account_dir", &self.config.account_dir)
+            .field("online", &self.online.load(Ordering::Relaxed))
+            .field("auth_state", &self.client.auth_state())
+            .field("has_profile", &rt.user_profile.is_some())
+            .field("has_channel", &rt.drive_channel.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TelegramDrive {
+    /// Creates a new [`TelegramDrive`] around an already-constructed [`TdClient`].
+    ///
+    /// Opens the per-account SQLite [`DriveStore`] and automatically recovers any uploads left in
+    /// `Uploading` state from a prior crash or unclean shutdown.
+    pub fn with_client(client: Arc<TdClient>, config: TelegramDriveConfig) -> RemoteResult<Self> {
+        let store = DriveStore::open(&config.account_dir, config.store)?;
+        let _ = store.upload_queue().recover_interrupted(now_epoch_ms())?;
+        let online = AtomicBool::new(config.online);
+        Ok(Self {
+            client,
+            config,
+            store: RwLock::new(Some(store)),
+            online,
+            runtime: Mutex::new(DriveRuntimeState {
+                user_profile: None,
+                drive_channel: None,
+                last_synced_manifest: None,
+                staging_seq: 0,
+            }),
+        })
+    }
+
+    /// Creates a new [`TelegramDrive`] using a custom [`TdJsonTransport`] (e.g. `MockTdJson`).
+    pub fn with_transport(
+        transport: Arc<dyn TdJsonTransport>,
+        client_config: TdClientConfig,
+        config: TelegramDriveConfig,
+    ) -> RemoteResult<Self> {
+        let client = Arc::new(TdClient::with_config(transport, client_config)?);
+        Self::with_client(client, config)
+    }
+
+    /// Loads `tdjson.dll` / `libtdjson` using the default ADR-0004 search order and creates a
+    /// [`TelegramDrive`].
+    pub fn from_dynamic_default(config: TelegramDriveConfig) -> RemoteResult<Self> {
+        let client = Arc::new(TdClient::from_dynamic_default()?);
+        Self::with_client(client, config)
+    }
+
+    /// Loads `tdjson.dll` / `libtdjson` using `search` configuration and creates a
+    /// [`TelegramDrive`].
+    pub fn from_dynamic(
+        search: &TdLibSearchConfig,
+        config: TelegramDriveConfig,
+    ) -> RemoteResult<Self> {
+        let client = Arc::new(TdClient::from_dynamic(search)?);
+        Self::with_client(client, config)
+    }
+
+    /// Returns the underlying [`TdClient`].
+    pub const fn client(&self) -> &Arc<TdClient> {
+        &self.client
+    }
+
+    /// Returns the active [`TelegramDriveConfig`].
+    pub const fn config(&self) -> &TelegramDriveConfig {
+        &self.config
+    }
+
+    /// Returns the per-account local root directory.
+    pub fn account_dir(&self) -> &Path {
+        &self.config.account_dir
+    }
+
+    /// Returns whether this Drive instance currently considers itself online.
+    pub fn is_online(&self) -> bool {
+        self.online.load(Ordering::Relaxed)
+    }
+
+    /// Updates the online/offline connectivity flag.
+    pub fn set_online(&self, online: bool) {
+        self.online.store(online, Ordering::Relaxed);
+    }
+
+    /// Returns the cached authenticated [`UserProfile`], if loaded via `getMe`.
+    pub fn user_profile(&self) -> Option<UserProfile> {
+        self.runtime.lock().user_profile.clone()
+    }
+
+    /// Returns the cached [`DriveChannel`], if discovered or created.
+    pub fn drive_channel(&self) -> Option<DriveChannel> {
+        self.runtime.lock().drive_channel.clone()
+    }
+
+    /// Returns Telegram's native single-file upload size limit for this account
+    /// (2000 MiB standard, 4000 MiB Telegram Premium per ADR-0003).
+    pub fn max_file_size(&self) -> u64 {
+        self.client.max_file_size()
+    }
+
+    /// Returns whether the authenticated user has Telegram Premium (`false` until `getMe` reports
+    /// `is_premium == true`).
+    pub fn is_premium(&self) -> bool {
+        self.client.is_premium()
+    }
+
+    // ─── Auth & Account lifecycle ─────────────────────────────────────────────────────────────
+
+    /// Initializes TDLib with the configured `api_id`, `api_hash`, and per-account database
+    /// directory (`<account_dir>/tdlib`), then returns the resulting [`AuthState`].
+    pub fn init_tdlib(&self) -> RemoteResult<AuthState> {
+        self.require_online()?;
+        let mut params = TdlibParameters::new(
+            self.config.credentials.api_id,
+            self.config.credentials.api_hash.clone(),
+            self.config.account_dir.join("tdlib"),
+        );
+        params.use_test_dc = self.config.use_test_dc;
+        self.client.set_tdlib_parameters(&params)?;
+        self.refresh_auth_state()
+    }
+
+    /// Returns the most recently observed TDLib [`AuthState`] without touching the network.
+    pub fn auth_state(&self) -> AuthState {
+        self.client.auth_state()
+    }
+
+    /// Queries TDLib for the current [`AuthState`] and loads [`UserProfile`] automatically once
+    /// [`AuthState::Ready`] is reached.
+    pub fn refresh_auth_state(&self) -> RemoteResult<AuthState> {
+        self.require_online()?;
+        let state = self.client.get_authorization_state()?;
+        if state == AuthState::Ready && self.user_profile().is_none() {
+            let _ = self.refresh_profile()?;
+        }
+        Ok(state)
+    }
+
+    /// Submits the user's phone number to begin Phone OTP authentication.
+    pub fn submit_phone_number(&self, phone_number: &str) -> RemoteResult<AuthState> {
+        self.require_online()?;
+        self.client.set_authentication_phone_number(phone_number)?;
+        self.refresh_auth_state()
+    }
+
+    /// Submits the SMS/Telegram OTP verification code.
+    ///
+    /// Automatically loads [`UserProfile`] (`is_premium`) if authorization transitions directly to
+    /// [`AuthState::Ready`].
+    pub fn submit_auth_code(&self, code: &str) -> RemoteResult<AuthState> {
+        self.require_online()?;
+        self.client.check_authentication_code(code)?;
+        self.refresh_auth_state()
+    }
+
+    /// Submits the account's 2FA cloud password.
+    ///
+    /// Automatically loads [`UserProfile`] (`is_premium`) once [`AuthState::Ready`] is reached.
+    pub fn submit_2fa_password(&self, password: &str) -> RemoteResult<AuthState> {
+        self.require_online()?;
+        self.client.check_authentication_password(password)?;
+        self.refresh_auth_state()
+    }
+
+    /// Initiates QR code login (`requestQrCodeAuthentication`) and returns the
+    /// `tg://login?token=...` URI to display as a QR code.
+    pub fn request_qr_login(&self) -> RemoteResult<String> {
+        self.require_online()?;
+        Ok(self.client.request_qr_code_authentication(&[])?)
+    }
+
+    /// Polls incoming TDLib updates (e.g. while waiting for QR scan confirmation) and returns the
+    /// latest [`AuthState`], automatically loading [`UserProfile`] once [`AuthState::Ready`].
+    pub fn poll_auth_state(&self, timeout_secs: f64) -> RemoteResult<AuthState> {
+        self.require_online()?;
+        let _ = self.client.poll_updates(timeout_secs)?;
+        let state = self.client.auth_state();
+        if state == AuthState::Ready && self.user_profile().is_none() {
+            let _ = self.refresh_profile()?;
+        }
+        Ok(state)
+    }
+
+    /// Fetches the authenticated user's profile (`getMe`) and updates cached `is_premium` status.
+    pub fn refresh_profile(&self) -> RemoteResult<UserProfile> {
+        self.require_online()?;
+        let profile = self.client.get_me()?;
+        self.runtime.lock().user_profile = Some(profile.clone());
+        Ok(profile)
+    }
+
+    /// Returns the number of pending uploads in the durable Upload Queue (`Queued`, `Uploading`,
+    /// `FailedRetryable`).
+    ///
+    /// Callers should check this before [`Self::logout`] to warn the user about unsynced uploads.
+    pub fn pending_uploads_count(&self) -> RemoteResult<u64> {
+        self.with_store(|store| Ok(store.upload_queue().pending_count()?))
+    }
+
+    /// Logs out of Telegram and permanently wipes all local account data (SQLite Metadata Cache,
+    /// FTS5 search index, durable Upload Queue, bounded Content Cache, and TDLib database dir).
+    ///
+    /// When `force` is `false` and [`Self::pending_uploads_count`] is non-zero, returns an error
+    /// without logging out or wiping data so the UI can confirm with the user first.
+    pub fn logout(&self, force: bool) -> RemoteResult<LogoutSummary> {
+        let pending = match self.pending_uploads_count() {
+            Ok(n) => n,
+            Err(RemoteError::NeedsLogin) => 0,
+            Err(err) => return Err(err),
+        };
+        if pending > 0 && !force {
+            return Err(RemoteError::Server(format!(
+                "cannot log out with {pending} pending upload(s); retry with force=true after user confirmation"
+            )));
+        }
+
+        let tdlib_logged_out = if self.is_online() {
+            match self.client.log_out() {
+                Ok(()) => true,
+                Err(TdError::Api { code: 401, .. } | TdError::InvalidAuthState { .. }) => false,
+                Err(err) if force => {
+                    log::warn!("TDLib logOut failed during forced logout: {err}");
+                    false
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            false
+        };
+
+        {
+            let mut rt = self.runtime.lock();
+            rt.user_profile = None;
+            rt.drive_channel = None;
+            rt.last_synced_manifest = None;
+        }
+
+        let taken_store = self.store.write().take();
+        if let Some(drive_store) = taken_store {
+            drive_store.wipe_account()?;
+        } else {
+            DriveStore::wipe_account_dir(&self.config.account_dir)?;
+        }
+
+        Ok(LogoutSummary {
+            pending_uploads_discarded: pending,
+            tdlib_logged_out,
+            wiped_dir: self.config.account_dir.clone(),
+        })
+    }
+
+    // ─── Internal helpers shared with submodules ──────────────────────────────────────────────
+
+    pub(crate) fn require_online(&self) -> RemoteResult<()> {
+        if !self.is_online() {
+            return Err(RemoteError::Unreachable("Telegram Drive (offline)".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_store<T>(
+        &self,
+        f: impl FnOnce(&DriveStore) -> RemoteResult<T>,
+    ) -> RemoteResult<T> {
+        let guard = self.store.read();
+        let res = guard.as_ref().map_or(Err(RemoteError::NeedsLogin), f);
+        drop(guard);
+        res
+    }
+
+    pub(crate) fn next_staging_path(&self, suffix: &str) -> PathBuf {
+        let seq = {
+            let mut rt = self.runtime.lock();
+            rt.staging_seq = rt.staging_seq.saturating_add(1);
+            rt.staging_seq
+        };
+        self.config
+            .account_dir
+            .join("staging")
+            .join(format!("upload-{}-{seq}.{suffix}", std::process::id()))
+    }
+}
+
+pub(crate) fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+pub(crate) fn epoch_ms_to_system_time(ms: i64) -> Option<SystemTime> {
+    if ms >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_millis(ms.cast_unsigned()))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_millis(ms.unsigned_abs()))
+    }
+}
+
+pub(crate) fn node_to_entry(node: &DriveNode) -> Entry {
+    let kind = if node.is_folder {
+        EntryKind::Dir
+    } else {
+        EntryKind::File
+    };
+    let size = if node.is_folder { 0 } else { node.size };
+    Entry::new(
+        node.name.as_str(),
+        kind,
+        size,
+        epoch_ms_to_system_time(node.modified_at),
+        0,
+    )
+}
+
+pub(crate) fn trash_entry_to_entry(trash: &TrashEntry) -> Entry {
+    let kind = if trash.is_folder {
+        EntryKind::Dir
+    } else {
+        EntryKind::File
+    };
+    let size = trash.file.as_ref().map_or(0, |f| f.size);
+    let leaf = trash
+        .original_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trash.id.as_str());
+    Entry::new(
+        leaf,
+        kind,
+        size,
+        epoch_ms_to_system_time(trash.deleted_at),
+        0,
+    )
+}
+
+pub(crate) fn normalize_drive_path(path: &str) -> RemoteResult<String> {
+    Ok(normalize_path(path)?)
+}

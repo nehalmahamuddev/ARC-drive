@@ -1,0 +1,848 @@
+//! Offline-capable browsing/search/Content Cache reads, online-only structural mutations with
+//! virtual Trash & ref-counted Telegram deletion, SHA-256 deduplicated uploads, durable Upload
+//! Queue worker with backoff, and live-edit save-back (ADR-0001, ADR-0002, ADR-0003, ADR-0005).
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use arke_core::{Entry, EntryKind};
+
+use crate::error::{RemoteError, RemoteResult};
+use crate::hub::TransferSink;
+use crate::tg::sync::{cache_key_for_node, document_file_id};
+use crate::tg::{
+    INBOX_PATH, QueueStepOutcome, TRASH_PATH, TelegramDrive, UploadOutcome, node_to_entry,
+    normalize_drive_path, now_epoch_ms, trash_entry_to_entry,
+};
+use crate::tg_ffi::{DownloadOptions, TdError, UploadDocumentRequest, validate_file_size};
+use crate::tg_store::{
+    CacheEntryKind, CaptionMetadata, CollisionPolicy, DriveNode, EnqueueUpload, FileReference,
+    SearchQuery, TrashEntry, UploadJob, encode_caption, hash_file, normalize_non_root_path,
+};
+
+/// Chunk size for streaming cached files into callers and staging uploads.
+const IO_CHUNK: usize = 256 * 1024;
+
+/// Base exponential backoff (ms) for transient upload failures (non-`FLOOD_WAIT`).
+const BASE_RETRY_BACKOFF_MS: u64 = 2_000;
+
+/// Cap for exponential upload retry backoff (5 minutes).
+const MAX_RETRY_BACKOFF_MS: u64 = 300_000;
+
+impl TelegramDrive {
+    // ─── Offline-capable browsing, search, and Content Cache reads ────────────────────────────
+
+    /// Lists entries in `drive_path` directly from the offline SQLite Metadata Cache.
+    ///
+    /// Supports normal folders, virtual `/Inbox`, and virtual `/.trash`.
+    pub fn list_dir(&self, drive_path: &str) -> RemoteResult<Vec<Entry>> {
+        let canonical = normalize_drive_path(drive_path)?;
+        if canonical == TRASH_PATH {
+            let trash = self.list_trash()?;
+            return Ok(trash.iter().map(trash_entry_to_entry).collect());
+        }
+
+        self.with_store(|store| {
+            let meta = store.metadata();
+            if canonical == INBOX_PATH {
+                let nodes = meta.list_dir(INBOX_PATH)?;
+                return Ok(nodes.iter().map(node_to_entry).collect());
+            }
+
+            let Some(folder) = meta.stat(&canonical)? else {
+                return Err(RemoteError::NotFound);
+            };
+            if !folder.is_folder {
+                return Err(RemoteError::Server(format!("not a folder: {canonical}")));
+            }
+            let nodes = meta.list_dir(&canonical)?;
+            Ok(nodes.iter().map(node_to_entry).collect())
+        })
+    }
+
+    /// Returns all entries currently held in virtual Trash (offline-capable).
+    pub fn list_trash(&self) -> RemoteResult<Vec<TrashEntry>> {
+        self.with_store(|store| Ok(store.metadata().list_trash()?))
+    }
+
+    /// Returns metadata for `drive_path` directly from the offline SQLite Metadata Cache.
+    pub fn stat(&self, drive_path: &str) -> RemoteResult<Entry> {
+        let canonical = normalize_drive_path(drive_path)?;
+        if canonical == TRASH_PATH {
+            return Ok(Entry::new(".trash", EntryKind::Dir, 0, None, 0));
+        }
+        if let Some(trash_sub) = canonical.strip_prefix("/.trash/") {
+            let entries = self.list_trash()?;
+            let found = entries
+                .iter()
+                .find(|e| e.id == trash_sub || leaf_name(&e.original_path) == trash_sub)
+                .ok_or(RemoteError::NotFound)?;
+            return Ok(trash_entry_to_entry(found));
+        }
+
+        self.with_store(|store| {
+            if let Some(node) = store.metadata().stat(&canonical)? {
+                return Ok(node_to_entry(&node));
+            }
+            if canonical == INBOX_PATH {
+                return Ok(Entry::new("Inbox", EntryKind::Dir, 0, None, 0));
+            }
+            Err(RemoteError::NotFound)
+        })
+    }
+
+    /// Returns the full SQLite [`DriveNode`] record for `drive_path` (offline-capable).
+    pub fn stat_node(&self, drive_path: &str) -> RemoteResult<Option<DriveNode>> {
+        let canonical = normalize_drive_path(drive_path)?;
+        self.with_store(|store| Ok(store.metadata().stat(&canonical)?))
+    }
+
+    /// Searches the local SQLite FTS5 index offline (ADR-0002).
+    pub fn search(&self, query: &SearchQuery) -> RemoteResult<Vec<DriveNode>> {
+        self.with_store(|store| Ok(store.metadata().search(query)?))
+    }
+
+    /// Returns cached thumbnail bytes for `drive_path` from the bounded LRU Content Cache, if any.
+    pub fn thumbnail(&self, drive_path: &str) -> RemoteResult<Option<Vec<u8>>> {
+        let canonical = normalize_drive_path(drive_path)?;
+        let now_ms = now_epoch_ms();
+        let cached = self.with_store(|store| {
+            let Some(node) = store.metadata().stat(&canonical)? else {
+                return Ok(None);
+            };
+            let Some(key) = cache_key_for_node(&node) else {
+                return Ok(None);
+            };
+            Ok(store
+                .content_cache()
+                .get(&key, CacheEntryKind::Thumbnail, now_ms)?)
+        })?;
+        match cached {
+            Some(path) => Ok(Some(fs::read(path)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Ensures `drive_path` is present in the bounded 2 GiB LRU Content Cache (serving cache hits
+    /// offline and downloading from Telegram on cache miss) and returns its writable disk path.
+    pub fn fetch_to_cache(&self, drive_path: &str, max: u64) -> RemoteResult<PathBuf> {
+        let canonical = normalize_non_root_path(drive_path)?;
+        let node = self.require_file_node(&canonical)?;
+        if node.size > max {
+            return Err(RemoteError::TooLarge);
+        }
+        self.ensure_file_cached(&node, now_epoch_ms())
+    }
+
+    /// Streams `drive_path` into `out`, served from the bounded LRU Content Cache (offline-capable
+    /// on cache hit; downloads from Telegram on miss).
+    ///
+    /// Returns a clear diagnostic error if the underlying Telegram message was manually deleted
+    /// outside ARC Drive.
+    pub fn download_to(
+        &self,
+        drive_path: &str,
+        out: &mut dyn Write,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
+        if sink.cancelled() {
+            return Err(RemoteError::Cancelled);
+        }
+        let canonical = normalize_non_root_path(drive_path)?;
+        let node = self.require_file_node(&canonical)?;
+        let cached_path = self.ensure_file_cached(&node, now_epoch_ms())?;
+
+        let mut file = File::open(&cached_path)?;
+        let mut buf = vec![0u8; IO_CHUNK];
+        loop {
+            if sink.cancelled() {
+                return Err(RemoteError::Cancelled);
+            }
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            out.write_all(&buf[..n])?;
+            sink.add_bytes(n as u64);
+        }
+    }
+
+    /// Reads up to `len` leading bytes of `drive_path`, backed by the bounded LRU Content Cache.
+    pub fn read_head(&self, drive_path: &str, len: u64) -> RemoteResult<Vec<u8>> {
+        let canonical = normalize_non_root_path(drive_path)?;
+        let node = self.require_file_node(&canonical)?;
+        let cached_path = self.ensure_file_cached(&node, now_epoch_ms())?;
+
+        let file = File::open(&cached_path)?;
+        let mut out = Vec::new();
+        file.take(len).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    // ─── Online-only structural mutations & virtual Trash (ADR-0002, ADR-0005) ────────────────
+
+    /// Creates a folder (online-only in v1 per ADR-0002).
+    pub fn mkdir(&self, drive_path: &str) -> RemoteResult<()> {
+        self.mkdir_at(drive_path, now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::mkdir`] for testing.
+    pub fn mkdir_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<()> {
+        self.require_online()?;
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        self.with_store(|store| {
+            let _ = store.metadata().create_folder(&canonical, now_ms)?;
+            Ok(())
+        })?;
+        let _ = self.maybe_flush_manifest_at(now_ms)?;
+        Ok(())
+    }
+
+    /// Renames or moves a file or folder subtree (online-only in v1 per ADR-0002).
+    pub fn rename(&self, from_path: &str, to_path: &str) -> RemoteResult<()> {
+        self.rename_at(from_path, to_path, now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::rename`] for testing.
+    pub fn rename_at(&self, from_path: &str, to_path: &str, now_ms: i64) -> RemoteResult<()> {
+        self.require_online()?;
+        let from = normalize_non_root_path(from_path)?;
+        let to = normalize_non_root_path(to_path)?;
+        reject_virtual_trash_path(&from)?;
+        reject_virtual_trash_path(&to)?;
+        self.with_store(|store| {
+            store.metadata().rename_or_move(&from, &to, now_ms)?;
+            Ok(())
+        })?;
+        let _ = self.maybe_flush_manifest_at(now_ms)?;
+        Ok(())
+    }
+
+    /// Soft-deletes an active file or folder subtree into virtual Trash (online-only).
+    ///
+    /// Telegram messages remain intact and reference-counted while in Trash (ADR-0005).
+    pub fn move_to_trash(&self, drive_path: &str) -> RemoteResult<Vec<TrashEntry>> {
+        self.move_to_trash_at(drive_path, now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::move_to_trash`] for testing.
+    pub fn move_to_trash_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<Vec<TrashEntry>> {
+        self.require_online()?;
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        let trashed =
+            self.with_store(|store| Ok(store.metadata().move_to_trash(&canonical, now_ms)?))?;
+        let _ = self.maybe_flush_manifest_at(now_ms)?;
+        Ok(trashed)
+    }
+
+    /// Restores a virtual Trash entry back to its original path or `target_path_override`
+    /// (online-only).
+    pub fn restore_from_trash(
+        &self,
+        trash_id: &str,
+        target_path_override: Option<&str>,
+    ) -> RemoteResult<DriveNode> {
+        self.restore_from_trash_at(trash_id, target_path_override, now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::restore_from_trash`] for testing.
+    pub fn restore_from_trash_at(
+        &self,
+        trash_id: &str,
+        target_path_override: Option<&str>,
+        now_ms: i64,
+    ) -> RemoteResult<DriveNode> {
+        self.require_online()?;
+        if let Some(override_path) = target_path_override {
+            let norm = normalize_non_root_path(override_path)?;
+            reject_virtual_trash_path(&norm)?;
+        }
+        let restored = self.with_store(|store| {
+            Ok(store
+                .metadata()
+                .restore_from_trash(trash_id, target_path_override, now_ms)?)
+        })?;
+        let _ = self.maybe_flush_manifest_at(now_ms)?;
+        Ok(restored)
+    }
+
+    /// Permanently deletes a single virtual Trash entry, invoking TDLib `deleteMessages` ONLY for
+    /// `message_id`s whose active+Trash reference count hit zero (ADR-0005).
+    pub fn permanently_delete_trash_entry(&self, trash_id: &str) -> RemoteResult<Vec<i64>> {
+        self.permanently_delete_trash_entry_at(trash_id, now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::permanently_delete_trash_entry`] for testing.
+    pub fn permanently_delete_trash_entry_at(
+        &self,
+        trash_id: &str,
+        now_ms: i64,
+    ) -> RemoteResult<Vec<i64>> {
+        self.require_online()?;
+        let channel = self.ensure_drive_channel()?;
+        let unreferenced = self.with_store(|store| {
+            Ok(store
+                .metadata()
+                .permanently_delete_trash_entry(trash_id, now_ms)?)
+        })?;
+        self.delete_unreferenced_messages(channel.chat_id, &unreferenced)?;
+        let _ = self.maybe_flush_manifest_at(now_ms)?;
+        Ok(unreferenced)
+    }
+
+    /// Empties the entire virtual Trash, invoking TDLib `deleteMessages` ONLY for `message_id`s
+    /// whose active+Trash reference count hit zero (ADR-0005).
+    pub fn empty_trash(&self) -> RemoteResult<Vec<i64>> {
+        self.empty_trash_at(now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::empty_trash`] for testing.
+    pub fn empty_trash_at(&self, now_ms: i64) -> RemoteResult<Vec<i64>> {
+        self.require_online()?;
+        let channel = self.ensure_drive_channel()?;
+        let unreferenced = self.with_store(|store| Ok(store.metadata().empty_trash(now_ms)?))?;
+        self.delete_unreferenced_messages(channel.chat_id, &unreferenced)?;
+        let _ = self.maybe_flush_manifest_at(now_ms)?;
+        Ok(unreferenced)
+    }
+
+    /// Permanently deletes an active file or folder subtree without placing it in Trash, invoking
+    /// TDLib `deleteMessages` ONLY for `message_id`s whose active+Trash reference count hit zero
+    /// (ADR-0005).
+    pub fn permanent_delete(&self, drive_path: &str) -> RemoteResult<Vec<i64>> {
+        self.permanent_delete_at(drive_path, now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::permanent_delete`] for testing.
+    pub fn permanent_delete_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<Vec<i64>> {
+        self.require_online()?;
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        let channel = self.ensure_drive_channel()?;
+        let unreferenced = self.with_store(|store| {
+            Ok(store
+                .metadata()
+                .permanently_delete_active(&canonical, now_ms)?)
+        })?;
+        self.delete_unreferenced_messages(channel.chat_id, &unreferenced)?;
+        let _ = self.maybe_flush_manifest_at(now_ms)?;
+        Ok(unreferenced)
+    }
+
+    /// Unified delete entry point for [`crate::Remotes::delete`]: soft-deletes active Drive paths
+    /// to virtual Trash, or permanently deletes an entry addressed under `/.trash/<id-or-name>`.
+    pub fn delete_path(&self, drive_path: &str) -> RemoteResult<()> {
+        let canonical = normalize_non_root_path(drive_path)?;
+        if let Some(trash_sub) = canonical.strip_prefix("/.trash/") {
+            let entries = self.list_trash()?;
+            let found = entries
+                .iter()
+                .find(|e| e.id == trash_sub || leaf_name(&e.original_path) == trash_sub)
+                .ok_or(RemoteError::NotFound)?;
+            let _ = self.permanently_delete_trash_entry(&found.id)?;
+            return Ok(());
+        }
+        let _ = self.move_to_trash(&canonical)?;
+        Ok(())
+    }
+
+    // ─── Durable Upload Queue, SHA-256 dedup, & live-edit save-back (ADR-0002/0003/0005) ─────
+
+    /// Persists a new upload job into the durable SQLite Upload Queue (works offline and online).
+    pub fn enqueue_upload(&self, req: EnqueueUpload) -> RemoteResult<UploadJob> {
+        self.enqueue_upload_at(req, now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::enqueue_upload`] for testing.
+    pub fn enqueue_upload_at(&self, req: EnqueueUpload, now_ms: i64) -> RemoteResult<UploadJob> {
+        let canonical = normalize_non_root_path(&req.target_drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        self.with_store(|store| Ok(store.upload_queue().enqueue(req, now_ms)?))
+    }
+
+    /// Enqueues a live-edit save-back for an opened file in the Content Cache (ADR-0005).
+    pub fn enqueue_live_edit(
+        &self,
+        local_source_path: impl Into<PathBuf>,
+        target_drive_path: impl Into<String>,
+    ) -> RemoteResult<UploadJob> {
+        self.enqueue_upload(EnqueueUpload {
+            local_source_path: local_source_path.into(),
+            target_drive_path: target_drive_path.into(),
+            collision_policy: CollisionPolicy::Replace,
+            is_live_edit: true,
+        })
+    }
+
+    /// Lists jobs in the durable SQLite Upload Queue.
+    pub fn list_upload_queue(&self, include_done: bool) -> RemoteResult<Vec<UploadJob>> {
+        self.with_store(|store| Ok(store.upload_queue().list(include_done)?))
+    }
+
+    /// Processes a single eligible job from the durable Upload Queue.
+    pub fn process_upload_queue_once(&self) -> RemoteResult<QueueStepOutcome> {
+        self.process_upload_queue_once_at(now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::process_upload_queue_once`] for testing.
+    pub fn process_upload_queue_once_at(&self, now_ms: i64) -> RemoteResult<QueueStepOutcome> {
+        if !self.is_online() {
+            return Ok(QueueStepOutcome::Offline);
+        }
+
+        let Some(job) =
+            self.with_store(|store| Ok(store.upload_queue().claim_next_ready(now_ms)?))?
+        else {
+            return Ok(QueueStepOutcome::Empty);
+        };
+
+        self.run_claimed_upload_job(job, now_ms)
+    }
+
+    fn run_claimed_upload_job(
+        &self,
+        job: UploadJob,
+        now_ms: i64,
+    ) -> RemoteResult<QueueStepOutcome> {
+        let Ok(meta) = fs::metadata(&job.local_source_path) else {
+            let msg = format!(
+                "local source file missing: {}",
+                job.local_source_path.display()
+            );
+            self.with_store(|store| {
+                store
+                    .upload_queue()
+                    .mark_missing_source(job.id, &msg, now_ms)?;
+                Ok(())
+            })?;
+            return Ok(QueueStepOutcome::Empty);
+        };
+        let file_size = meta.len();
+
+        if let Err(TdError::FileTooLarge {
+            size,
+            limit,
+            is_premium,
+        }) = validate_file_size(file_size, self.is_premium())
+        {
+            self.with_store(|store| {
+                let _ = store.upload_queue().cancel(job.id)?;
+                Ok(())
+            })?;
+            return Ok(QueueStepOutcome::RejectedTooLarge {
+                job_id: job.id,
+                size,
+                limit,
+                is_premium,
+            });
+        }
+
+        let resolved_path = self.with_store(|store| {
+            Ok(store
+                .metadata()
+                .resolve_collision_path(&job.target_drive_path, job.collision_policy)?)
+        })?;
+        let Some(resolved_path) = resolved_path else {
+            self.with_store(|store| {
+                store.upload_queue().mark_done(job.id, now_ms)?;
+                Ok(())
+            })?;
+            return Ok(QueueStepOutcome::Skipped {
+                job_id: job.id,
+                target_path: job.target_drive_path,
+            });
+        };
+
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(now_ms);
+
+        self.finish_claimed_upload_job(&job, &resolved_path, file_size, mtime_ms, now_ms)
+    }
+
+    fn finish_claimed_upload_job(
+        &self,
+        job: &UploadJob,
+        resolved_path: &str,
+        file_size: u64,
+        mtime_ms: i64,
+        now_ms: i64,
+    ) -> RemoteResult<QueueStepOutcome> {
+        match self.execute_dedup_or_upload(
+            &job.local_source_path,
+            resolved_path,
+            file_size,
+            mtime_ms,
+            job.is_live_edit,
+            now_ms,
+        ) {
+            Ok(outcome) => {
+                self.with_store(|store| {
+                    store.upload_queue().mark_done(job.id, now_ms)?;
+                    Ok(())
+                })?;
+                let _ = self.maybe_flush_manifest_at(now_ms);
+                Ok(QueueStepOutcome::Uploaded {
+                    job_id: job.id,
+                    outcome,
+                })
+            }
+            Err(UploadFailure::Retryable(td_err)) => {
+                let backoff_ms = retry_backoff_ms(&td_err, job.retry_count);
+                let err_text = td_err.to_string();
+                self.with_store(|store| {
+                    let _ = store
+                        .upload_queue()
+                        .mark_retryable_failure(job.id, &err_text, backoff_ms, now_ms)?;
+                    Ok(())
+                })?;
+                Ok(QueueStepOutcome::DeferredRetry {
+                    job_id: job.id,
+                    retry_after_ms: backoff_ms,
+                    error: err_text,
+                })
+            }
+            Err(UploadFailure::Fatal(err)) => {
+                let err_text = err.to_string();
+                let _ = self.with_store(|store| {
+                    let _ = store.upload_queue().mark_retryable_failure(
+                        job.id,
+                        &err_text,
+                        MAX_RETRY_BACKOFF_MS,
+                        now_ms,
+                    )?;
+                    Ok(())
+                });
+                Err(err)
+            }
+        }
+    }
+
+    /// Streams `len` bytes from `reader` and uploads them to `drive_path` (adapter for
+    /// [`crate::Remotes::upload_file`]).
+    ///
+    /// - Enforces Telegram's native 2 GB / 4 GB limit upfront (ADR-0003).
+    /// - When online, deduplicates by SHA-256 or uploads immediately as a lossless Telegram
+    ///   document with Caption Metadata.
+    /// - When offline, persists the staged payload into the durable SQLite Upload Queue so it
+    ///   uploads automatically on reconnect (ADR-0002).
+    pub fn upload_stream(
+        &self,
+        drive_path: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
+        if sink.cancelled() {
+            return Err(RemoteError::Cancelled);
+        }
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        validate_file_size(len, self.is_premium())?;
+
+        let staging_path = self.next_staging_path("bin");
+        if let Some(parent) = staging_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let written = match stream_to_file(reader, &staging_path, sink) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = fs::remove_file(&staging_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = validate_file_size(written, self.is_premium()) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(err.into());
+        }
+
+        let now_ms = now_epoch_ms();
+        if !self.is_online() {
+            let _ = self.enqueue_upload_at(
+                EnqueueUpload {
+                    local_source_path: staging_path,
+                    target_drive_path: canonical,
+                    collision_policy: CollisionPolicy::Replace,
+                    is_live_edit: false,
+                },
+                now_ms,
+            )?;
+            return Ok(());
+        }
+
+        let result =
+            self.execute_dedup_or_upload(&staging_path, &canonical, written, now_ms, false, now_ms);
+        let _ = fs::remove_file(&staging_path);
+        match result {
+            Ok(_) => {
+                let _ = self.maybe_flush_manifest_at(now_ms);
+                Ok(())
+            }
+            Err(UploadFailure::Retryable(td_err)) => Err(td_err.into()),
+            Err(UploadFailure::Fatal(err)) => Err(err),
+        }
+    }
+
+    // ─── Internal transfer helpers ────────────────────────────────────────────────────────────
+
+    fn require_file_node(&self, canonical: &str) -> RemoteResult<DriveNode> {
+        let node = self.with_store(|store| {
+            store
+                .metadata()
+                .stat(canonical)?
+                .ok_or(RemoteError::NotFound)
+        })?;
+        if node.is_folder {
+            return Err(RemoteError::Server(format!("not a file: {canonical}")));
+        }
+        Ok(node)
+    }
+
+    fn ensure_file_cached(&self, node: &DriveNode, now_ms: i64) -> RemoteResult<PathBuf> {
+        let msg_id = node.telegram_message_id.ok_or_else(|| {
+            RemoteError::Server(format!(
+                "file '{}' has no Telegram message reference",
+                node.path
+            ))
+        })?;
+        let cache_key = cache_key_for_node(node).unwrap_or_else(|| format!("msg:{msg_id}"));
+
+        // 1. Offline-capable Content Cache lookup.
+        if let Some(hit) = self.with_store(|store| {
+            Ok(store
+                .content_cache()
+                .get(&cache_key, CacheEntryKind::File, now_ms)?)
+        })? {
+            return Ok(hit);
+        }
+
+        // 2. Cache miss requires an active connection to Telegram.
+        self.require_online()?;
+        let channel = self.ensure_drive_channel()?;
+
+        let msg = match self.client.get_message(channel.chat_id, msg_id) {
+            Ok(msg) => msg,
+            Err(err) if is_deleted_message_error(&err) => {
+                return Err(RemoteError::Server(format!(
+                    "File '{}' was deleted in Telegram outside ARC Drive (message {msg_id}); clean up the broken Manifest entry to reconcile",
+                    node.path
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let Some(doc) = msg.document() else {
+            return Err(RemoteError::Server(format!(
+                "File '{}' was deleted or replaced in Telegram outside ARC Drive (message {msg_id})",
+                node.path
+            )));
+        };
+
+        let local_downloaded = if doc.file.local.is_downloading_completed
+            && let Some(path) = &doc.file.local.path
+            && path.is_file()
+        {
+            path.clone()
+        } else {
+            let td_file = self
+                .client
+                .download_file(DownloadOptions::full_sync(doc.file.id))?;
+            td_file.local.path.ok_or_else(|| {
+                RemoteError::Server(format!(
+                    "TDLib downloadFile did not return a local path for '{}'",
+                    node.path
+                ))
+            })?
+        };
+
+        let ext = (!node.extension.is_empty()).then_some(node.extension.as_str());
+        let put = self.with_store(|store| {
+            Ok(store.content_cache().put_file(
+                &cache_key,
+                CacheEntryKind::File,
+                ext,
+                &local_downloaded,
+                now_ms,
+            )?)
+        })?;
+        Ok(put.path)
+    }
+
+    fn execute_dedup_or_upload(
+        &self,
+        local_source_path: &Path,
+        resolved_drive_path: &str,
+        file_size: u64,
+        mtime_ms: i64,
+        is_live_edit: bool,
+        now_ms: i64,
+    ) -> Result<UploadOutcome, UploadFailure> {
+        let sha256 = hash_file(local_source_path)
+            .map_err(|err| UploadFailure::Fatal(RemoteError::from(err)))?;
+
+        // 1. Check SHA-256 dedup across active + Trash entries (ADR-0005).
+        let dedup_hit = self
+            .with_store(|store| Ok(store.metadata().find_dedup_target(&sha256)?))
+            .map_err(UploadFailure::Fatal)?;
+
+        let (message_id, telegram_file_id, deduplicated) = if let Some(hit) = dedup_hit {
+            (hit.telegram_message_id, hit.telegram_file_id, true)
+        } else {
+            let channel = self.ensure_drive_channel().map_err(UploadFailure::Fatal)?;
+            let caption = encode_caption(&CaptionMetadata {
+                path: resolved_drive_path.to_owned(),
+                size: Some(file_size),
+                modified_at: Some(mtime_ms),
+                sha256: Some(sha256.clone()),
+                mime_type: None,
+            })
+            .map_err(|err| UploadFailure::Fatal(RemoteError::from(err)))?;
+
+            let req =
+                UploadDocumentRequest::new(channel.chat_id, local_source_path, file_size, caption);
+            let sent = self.client.send_document(&req).map_err(|err| {
+                if err.is_retryable() {
+                    UploadFailure::Retryable(err)
+                } else {
+                    UploadFailure::Fatal(err.into())
+                }
+            })?;
+            let remote_id = sent
+                .document()
+                .map_or_else(|| format!("msg_{}", sent.id), document_file_id);
+            (sent.id, remote_id, false)
+        };
+
+        let file_ref = FileReference::new(
+            resolved_drive_path,
+            file_size,
+            mtime_ms,
+            Some(sha256.clone()),
+            message_id,
+            telegram_file_id.clone(),
+            None,
+        )
+        .map_err(|err| UploadFailure::Fatal(RemoteError::from(err)))?;
+
+        let ext = (!file_ref.extension.is_empty()).then(|| file_ref.extension.clone());
+
+        let orphaned_msg_id = self
+            .with_store(|store| {
+                let orphaned = if is_live_edit {
+                    store.metadata().replace_file_live_edit(
+                        resolved_drive_path,
+                        file_ref,
+                        now_ms,
+                    )?
+                } else {
+                    store.metadata().upsert_file(file_ref, now_ms)?
+                };
+                // Best-effort cache warm so newly uploaded files are readable offline immediately.
+                let _ = store.content_cache().put_file(
+                    &sha256,
+                    CacheEntryKind::File,
+                    ext.as_deref(),
+                    local_source_path,
+                    now_ms,
+                );
+                Ok(orphaned)
+            })
+            .map_err(UploadFailure::Fatal)?;
+
+        if let Some(old_id) = orphaned_msg_id {
+            let channel = self.ensure_drive_channel().map_err(UploadFailure::Fatal)?;
+            self.delete_unreferenced_messages(channel.chat_id, &[old_id])
+                .map_err(UploadFailure::Fatal)?;
+        }
+
+        Ok(UploadOutcome {
+            path: resolved_drive_path.to_owned(),
+            size: file_size,
+            sha256,
+            message_id,
+            telegram_file_id,
+            deduplicated,
+            deleted_superseded_message_id: orphaned_msg_id,
+        })
+    }
+
+    fn delete_unreferenced_messages(&self, chat_id: i64, message_ids: &[i64]) -> RemoteResult<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        self.retry_flood_wait(|| self.client.delete_messages(chat_id, message_ids, true))
+    }
+}
+
+enum UploadFailure {
+    Retryable(TdError),
+    Fatal(RemoteError),
+}
+
+fn stream_to_file(
+    reader: &mut dyn Read,
+    dest: &Path,
+    sink: &dyn TransferSink,
+) -> RemoteResult<u64> {
+    let mut out = File::create(dest)?;
+    let mut buf = vec![0u8; IO_CHUNK];
+    let mut total = 0u64;
+    loop {
+        if sink.cancelled() {
+            return Err(RemoteError::Cancelled);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            out.flush()?;
+            return Ok(total);
+        }
+        out.write_all(&buf[..n])?;
+        total = total.saturating_add(n as u64);
+        sink.add_bytes(n as u64);
+    }
+}
+
+fn reject_virtual_trash_path(canonical: &str) -> RemoteResult<()> {
+    if canonical == TRASH_PATH || canonical.starts_with("/.trash/") {
+        return Err(RemoteError::Server(format!(
+            "cannot directly mutate virtual Trash path '{canonical}'; use Trash operations"
+        )));
+    }
+    Ok(())
+}
+
+fn leaf_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn is_deleted_message_error(err: &TdError) -> bool {
+    match err {
+        TdError::Api { code: 404, .. } => true,
+        TdError::Api { message, .. } => {
+            let upper = message.to_ascii_uppercase();
+            upper.contains("MESSAGE_NOT_FOUND")
+                || upper.contains("MESSAGE NOT FOUND")
+                || upper.contains("MESSAGE_ID_INVALID")
+        }
+        _ => false,
+    }
+}
+
+fn retry_backoff_ms(err: &TdError, retry_count: u32) -> u64 {
+    if let Some(secs) = err.flood_wait_secs() {
+        return secs.max(1).saturating_mul(1_000);
+    }
+    let exp = retry_count.min(10);
+    BASE_RETRY_BACKOFF_MS
+        .saturating_mul(1u64 << exp)
+        .min(MAX_RETRY_BACKOFF_MS)
+}
