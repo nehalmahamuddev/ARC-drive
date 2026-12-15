@@ -48,6 +48,8 @@ flate2.workspace = true
 foldhash = "0.2"
 # The program out of a Linux release tarball (`update.rs`); arke-core has it already
 tar.workspace = true
+# Live-edit file watching for opened ARC Drive files (ADR-0005)
+notify.workspace = true
 
 # GPUI's Linux platform: without a window system it runs headless and opens no window.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -1860,29 +1860,50 @@ impl Render for HomePage {
             );
             drives.push(card.into_any_element());
         }
-        // Network: mapped drives and recently opened shares
-        let mut net: Vec<(String, PathBuf)> = self
-            .places
-            .iter()
-            .filter(|p| !network_hidden && matches!(p.kind, PlaceKind::Drive { remote: true, .. }))
-            .map(|p| {
-                (
-                    crate::place_names::place_label(&self.names, p),
-                    p.path.clone(),
-                )
-            })
-            .collect();
+        // Network: ARC Drive places, mapped drives and recently opened shares
+        let mut net: Vec<(String, PathBuf, Icon)> = Vec::new();
+        if !network_hidden {
+            net.push((
+                t!("tg_drive.name").into_owned(),
+                PathBuf::from(crate::tg_bridge::TG_DRIVE_ROOT),
+                Icon::Cloud,
+            ));
+            net.push((
+                t!("tg_drive.inbox").into_owned(),
+                PathBuf::from(crate::tg_bridge::TG_INBOX_PATH),
+                Icon::Folder,
+            ));
+            net.push((
+                t!("tg_drive.trash").into_owned(),
+                PathBuf::from(crate::tg_bridge::TG_TRASH_PATH),
+                Icon::Trash,
+            ));
+        }
+        net.extend(
+            self.places
+                .iter()
+                .filter(|p| {
+                    !network_hidden && matches!(p.kind, PlaceKind::Drive { remote: true, .. })
+                })
+                .map(|p| {
+                    (
+                        crate::place_names::place_label(&self.names, p),
+                        p.path.clone(),
+                        Icon::NetDrive,
+                    )
+                }),
+        );
         for share in self.shares.iter().filter(|_| !network_hidden) {
-            if !net.iter().any(|(_, p)| arke_core::path::same(p, share)) {
+            if !net.iter().any(|(_, p, _)| arke_core::path::same(p, share)) {
                 let label = crate::place_names::shown_name(&self.names, share)
                     .unwrap_or_else(|| share.display().to_string());
-                net.push((label, share.clone()));
+                net.push((label, share.clone(), Icon::NetDrive));
             }
         }
         let net: Vec<AnyElement> = net
             .into_iter()
             .enumerate()
-            .map(|(ix, (label, path))| {
+            .map(|(ix, (label, path, icon))| {
                 // The path under the name, unless the name already is the path, or it is a
                 // mapped drive's `Z:\`, whose letter the name already ends with.
                 let detail = (label != path.display().to_string()
@@ -1892,7 +1913,7 @@ impl Render for HomePage {
                 let card = Self::place_card(
                     id,
                     self.card_picked(id),
-                    Icon::NetDrive,
+                    icon,
                     self.card_name(&path, label),
                     detail,
                     None,

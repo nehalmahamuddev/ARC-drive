@@ -232,7 +232,22 @@ impl Scope {
         match self {
             Self::Here => t!("scope.here"),
             Self::Subfolders => t!("scope.subfolders"),
-            Self::Computer => t!("scope.computer"),
+            Self::Computer => {
+                if crate::prefs::enable_local_drives() {
+                    t!("scope.computer")
+                } else {
+                    t!("tg_drive.search_scope")
+                }
+            }
+        }
+    }
+
+    /// Scope label taking into account whether the active pane is searching ARC Drive (`tg://`).
+    pub(crate) fn label_for(self, tg_drive: bool) -> Cow<'static, str> {
+        if self == Self::Computer && tg_drive {
+            t!("tg_drive.search_scope")
+        } else {
+            self.label()
         }
     }
 
@@ -690,24 +705,58 @@ impl Explorer {
             .on_key_down(cx.listener(Self::panel_key_down))
     }
 
-    /// Query "this PC" in the background and swap in results when they arrive (dropped if the text
-    /// or scope changed meanwhile). Old results stay until then to avoid flicker.
+    /// Whether whole-drive search in this pane should route to ARC Drive's offline SQLite FTS5
+    /// index (`nodes_fts`) instead of `arke-indexd`: true when browsing `tg://` or when local
+    /// drives are disabled and a [`TelegramDrive`] backend is active.
+    pub(crate) fn uses_tg_search(&self) -> bool {
+        self.current_path()
+            .and_then(arke_core::remote::RemoteUrl::from_path)
+            .is_some_and(|u| u.scheme.is_telegram())
+            || (!crate::prefs::enable_local_drives() && self.services.remotes.telegram().is_some())
+    }
+
+    fn active_tg_drive(&self, cx: &App) -> Option<Arc<arke_remote::tg::TelegramDrive>> {
+        self.services
+            .remotes
+            .telegram()
+            .or_else(|| crate::tg_bridge::TgRuntime::drive(cx))
+    }
+
+    /// Query "this PC" (or ARC Drive SQLite FTS5) in the background and swap in results when they
+    /// arrive (dropped if the text or scope changed meanwhile). Old results stay until then to
+    /// avoid flicker.
     pub(crate) fn run_global(&mut self, cx: &mut Context<Self>) {
         self.watch_global(cx);
         self.pc_query.serial += 1;
         let serial = self.pc_query.serial;
         // The index has names only: `content:` is left out (the result area says so).
         let query = iq::without_content(&self.query).trim().to_string();
-        let search = GlobalSearch::global(cx).and_then(|g| {
-            let g = g.read(cx);
-            self.pc_query.count = g.total_count();
-            if query.is_empty() || !g.enabled() {
+        let search = if self.uses_tg_search()
+            && let Some(drive) = self.active_tg_drive(cx)
+        {
+            if query.is_empty() {
                 None
             } else {
-                // Similar names (#396) only once asked for, or when none match as typed.
-                g.search(query.clone(), MAX_COMPUTER_HITS, self.similar_opened(), cx)
+                Some(crate::global_search::search_telegram_async(
+                    drive,
+                    query,
+                    None,
+                    MAX_COMPUTER_HITS,
+                    cx,
+                ))
             }
-        });
+        } else {
+            GlobalSearch::global(cx).and_then(|g| {
+                let g = g.read(cx);
+                self.pc_query.count = g.total_count();
+                if query.is_empty() || !g.enabled() {
+                    None
+                } else {
+                    // Similar names (#396) only once asked for, or when none match as typed.
+                    g.search(query.clone(), MAX_COMPUTER_HITS, self.similar_opened(), cx)
+                }
+            })
+        };
         let Some(search) = search else {
             self.pc_query.task = None;
             self.search.results = None;
@@ -798,10 +847,11 @@ impl Explorer {
                 .is_none_or(|r| r.hits.is_empty() && !r.searching)
     }
 
-    /// Placeholder for "this PC" when there's nothing to list yet (off, no text, still indexing);
-    /// `None` once there are results.
+    /// Placeholder for "this PC" (or ARC Drive) when there's nothing to list yet (off, no text,
+    /// still indexing); `None` once there are results.
     pub(super) fn computer_placeholder(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !Self::computer_enabled(cx) {
+        let tg_active = self.uses_tg_search() && self.active_tg_drive(cx).is_some();
+        if !tg_active && !Self::computer_enabled(cx) {
             return Some(Self::computer_off_state(cx));
         }
         if iq::has_content_term(&self.query) {
@@ -940,7 +990,7 @@ impl Explorer {
             Scope::Subfolders => self.search_in_name(),
             Scope::Computer => None,
         };
-        folder.unwrap_or_else(|| scope.label().to_string())
+        folder.unwrap_or_else(|| scope.label_for(self.uses_tg_search()).to_string())
     }
 
     /// While search results show in place of the folder (subfolders or this PC, with something
@@ -951,7 +1001,9 @@ impl Explorer {
             return None;
         }
         Some(match self.scope() {
-            Scope::Computer => Scope::Computer.label().into_owned(),
+            Scope::Computer => Scope::Computer
+                .label_for(self.uses_tg_search())
+                .into_owned(),
             Scope::Here | Scope::Subfolders => self
                 .search_in_name()
                 .unwrap_or_else(|| self.folder_title().to_string()),
@@ -1003,6 +1055,9 @@ impl Explorer {
             (Scope::Subfolders, None) => t!("filter.search_placeholder", locale = locale),
             (Scope::Subfolders, Some(name)) => {
                 t!("filter.search_in_placeholder", name = name, locale = locale)
+            }
+            (Scope::Computer, _) if self.uses_tg_search() => {
+                t!("tg_drive.search_placeholder", locale = locale)
             }
             (Scope::Computer, _) => t!("filter.computer_placeholder", locale = locale),
         }

@@ -723,7 +723,6 @@ pub(crate) fn point_to_select() -> bool {
 }
 
 /// Whether local disks, quick-access local folders, and local drives are shown in Home/Sidebar.
-#[expect(dead_code, reason = "read by shell views and Wave 2 drive gating")]
 pub(crate) fn enable_local_drives() -> bool {
     ENABLE_LOCAL_DRIVES.load(Ordering::Relaxed)
 }

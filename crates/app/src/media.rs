@@ -476,7 +476,8 @@ impl MediaKey {
     pub(crate) fn unread(dir: &Path, entry: &Entry, thumbnails: bool) -> Option<Self> {
         if thumbnails
             && can_device_thumbnail(entry)
-            && arke_core::remote::RemoteUrl::from_path(dir).is_some_and(|url| url.scheme.is_mtp())
+            && arke_core::remote::RemoteUrl::from_path(dir)
+                .is_some_and(|url| url.scheme.is_mtp() || url.scheme.is_telegram())
         {
             let path = dir.join(&*entry.name);
             if !has_no_preview(&path, entry) {

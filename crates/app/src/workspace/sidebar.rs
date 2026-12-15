@@ -137,6 +137,10 @@ pub(super) enum SidebarAction {
     TabsToSide,
     /// Windows "Map network drive" dialog.
     MapDrive,
+    /// Opens the ARC Drive Telegram sign-in dialog.
+    TgSignIn,
+    /// Opens the ARC Drive logout confirmation dialog.
+    TgSignOut,
     /// Windows "Disconnect network drive" dialog.
     DisconnectDrive(PathBuf),
     /// Eject a removable drive.

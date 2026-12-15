@@ -66,7 +66,8 @@ pub(super) const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         A::EjectDrive(_) => Icon::ArrowUp,
         A::FormatDrive(_) => Icon::Drive,
         A::DiskCleanup(_) | A::EmptyRecycleBin => Icon::Trash,
-        A::DisconnectDrive(_) => Icon::Power,
+        A::DisconnectDrive(_) | A::TgSignOut => Icon::Power,
+        A::TgSignIn => Icon::Cloud,
         A::MapDrive => Icon::NetDrive,
         A::ToggleSearchNetwork(_) => Icon::Search,
         A::RequireSecure(_) => Icon::Globe,
@@ -155,6 +156,8 @@ fn access_name(label: &str, action: &SidebarAction) -> Option<&'static str> {
         A::MoreOptions(_) => "more",
         A::HidePlace(_) => "hide_place",
         A::MapDrive
+        | A::TgSignIn
+        | A::TgSignOut
         | A::RemoveRecent(_)
         | A::SetSidebarPeek(_)
         | A::ToggleFollow(_)
@@ -222,6 +225,8 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         | A::ForgetShare(_)
         | A::ForgetRemote(_)
         | A::RequireSecure(_)
+        | A::TgSignIn
+        | A::TgSignOut
         | A::MapDrive => 2,
         A::OpenTerminal(_)
         | A::OpenInExplorer(_)
@@ -514,6 +519,11 @@ impl Workspace {
                     t!("sidebar.forget_share"),
                     SidebarAction::ForgetShare(place.clone()),
                 ));
+            }
+            if arke_core::remote::RemoteUrl::from_path(path).is_some_and(|u| u.scheme.is_telegram())
+            {
+                items.push(row(t!("tg_drive.sign_out"), SidebarAction::TgSignOut));
+                items.push(row(t!("tg_drive.sign_in"), SidebarAction::TgSignIn));
             }
             if settings.remote_places.iter().any(|p| p.url == path) {
                 // Only offered once plain http was allowed for it, so the choice stays visible

@@ -295,6 +295,19 @@ impl Render for Workspace {
             .children(self.render_recycle_ask())
             .children(self.dialogs.net())
             .children(self.dialogs.archive_password())
+            .children(self.dialogs.tg_auth().map(|auth| {
+                div()
+                    .id("tg-auth-veil")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .occlude()
+                    .bg(theme::scrim())
+                    .child(auth)
+            }))
+            .children(self.dialogs.tg_logout())
             .children(self.saved.panel())
             .children(self.palette.open.as_ref().map(|(palette, _)| {
                 // Ctrl+T: clicking the backdrop closes it.

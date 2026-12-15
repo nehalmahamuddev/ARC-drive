@@ -230,7 +230,10 @@ impl Workspace {
             pinned = Some(store.settings.last_pinned_tabs()).filter(|s| !s.tabs.is_empty());
         }
         match start {
-            crate::settings::StartLocation::Home => {}
+            crate::settings::StartLocation::Home => {
+                let local_drives = store.settings.enable_local_drives;
+                self.start_on_tg_drive(local_drives, window, cx);
+            }
             crate::settings::StartLocation::HomePage => self.open_home_as(false, true, window, cx),
             crate::settings::StartLocation::LastFolder => {
                 if let Some(last) = store.last_session_folder.clone() {
@@ -270,6 +273,39 @@ impl Workspace {
         // and it stays the active one.
         if let Some(pinned) = pinned {
             self.restore_session_before(&pinned, window, cx);
+        }
+    }
+
+    /// When local drives are disabled and [`crate::tg_bridge::TgRuntime`] is active, navigates
+    /// startup to `tg://drive` and opens the Telegram sign-in panel if unauthenticated.
+    fn start_on_tg_drive(
+        &mut self,
+        local_drives: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if local_drives || cx.try_global::<crate::tg_bridge::TgRuntime>().is_none() {
+            return;
+        }
+        let target = crate::tg_bridge::default_startup_location(
+            false,
+            crate::tg_bridge::TgRuntime::has_session_or_cache(cx),
+        );
+        self.active_view()
+            .update(cx, |v, cx| v.navigate(target, NavKind::New, cx));
+        if crate::tg_bridge::TgRuntime::needs_auth_gate(local_drives, cx)
+            && self.dialogs.tg_auth().is_none()
+        {
+            let view = self.active_view().clone();
+            self.open_tg_auth(
+                crate::tg_auth::TgAuthState::Loading,
+                Some((
+                    view,
+                    std::path::PathBuf::from(crate::tg_bridge::TG_DRIVE_ROOT),
+                )),
+                window,
+                cx,
+            );
         }
     }
 

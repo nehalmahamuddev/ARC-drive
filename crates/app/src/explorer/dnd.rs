@@ -981,10 +981,12 @@ pub(crate) fn common_volume(paths: &[PathBuf]) -> Option<String> {
 /// What kind of place the folder at `path` is, for the drop policy.
 pub(crate) fn dest_kind(path: &Path) -> DestKind {
     if let Some(url) = arke_core::remote::RemoteUrl::from_path(path) {
-        return if url.scheme.is_mtp() {
-            DestKind::Phone
-        } else {
-            DestKind::Remote
+        return match url.scheme {
+            arke_core::remote::Scheme::Mtp => DestKind::Phone,
+            arke_core::remote::Scheme::Telegram
+            | arke_core::remote::Scheme::Sftp
+            | arke_core::remote::Scheme::Dav
+            | arke_core::remote::Scheme::Davs => DestKind::Remote,
         };
     }
     match path.components().next() {

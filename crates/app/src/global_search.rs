@@ -616,6 +616,9 @@ impl GlobalSearch {
     /// Query in the background; `None` when there's no index yet. Names that match as typed
     /// come first (#396); similar ones (fuzzy) are looked for when `similar` asks, or when nothing
     /// matches as typed, and only if the query can have any ([`iq::has_similar`]).
+    ///
+    /// When local drives are disabled and an ARC Drive [`TelegramDrive`] backend is active,
+    /// routes directly to SQLite FTS5 (`nodes_fts`) without needing `arke-indexd` (ADR-0002).
     pub(crate) fn search(
         &self,
         query: String,
@@ -623,6 +626,11 @@ impl GlobalSearch {
         similar: bool,
         cx: &App,
     ) -> Option<Task<Found>> {
+        if !crate::prefs::enable_local_drives()
+            && let Some(drive) = crate::tg_bridge::TgRuntime::drive(cx)
+        {
+            return Some(search_telegram_async(drive, query, None, limit, cx));
+        }
         let service = self.service.clone()?;
         let net: Vec<Arc<IndexService>> =
             self.net.iter().filter_map(|n| n.service.clone()).collect();
@@ -855,6 +863,109 @@ fn query_indexes(
         None
     };
     Some(Found { exact, similar })
+}
+
+/// Searches ARC Drive's offline SQLite FTS5 index (`nodes_fts`, ADR-0002) and converts results
+/// into [`Found`] hits rooted at `tg://drive` without needing `arke-indexd`.
+pub(crate) fn search_telegram_drive(
+    drive: &arke_remote::tg::TelegramDrive,
+    query: &str,
+    path_prefix: Option<&str>,
+    limit: usize,
+) -> Found {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Found::default();
+    }
+    let clock = crate::platform::sys::clock();
+    let parsed = iq::Query::parse(trimmed, clock);
+    let mut tg_query = arke_remote::tg_store::SearchQuery {
+        text: (!parsed.text.trim().is_empty()).then(|| parsed.text.trim().to_owned()),
+        extension: (parsed.ext.len() == 1).then(|| parsed.ext[0].clone()),
+        min_size: parsed.size.map(|(min, _)| min),
+        max_size: parsed
+            .size
+            .and_then(|(_, max)| (max < u64::MAX).then_some(max)),
+        modified_after: parsed.modified.and_then(|(s, _)| s.checked_mul(1000)),
+        modified_before: parsed.modified.and_then(|(_, e)| e.checked_mul(1000)),
+        path_prefix: path_prefix.map(str::to_owned),
+        include_folders: parsed.kind != Some(iq::Kind::File) && parsed.size.is_none(),
+        limit,
+    };
+    if tg_query.text.is_none()
+        && tg_query.extension.is_none()
+        && tg_query.min_size.is_none()
+        && tg_query.max_size.is_none()
+        && tg_query.modified_after.is_none()
+        && tg_query.modified_before.is_none()
+    {
+        tg_query.text = Some(trimmed.to_owned());
+    }
+
+    let nodes = match drive.search(&tg_query) {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            log::warn!("ARC Drive FTS5 search failed: {err}");
+            return Found::default();
+        }
+    };
+
+    let exact: Vec<IndexHit> = nodes
+        .into_iter()
+        .filter(|node| {
+            if parsed.kind == Some(iq::Kind::Folder) && !node.is_folder {
+                return false;
+            }
+            if parsed.ext.len() > 1
+                && !parsed
+                    .ext
+                    .iter()
+                    .any(|ext| ext.eq_ignore_ascii_case(&node.extension))
+            {
+                return false;
+            }
+            true
+        })
+        .enumerate()
+        .map(|(idx, node)| {
+            let full = if node.path == "/" {
+                PathBuf::from(crate::tg_bridge::TG_DRIVE_ROOT)
+            } else {
+                PathBuf::from(format!("{}{}", crate::tg_bridge::TG_DRIVE_ROOT, node.path))
+            };
+            let modified = if node.modified_at >= 0 {
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(
+                    node.modified_at.cast_unsigned(),
+                ))
+            } else {
+                None
+            };
+            let score = u32::try_from(limit.saturating_sub(idx)).unwrap_or(1);
+            IndexHit::new(full, node.is_folder, node.size, modified, Vec::new(), score)
+        })
+        .collect();
+
+    Found {
+        exact,
+        similar: None,
+    }
+}
+
+/// Runs [`search_telegram_drive`] on a background thread and returns a GPUI task with the hits.
+pub(crate) fn search_telegram_async(
+    drive: Arc<arke_remote::tg::TelegramDrive>,
+    query: String,
+    path_prefix: Option<String>,
+    limit: usize,
+    cx: &App,
+) -> Task<Found> {
+    let (tx, rx) = flume::bounded(1);
+    crate::explorer::spawn_thread("tg-fts-search", move || {
+        let found = search_telegram_drive(&drive, &query, path_prefix.as_deref(), limit);
+        let _ = tx.send(found);
+    });
+    cx.background_executor()
+        .spawn(async move { rx.recv_async().await.unwrap_or_default() })
 }
 
 /// Why [`search_published`] has nothing to search.

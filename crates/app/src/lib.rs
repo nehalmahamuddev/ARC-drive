@@ -132,6 +132,8 @@ mod shell_host;
 mod spring;
 mod texts;
 pub mod tg_auth;
+mod tg_bridge;
+mod tg_live_edit;
 #[cfg(windows)]
 mod thumb_host;
 mod touch_hold;
@@ -561,6 +563,9 @@ fn app_main(mut args: Args) {
         follow_language_setting(&store, cx);
         follow_update_route(&store, cx);
         let remotes = remote_shell::start(&store, cx);
+        if bench.is_none() {
+            tg_bridge::TgRuntime::init(&remotes, cx);
+        }
         let services = Services {
             fs: Arc::new(arke_remote::RoutingFs::new(
                 Arc::new(RealFs),
@@ -625,6 +630,7 @@ fn app_main(mut args: Args) {
             });
             update_quiet::mark_resident(resident, background);
             cx.on_app_quit(|cx| {
+                tg_bridge::TgRuntime::shutdown(cx);
                 update_quiet::on_quit(cx);
                 platform::sys::before_quit();
                 // The process ends right after: the last lines (why it quit) go in the file first.

@@ -292,6 +292,12 @@ impl Workspace {
                     cx,
                 );
             }
+            SidebarAction::TgSignIn => {
+                self.open_tg_auth(crate::tg_auth::TgAuthState::Loading, None, window, cx);
+            }
+            SidebarAction::TgSignOut => {
+                self.open_tg_logout(window, cx);
+            }
             SidebarAction::DisconnectDrive(drive) => self.disconnect_drive(drive, cx),
             SidebarAction::EjectDrive(drive) => self.eject_drive(drive, cx),
             SidebarAction::ToggleSearchNetwork(path) => {

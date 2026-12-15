@@ -791,7 +791,10 @@ impl Sidebar {
             self.section_header(
                 SidebarSection::Network,
                 collapsed,
-                vec![map_drive_button(cx).into_any_element()],
+                vec![
+                    tg_sign_out_button(cx).into_any_element(),
+                    map_drive_button(cx).into_any_element(),
+                ],
                 cx,
             )
             .into_any_element(),
@@ -801,6 +804,7 @@ impl Sidebar {
             return;
         }
         let start = out.len();
+        self.render_tg_drive_rows(current, out, cx);
         for place in places
             .iter()
             .filter(|p| matches!(p.kind, PlaceKind::Drive { remote: true, .. }))
@@ -873,6 +877,47 @@ impl Sidebar {
             );
         }
         self.drop_in(SidebarSection::Network, out, start);
+    }
+
+    /// Renders the ARC Drive root (`tg://drive`), virtual `/Inbox`, and virtual `Trash` entries.
+    fn render_tg_drive_rows(
+        &self,
+        current: Option<&Path>,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let tg_entries: [(&str, String, Icon); 3] = [
+            (
+                crate::tg_bridge::TG_DRIVE_ROOT,
+                t!("tg_drive.name").into_owned(),
+                Icon::Cloud,
+            ),
+            (
+                crate::tg_bridge::TG_INBOX_PATH,
+                t!("tg_drive.inbox").into_owned(),
+                Icon::Folder,
+            ),
+            (
+                crate::tg_bridge::TG_TRASH_PATH,
+                t!("tg_drive.trash").into_owned(),
+                Icon::Trash,
+            ),
+        ];
+        for (raw, label, icon) in tg_entries {
+            let tg_path = PathBuf::from(raw);
+            self.render_tree(
+                &tg_path,
+                label,
+                None,
+                TreeIcon::Place(icon),
+                0,
+                None,
+                current,
+                false,
+                out,
+                cx,
+            );
+        }
     }
 
     fn render_device(
@@ -1100,6 +1145,22 @@ fn map_drive_button(cx: &mut Context<Sidebar>) -> impl IntoElement + use<> {
         cx.emit(SidebarEvent::Action(SidebarAction::MapDrive));
     }))
     .tooltip_below(t!("sidebar.add_location"))
+}
+
+/// Button next to the Network header: opens the ARC Drive logout confirmation dialog.
+fn tg_sign_out_button(cx: &mut Context<Sidebar>) -> impl IntoElement + use<> {
+    IconButton::new(
+        "tg-sign-out",
+        Icon::Power,
+        t!("tg_drive.sign_out").into_owned(),
+    )
+    .size(IconButtonSize::Compact)
+    .icon_color(theme::text_subtle())
+    .into_div()
+    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+        cx.emit(SidebarEvent::Action(SidebarAction::TgSignOut));
+    }))
+    .tooltip_below(t!("tg_drive.sign_out"))
 }
 
 /// Placeholder row while a tree node is listing its children.

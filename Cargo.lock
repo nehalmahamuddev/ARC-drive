@@ -358,6 +358,7 @@ dependencies = [
  "log",
  "minisign",
  "minisign-verify",
+ "notify",
  "parking_lot",
  "percent-encoding",
  "proptest",

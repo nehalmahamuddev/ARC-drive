@@ -199,7 +199,7 @@ pub(crate) fn open_explorer_window(
     // touch locations that might block. No path given: if settings say "last location/last tabs",
     // open there (switching once settings finish loading).
     let first_window = cx.windows().is_empty();
-    let (last, mut sessions, pinned, place, remembered, single_window, loaded) = {
+    let (last, mut sessions, pinned, place, remembered, single_window, loaded, local_drives) = {
         let store = settings::SettingsStore::global(cx).read(cx);
         let start = update::start_location(store.settings.start_location);
         let last =
@@ -241,6 +241,7 @@ pub(crate) fn open_explorer_window(
             store.settings.window.clone(),
             store.settings.single_window,
             store.loaded,
+            store.settings.enable_local_drives,
         )
     };
     // In single window mode the session comes back as usual, and what was asked for opens as a tab
@@ -287,9 +288,19 @@ pub(crate) fn open_explorer_window(
     // This window takes the one used last; the others open behind it once it is up.
     let front = (!sessions.is_empty()).then(|| sessions.remove(0));
     let start_default = last.is_none() && front.is_none();
+    let has_tg_runtime = cx.try_global::<crate::tg_bridge::TgRuntime>().is_some();
     let path = last
         .or_else(|| front.as_ref().and_then(|w| w.first_folder().cloned()))
-        .unwrap_or_else(home_folder);
+        .unwrap_or_else(|| {
+            if !local_drives && has_tg_runtime {
+                crate::tg_bridge::default_startup_location(
+                    false,
+                    crate::tg_bridge::TgRuntime::has_session_or_cache(cx),
+                )
+            } else {
+                home_folder()
+            }
+        });
     let place = front.as_ref().and_then(|w| w.place.clone()).or(place);
     let restored = place.and_then(|p| restored_bounds(p, cx));
     let start = WindowStart {
@@ -303,7 +314,19 @@ pub(crate) fn open_explorer_window(
         focus: true,
         on_folder: false,
     };
+    let is_bench = bench.is_some();
     let handle = open_workspace_window(cx, services, start, bench, started_at, received)?;
+    if crate::tg_bridge::TgRuntime::needs_auth_gate(local_drives, cx) && !is_bench {
+        let _ = handle.update(cx, |workspace, window, cx| {
+            let view = workspace.active_view().clone();
+            workspace.open_tg_auth(
+                crate::tg_auth::TgAuthState::Loading,
+                Some((view, PathBuf::from(crate::tg_bridge::TG_DRIVE_ROOT))),
+                window,
+                cx,
+            );
+        });
+    }
     // The pinned tabs in front of the last folder (#1107); a start on Home gets them as it
     // switches there (`restore.rs`).
     if let Some(pinned) = pinned.filter(|_| !start_default) {

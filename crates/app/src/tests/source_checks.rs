@@ -1468,6 +1468,11 @@ const NOT_DRAWN: &[(&str, &str)] = &[
         "a press comes from a finger; read when a drag starts",
     ),
     (
+        "tg_bridge.rs TgRuntime",
+        "holds the TelegramDrive bridge and background upload/manifest worker; views read auth \
+         state through dialog events, never directly during render",
+    ),
+    (
         "update_quiet.rs HostGlobal",
         "the updater's system access; never drawn",
     ),

@@ -38,6 +38,7 @@ pub(crate) fn reopen_path_after_sign_in(asked: PathBuf, signed_in: &Path) -> Pat
 
 impl Workspace {
     /// A remote folder needs a login: asks for it, with the key file saved for that server.
+    /// `tg://` paths open ARC Drive's Telegram sign-in panel instead of the SFTP/WebDAV dialog.
     fn remote_login(
         &mut self,
         path: &Path,
@@ -45,6 +46,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if arke_core::remote::RemoteUrl::from_path(path).is_some_and(|u| u.scheme.is_telegram()) {
+            self.open_tg_auth(
+                crate::tg_auth::TgAuthState::Loading,
+                Some((view.clone(), path.to_path_buf())),
+                window,
+                cx,
+            );
+            return;
+        }
         let key_file = arke_core::remote::RemoteUrl::from_path(path).and_then(|url| {
             SettingsStore::global(cx)
                 .read(cx)

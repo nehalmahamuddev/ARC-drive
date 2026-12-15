@@ -156,11 +156,12 @@ impl NetDialog {
         let mut use_key = false;
         if let NetDialogKind::RemoteLogin { url, key_file: key } = &kind
             && let Some(url) = RemoteUrl::from_path(url)
+            && !url.scheme.is_telegram()
         {
-            protocol = if url.scheme == Scheme::Sftp {
-                Protocol::Sftp
-            } else {
-                Protocol::WebDav
+            protocol = match url.scheme {
+                Scheme::Sftp => Protocol::Sftp,
+                Scheme::Dav | Scheme::Davs => Protocol::WebDav,
+                Scheme::Mtp | Scheme::Telegram => Protocol::Smb,
             };
             host.update(cx, |i, cx| i.set_text(url.host.clone(), cx));
             port.update(cx, |i, cx| i.set_text(url.port.to_string(), cx));
@@ -439,6 +440,12 @@ impl NetDialog {
                 return;
             }
         };
+        if url.scheme.is_telegram() {
+            // Telegram Drive uses `TgAuthView`, never SFTP/WebDAV sign-in.
+            self.error = Some(t!("tg_auth.failed").into_owned().into());
+            cx.notify();
+            return;
+        }
         let key_file = (self.use_key && url.scheme == Scheme::Sftp)
             .then(|| {
                 self.key_file

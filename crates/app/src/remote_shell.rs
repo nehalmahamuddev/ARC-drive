@@ -95,6 +95,107 @@ fn local_size(path: &Path) -> u64 {
     }
 }
 
+/// Maps a [`ConflictDialog`](crate::explorer::conflict_dialog::ConflictDialog)
+/// [`Choice`](crate::explorer::Choice) to ARC Drive's [`CollisionPolicy`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "verified by unit tests and used when mapping conflict answers"
+    )
+)]
+pub(crate) const fn collision_policy_for_choice(
+    choice: crate::explorer::Choice,
+) -> arke_remote::tg_store::CollisionPolicy {
+    match choice {
+        crate::explorer::Choice::KeepBoth => arke_remote::tg_store::CollisionPolicy::KeepBoth,
+        crate::explorer::Choice::Replace => arke_remote::tg_store::CollisionPolicy::Replace,
+        crate::explorer::Choice::Skip => arke_remote::tg_store::CollisionPolicy::Skip,
+    }
+}
+
+/// Maps a settled [`Landing`] decision from `explorer/conflicts.rs` to ARC Drive's
+/// [`CollisionPolicy`].
+pub(crate) const fn collision_policy_for_landing(
+    landing: &Landing,
+) -> arke_remote::tg_store::CollisionPolicy {
+    match landing {
+        Landing::Replaces => arke_remote::tg_store::CollisionPolicy::Replace,
+        Landing::Duplicate | Landing::Renamed(_) | Landing::Free => {
+            arke_remote::tg_store::CollisionPolicy::KeepBoth
+        }
+    }
+}
+
+/// Uploads a local file or folder tree to ARC Drive (`tg://drive/...`) using [`TelegramDrive`]'s
+/// durable SQLite `Upload Queue`, SHA-256 deduplication, and explicit [`CollisionPolicy`].
+fn upload_tree_telegram(
+    drive: &arke_remote::tg::TelegramDrive,
+    local: &Path,
+    url: &RemoteUrl,
+    policy: arke_remote::tg_store::CollisionPolicy,
+    sink: &Sink<'_>,
+) -> Result<bool, RemoteError> {
+    if sink.cancelled() {
+        return Err(RemoteError::Cancelled);
+    }
+    let meta = std::fs::symlink_metadata(local)?;
+    if meta.is_dir() {
+        if drive.is_online() {
+            match drive.mkdir(&url.path) {
+                Ok(()) | Err(RemoteError::Exists) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let mut whole = true;
+        for item in std::fs::read_dir(local)? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            whole &= upload_tree_telegram(drive, &item.path(), &url.join(&name), policy, sink)?;
+        }
+        sink.item_done();
+        return Ok(whole);
+    }
+    if meta.is_symlink() && std::fs::metadata(local).is_ok_and(|m| m.is_dir()) {
+        return Ok(false);
+    }
+    let len = std::fs::metadata(local)?.len();
+    // Enforce Telegram's 2 GB / 4 GB single-file limit upfront (ADR-0003).
+    arke_remote::tg_ffi::validate_file_size(len, drive.is_premium())?;
+    let _job = drive.enqueue_upload(arke_remote::tg_store::EnqueueUpload {
+        local_source_path: local.to_path_buf(),
+        target_drive_path: url.path.clone(),
+        collision_policy: policy,
+        is_live_edit: false,
+    })?;
+    if drive.is_online() {
+        match drive.process_upload_queue_once()? {
+            arke_remote::tg::QueueStepOutcome::Uploaded { outcome, .. } => {
+                sink.add_bytes(outcome.size);
+            }
+            arke_remote::tg::QueueStepOutcome::Skipped { .. }
+            | arke_remote::tg::QueueStepOutcome::Empty
+            | arke_remote::tg::QueueStepOutcome::Offline
+            | arke_remote::tg::QueueStepOutcome::DeferredRetry { .. } => {}
+            arke_remote::tg::QueueStepOutcome::RejectedTooLarge {
+                size,
+                limit,
+                is_premium,
+                ..
+            } => {
+                return Err(arke_remote::tg_ffi::TdError::FileTooLarge {
+                    size,
+                    limit,
+                    is_premium,
+                }
+                .into());
+            }
+        }
+    }
+    sink.item_done();
+    Ok(true)
+}
+
 /// Copies a local file or folder to `url` (which must not exist yet). Whether nothing was left
 /// out: folder links aren't followed, so what they are in must not be deleted after a move.
 fn upload_tree(
@@ -971,6 +1072,8 @@ pub(crate) struct RemoteShell {
     remotes: Arc<Remotes>,
     /// Remote items last copied or cut to the clipboard.
     clip: Mutex<Option<ClipRecord>>,
+    /// Live-edit file watcher for opened ARC Drive (`tg://`) files (ADR-0005).
+    live_edits: Arc<crate::tg_live_edit::LiveEditWatcher>,
 }
 
 /// Remote items Arke put on the clipboard: pasted inside Arke, the originals are copied or moved
@@ -989,6 +1092,7 @@ impl RemoteShell {
             inner,
             remotes,
             clip: Mutex::new(None),
+            live_edits: Arc::new(crate::tg_live_edit::LiveEditWatcher::new()),
         }
     }
 
@@ -1200,6 +1304,17 @@ impl RemoteShell {
                 continue;
             }
             match (remote(&item.source), to_server, entry) {
+                (None, Some(folder), _) if folder.scheme.is_telegram() => {
+                    let drive = remotes.telegram().ok_or(RemoteError::NeedsLogin)?;
+                    let url = folder.join(&name);
+                    let policy = collision_policy_for_landing(&item.landing);
+                    let whole = upload_tree_telegram(&drive, &item.source, &url, policy, &sink)?;
+                    if is_move && whole {
+                        moved_local.push(item.source.clone());
+                    } else if is_move {
+                        failed.push(kept_for_links(&item.source));
+                    }
+                }
                 (None, Some(folder), _) => {
                     let url = folder.join(&name);
                     let whole = put_remote(remotes, &url, replacing && found.is_some(), |to| {
@@ -1316,6 +1431,16 @@ impl Shell for RemoteShell {
     }
     fn open(&self, path: &Path, sort: Option<arke_core::SortSpec>) -> Result<(), ShellError> {
         match remote(path) {
+            // ARC Drive files open as writable copies in the bounded LRU Content Cache and are
+            // watched for debounced live-edit save-back (ADR-0005).
+            Some(url) if url.scheme.is_telegram() => {
+                let drive = self.remotes.telegram().ok_or(RemoteError::NeedsLogin)?;
+                let local = drive.fetch_to_cache(&url.path, OPEN_MAX)?;
+                crate::tg_live_edit::ensure_writable(&local)?;
+                self.live_edits
+                    .watch_file(local.clone(), url.path, Arc::clone(&drive));
+                self.inner.open(&local, None)
+            }
             // A downloaded copy has no folder to step through.
             Some(url) => {
                 let local = self.remotes.fetch(&url, OPEN_MAX).map_err(|e| match e {

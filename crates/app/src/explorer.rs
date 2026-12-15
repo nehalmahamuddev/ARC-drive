@@ -95,7 +95,9 @@ pub(crate) use dnd::{
     list_drag_ended, new_drop_folder, report_nothing, stop_drag, told_highlight,
 };
 #[cfg(test)]
-pub(crate) use dnd::{ListDragStart, decide_for_test, drop_for_test, drop_hover_for_test};
+pub(crate) use dnd::{
+    ListDragStart, decide_for_test, dest_kind, drop_for_test, drop_hover_for_test,
+};
 pub(crate) use icons::IconSize;
 pub(crate) use layout::{SharedPreview, shared_preview};
 pub(crate) use menu::{app_name, open_in_file_manager_label, open_with_list, pin_is_submenu};
@@ -121,9 +123,7 @@ pub(crate) use top_bar::{
 // The confirmation's keys, which the Recycle Bin's confirmation uses too (#844).
 pub(crate) use bar_layout::edit_layout_button;
 pub(crate) use confirm::{ConfirmButton, ConfirmKeys, confirm_keys};
-pub(crate) use conflicts::Answers;
-#[cfg(test)]
-pub(crate) use conflicts::Choice;
+pub(crate) use conflicts::{Answers, Choice};
 pub(crate) use marquee::marquee_box;
 pub(crate) use ops::commit_problem;
 pub(crate) use ops::{

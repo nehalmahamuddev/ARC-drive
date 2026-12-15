@@ -380,8 +380,9 @@ impl IndexHit {
         }
     }
 
-    /// A hit for an item found outside the index (see [`crate::rank::frecent_hits`]).
-    pub(crate) const fn new(
+    /// A hit for an item found outside the index (see [`crate::rank::frecent_hits`] and ARC Drive
+    /// SQLite FTS5 search).
+    pub const fn new(
         path: PathBuf,
         is_dir: bool,
         size: u64,

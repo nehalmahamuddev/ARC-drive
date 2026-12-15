@@ -14,6 +14,8 @@ use crate::explorer::Explorer;
 use crate::motion::Leaving;
 use crate::net_dialog::{NetDialog, NetDialogEvent, NetDialogKind};
 use crate::settings::SettingsStore;
+use crate::tg_auth::{TgAuthEvent, TgAuthState, TgAuthView, TgLogoutDialog, TgLogoutEvent};
+use crate::tg_bridge::{TG_DRIVE_ROOT, TgRuntime};
 
 /// The window's dialogs: the network dialog and the archive password dialog while they are open,
 /// and the archives waiting for theirs. Only this module opens and closes them; the window draws
@@ -31,6 +33,10 @@ pub(super) struct Dialogs {
     net_closing: Option<Leaving<Entity<NetDialog>>>,
     /// A cancelled archive password dialog fading out.
     password_closing: Option<Leaving<Entity<ArchivePasswordDialog>>>,
+    /// ARC Drive Telegram authentication view (Phone OTP / 2FA / QR / Offline).
+    tg_auth: Option<TgAuthSlot>,
+    /// ARC Drive Telegram logout confirmation dialog.
+    tg_logout: Option<TgLogoutSlot>,
 }
 
 impl Dialogs {
@@ -53,6 +59,29 @@ impl Dialogs {
             |slot| Some(slot.dialog.clone()),
         )
     }
+
+    /// The ARC Drive Telegram sign-in panel to draw, if open.
+    pub(super) fn tg_auth(&self) -> Option<Entity<TgAuthView>> {
+        self.tg_auth.as_ref().map(|slot| slot.view.clone())
+    }
+
+    /// The ARC Drive logout confirmation dialog to draw, if open.
+    pub(super) fn tg_logout(&self) -> Option<Entity<TgLogoutDialog>> {
+        self.tg_logout.as_ref().map(|slot| slot.dialog.clone())
+    }
+}
+
+/// Open Telegram authentication panel, plus an optional pane/path to reopen after login.
+struct TgAuthSlot {
+    view: Entity<TgAuthView>,
+    after: Option<(Entity<Explorer>, PathBuf)>,
+    _events: Subscription,
+}
+
+/// Open Telegram logout confirmation dialog.
+struct TgLogoutSlot {
+    dialog: Entity<TgLogoutDialog>,
+    _events: Subscription,
 }
 
 /// Open archive password dialog, and the pane and archive it extracts.
@@ -248,5 +277,97 @@ impl Workspace {
     #[cfg(test)]
     pub(crate) fn net_dialog_for_test(&self) -> Option<Entity<NetDialog>> {
         self.dialogs.net.as_ref().map(|slot| slot.dialog.clone())
+    }
+
+    /// Opens the ARC Drive Telegram sign-in panel backed by [`TgRuntime`].
+    pub(crate) fn open_tg_auth(
+        &mut self,
+        initial_state: TgAuthState,
+        after: Option<(Entity<Explorer>, PathBuf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bridge) = TgRuntime::bridge(cx) else {
+            return;
+        };
+        let view = cx.new(|cx| TgAuthView::new(bridge, initial_state, window, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_tg_auth);
+        self.dialogs.tg_auth = Some(TgAuthSlot {
+            view,
+            after,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Opens the ARC Drive logout confirmation dialog backed by [`TgRuntime`].
+    pub(crate) fn open_tg_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bridge) = TgRuntime::bridge(cx) else {
+            return;
+        };
+        let dialog = cx.new(|cx| TgLogoutDialog::new(bridge, window, cx));
+        let events = cx.subscribe_in(&dialog, window, Self::on_tg_logout);
+        self.dialogs.tg_logout = Some(TgLogoutSlot {
+            dialog,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn on_tg_auth(
+        &mut self,
+        _: &Entity<TgAuthView>,
+        event: &TgAuthEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.dialogs.tg_auth.take() else {
+            return;
+        };
+        self.focus_active(window, cx);
+        match event {
+            TgAuthEvent::Authenticated { .. } => {
+                TgRuntime::wake_worker(cx);
+                self.reload_all_places(cx);
+                let (view, path) = match slot.after {
+                    Some((view, path)) => (view, path),
+                    None => (self.active_view().clone(), PathBuf::from(TG_DRIVE_ROOT)),
+                };
+                view.update(cx, |v, cx| v.navigate(path, arke_core::NavKind::New, cx));
+            }
+            TgAuthEvent::ContinueOffline => {
+                let (view, path) = match slot.after {
+                    Some((view, path)) => (view, path),
+                    None => (self.active_view().clone(), PathBuf::from(TG_DRIVE_ROOT)),
+                };
+                view.update(cx, |v, cx| v.navigate(path, arke_core::NavKind::New, cx));
+            }
+            TgAuthEvent::Cancelled => {}
+        }
+        cx.notify();
+    }
+
+    fn on_tg_logout(
+        &mut self,
+        _: &Entity<TgLogoutDialog>,
+        event: &TgLogoutEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialogs.tg_logout.take().is_none() {
+            return;
+        }
+        self.focus_active(window, cx);
+        if *event == TgLogoutEvent::LoggedOut {
+            self.reload_all_places(cx);
+            let local_drives = SettingsStore::global(cx)
+                .read(cx)
+                .settings
+                .enable_local_drives;
+            if !local_drives {
+                self.open_tg_auth(TgAuthState::WaitPhoneNumber, None, window, cx);
+            }
+        }
+        cx.notify();
     }
 }
