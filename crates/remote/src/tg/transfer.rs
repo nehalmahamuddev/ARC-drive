@@ -104,25 +104,103 @@ impl TelegramDrive {
         self.with_store(|store| Ok(store.metadata().search(query)?))
     }
 
-    /// Returns cached thumbnail bytes for `drive_path` from the bounded LRU Content Cache, if any.
+    /// Returns thumbnail bytes for `drive_path`:
+    /// 1. Cached `CacheEntryKind::Thumbnail` hit in `ContentCache`.
+    /// 2. For decodable images (`<= 32 MiB`), cached `CacheEntryKind::File` hit in `ContentCache`.
+    /// 3. When online and signed in, downloads Telegram's tiny `document.thumbnail` (if any) into
+    ///    `CacheEntryKind::Thumbnail`, or falls back to caching small images (`<= 12 MiB`).
     pub fn thumbnail(&self, drive_path: &str) -> RemoteResult<Option<Vec<u8>>> {
+        const MAX_LOCAL_IMAGE_THUMB: u64 = 32 * 1024 * 1024;
+        const MAX_REMOTE_IMAGE_FALLBACK: u64 = 12 * 1024 * 1024;
+
         let canonical = normalize_drive_path(drive_path)?;
         let now_ms = now_epoch_ms();
-        let cached = self.with_store(|store| {
+        let lookup = self.with_store(|store| {
             let Some(node) = store.metadata().stat(&canonical)? else {
                 return Ok(None);
             };
+            if node.is_folder {
+                return Ok(None);
+            }
             let Some(key) = cache_key_for_node(&node) else {
                 return Ok(None);
             };
-            Ok(store
-                .content_cache()
-                .get(&key, CacheEntryKind::Thumbnail, now_ms)?)
+            if let Some(thumb) =
+                store
+                    .content_cache()
+                    .get(&key, CacheEntryKind::Thumbnail, now_ms)?
+            {
+                return Ok(Some((node, key, Some(thumb))));
+            }
+            if is_previewable_image(&node.extension)
+                && node.size <= MAX_LOCAL_IMAGE_THUMB
+                && let Some(file_hit) =
+                    store
+                        .content_cache()
+                        .get(&key, CacheEntryKind::File, now_ms)?
+            {
+                return Ok(Some((node, key, Some(file_hit))));
+            }
+            Ok(Some((node, key, None)))
         })?;
-        match cached {
-            Some(path) => Ok(Some(fs::read(path)?)),
-            None => Ok(None),
+
+        let Some((node, key, cached)) = lookup else {
+            return Ok(None);
+        };
+        if let Some(path) = cached {
+            return Ok(Some(fs::read(path)?));
         }
+
+        if self.require_ready().is_err() {
+            return Ok(None);
+        }
+        let Some(msg_id) = node.telegram_message_id.filter(|&id| id > 0) else {
+            return Ok(None);
+        };
+
+        let channel = self.ensure_drive_channel()?;
+        let Ok(msg) = self.client.get_message(channel.chat_id, msg_id) else {
+            return Ok(None);
+        };
+        if let Some(thumb_file) = msg.document().and_then(|d| d.thumbnail_file.as_deref()) {
+            let local_path = if thumb_file.local.is_downloading_completed
+                && let Some(p) = &thumb_file.local.path
+                && p.is_file()
+            {
+                Some(p.clone())
+            } else {
+                self.client
+                    .download_file(DownloadOptions::full_sync(thumb_file.id))
+                    .ok()
+                    .and_then(|f| f.local.path)
+            };
+            if let Some(path) = local_path
+                && let Ok(bytes) = fs::read(&path)
+            {
+                let _ = self.with_store(|store| {
+                    let _ = store.content_cache().put_bytes(
+                        &key,
+                        CacheEntryKind::Thumbnail,
+                        Some("jpg"),
+                        &bytes,
+                        now_ms,
+                    );
+                    Ok(())
+                });
+                return Ok(Some(bytes));
+            }
+        }
+
+        if is_previewable_image(&node.extension)
+            && node.size > 0
+            && node.size <= MAX_REMOTE_IMAGE_FALLBACK
+            && let Ok(path) = self.ensure_file_cached(&node, now_ms)
+            && let Ok(bytes) = fs::read(path)
+        {
+            return Ok(Some(bytes));
+        }
+
+        Ok(None)
     }
 
     /// Ensures `drive_path` is present in the bounded 2 GiB LRU Content Cache (serving cache hits
@@ -849,6 +927,13 @@ fn reject_virtual_trash_path(canonical: &str) -> RemoteResult<()> {
         )));
     }
     Ok(())
+}
+
+fn is_previewable_image(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff"
+    )
 }
 
 fn leaf_name(path: &str) -> &str {
