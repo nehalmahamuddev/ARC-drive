@@ -983,4 +983,118 @@ mod tests {
         DriveStore::wipe_account_dir(&acct_dir).unwrap();
         assert!(!acct_dir.exists());
     }
+
+    #[test]
+    fn search_distinguishes_punctuation_only_from_blank_queries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _) = sample_hydrated_store(&tmp.path().join("acct_punct"));
+
+        // Non-empty punctuation-only text has zero FTS tokens and must return empty, not all nodes.
+        assert!(
+            store
+                .metadata()
+                .search(&SearchQuery::text("!!!"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .metadata()
+                .search(&SearchQuery::text("---"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Blank / whitespace-only text applies no text filter (returns matching nodes).
+        let all = store.metadata().search(&SearchQuery::text("   ")).unwrap();
+        assert!(all.len() >= 3);
+    }
+
+    #[test]
+    fn folder_rename_preserves_child_file_modified_at_and_fts_date() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            DriveStore::open(tmp.path().join("acct_mtime"), DriveStoreConfig::default()).unwrap();
+
+        let original_ts = 1_736_467_200_000i64; // 2025-01-10T00:00:00Z
+        let rename_ts = 1_797_334_200_000i64; // 2026-12-15T...Z
+        store
+            .metadata()
+            .upsert_file(
+                file_ref(
+                    "/OldDir/Sub/photo.jpg",
+                    4_096,
+                    original_ts,
+                    Some(&"a".repeat(64)),
+                    55,
+                ),
+                original_ts,
+            )
+            .unwrap();
+
+        store
+            .metadata()
+            .rename_or_move("/OldDir", "/NewDir", rename_ts)
+            .unwrap();
+
+        let moved = store
+            .metadata()
+            .stat("/NewDir/Sub/photo.jpg")
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.modified_at, original_ts);
+
+        // FTS5 search by the original 2025-01-10 date still finds the moved file under /NewDir.
+        let by_orig_date = store
+            .metadata()
+            .search(&SearchQuery::text("2025-01-10 photo"))
+            .unwrap();
+        assert_eq!(by_orig_date.len(), 1);
+        assert_eq!(by_orig_date[0].path, "/NewDir/Sub/photo.jpg");
+
+        // Must NOT be indexed under the rename date.
+        let by_rename_date = store
+            .metadata()
+            .search(&SearchQuery::text("2026-12-15 photo"))
+            .unwrap();
+        assert!(by_rename_date.is_empty());
+    }
+
+    #[test]
+    fn live_edit_and_upsert_always_derive_name_and_extension_from_canonical_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DriveStore::open(
+            tmp.path().join("acct_meta_sync"),
+            DriveStoreConfig::default(),
+        )
+        .unwrap();
+
+        store
+            .metadata()
+            .upsert_file(
+                file_ref("/Docs/report.md", 100, 1_000, Some(&"1".repeat(64)), 701),
+                1_000,
+            )
+            .unwrap();
+
+        // Construct new_file with a mismatched path/name/extension (e.g. from temp cache name).
+        let mismatched = file_ref(
+            "/tmp/cached_temp.tmp",
+            120,
+            2_000,
+            Some(&"2".repeat(64)),
+            702,
+        );
+        let orphaned = store
+            .metadata()
+            .replace_file_live_edit("/Docs/report.md", mismatched, 2_000)
+            .unwrap();
+        assert_eq!(orphaned, Some(701));
+
+        let updated = store.metadata().stat("/Docs/report.md").unwrap().unwrap();
+        assert_eq!(updated.path, "/Docs/report.md");
+        assert_eq!(updated.name, "report.md");
+        assert_eq!(updated.extension, "md");
+        assert_eq!(updated.telegram_message_id, Some(702));
+    }
 }

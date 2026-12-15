@@ -170,11 +170,10 @@ impl MetadataStore {
                 let mut normalized_file = file.clone();
                 normalized_file.path = norm;
                 let (_, name) = split_parent_and_name(&normalized_file.path)?;
-                if normalized_file.name.is_empty() {
-                    normalized_file.name = name;
-                }
-                if normalized_file.extension.is_empty() {
-                    normalized_file.extension = extension_of(&normalized_file.name);
+                normalized_file.name = name;
+                normalized_file.extension = extension_of(&normalized_file.name);
+                if let Some(hash) = &mut normalized_file.sha256 {
+                    *hash = hash.to_ascii_lowercase();
                 }
                 upsert_file_row_tx(tx, &normalized_file)?;
             }
@@ -324,7 +323,11 @@ impl MetadataStore {
     /// Searches active files and folders offline using the SQLite FTS5 index plus structured
     /// metadata filters (extension, size range, modified date range, folder prefix).
     pub fn search(&self, query: &SearchQuery) -> StoreResult<Vec<DriveNode>> {
-        let fts_expr = query.text.as_deref().and_then(build_fts_query);
+        let fts_expr = match query.text.as_deref().map(parse_fts_text_filter) {
+            None | Some(FtsTextFilter::Empty) => None,
+            Some(FtsTextFilter::Unmatchable) => return Ok(Vec::new()),
+            Some(FtsTextFilter::Match(expr)) => Some(expr),
+        };
         let ext_filter = query
             .extension
             .as_deref()
@@ -440,12 +443,8 @@ impl MetadataStore {
         let mut normalized = file;
         normalized.path.clone_from(&canonical);
         let (_, name) = split_parent_and_name(&canonical)?;
-        if normalized.name.is_empty() {
-            normalized.name = name;
-        }
-        if normalized.extension.is_empty() {
-            normalized.extension = extension_of(&normalized.name);
-        }
+        normalized.name = name;
+        normalized.extension = extension_of(&normalized.name);
         if let Some(hash) = &mut normalized.sha256 {
             *hash = hash.to_ascii_lowercase();
         }
@@ -533,44 +532,7 @@ impl MetadataStore {
             }
 
             ensure_ancestors_tx(tx, &to, now_ms)?;
-
-            let like_pattern = format!("{}/%", escape_like(&from));
-            let nodes_to_move: Vec<(i64, DriveNode)> = {
-                let mut stmt = if is_folder == 1 {
-                    tx.prepare(
-                        "SELECT id, path, parent_path, name, is_folder, size, modified_at, created_at,
-                                sha256, telegram_message_id, telegram_file_id, mime_type, extension, entry_version
-                         FROM nodes
-                         WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'
-                         ORDER BY length(path) ASC",
-                    )?
-                } else {
-                    tx.prepare(
-                        "SELECT id, path, parent_path, name, is_folder, size, modified_at, created_at,
-                                sha256, telegram_message_id, telegram_file_id, mime_type, extension, entry_version
-                         FROM nodes
-                         WHERE path = ?1",
-                    )?
-                };
-
-                let mut out = Vec::new();
-                if is_folder == 1 {
-                    let rows = stmt.query_map(params![&from, &like_pattern], |row| {
-                        Ok((row.get::<_, i64>(0)?, row_to_node_offset(row, 1)?))
-                    })?;
-                    for r in rows {
-                        out.push(r?);
-                    }
-                } else {
-                    let rows = stmt.query_map([&from], |row| {
-                        Ok((row.get::<_, i64>(0)?, row_to_node_offset(row, 1)?))
-                    })?;
-                    for r in rows {
-                        out.push(r?);
-                    }
-                }
-                out
-            };
+            let nodes_to_move = collect_subtree_nodes_tx(tx, &from, is_folder == 1)?;
 
             for (id, node) in nodes_to_move {
                 let new_path = if node.path == from {
@@ -585,13 +547,33 @@ impl MetadataStore {
                 } else {
                     extension_of(&new_name)
                 };
+                let updated_modified_at = if node.is_folder && node.path == from {
+                    now_ms
+                } else {
+                    node.modified_at
+                };
                 tx.execute(
                     "UPDATE nodes
                      SET path = ?1, parent_path = ?2, name = ?3, extension = ?4, modified_at = ?5
                      WHERE id = ?6",
-                    params![&new_path, &new_parent, &new_name, &new_ext, now_ms, id],
+                    params![
+                        &new_path,
+                        &new_parent,
+                        &new_name,
+                        &new_ext,
+                        updated_modified_at,
+                        id
+                    ],
                 )?;
-                sync_fts_row_tx(tx, id, &new_name, &new_path, &new_ext, node.size, now_ms)?;
+                sync_fts_row_tx(
+                    tx,
+                    id,
+                    &new_name,
+                    &new_path,
+                    &new_ext,
+                    node.size,
+                    updated_modified_at,
+                )?;
                 record_tombstone_tx(tx, &node.path, now_ms)?;
                 tx.execute("DELETE FROM tombstones WHERE path = ?1", [&new_path])?;
             }
@@ -1187,16 +1169,25 @@ fn format_date_utc(epoch_ms: i64) -> String {
     )
 }
 
-fn build_fts_query(raw: &str) -> Option<String> {
+enum FtsTextFilter {
+    Empty,
+    Unmatchable,
+    Match(String),
+}
+
+fn parse_fts_text_filter(raw: &str) -> FtsTextFilter {
+    if raw.trim().is_empty() {
+        return FtsTextFilter::Empty;
+    }
     let tokens: Vec<String> = raw
         .split(|c: char| !c.is_alphanumeric())
         .filter(|tok| !tok.is_empty())
         .map(|tok| format!("\"{tok}\"*"))
         .collect();
     if tokens.is_empty() {
-        None
+        FtsTextFilter::Unmatchable
     } else {
-        Some(tokens.join(" AND "))
+        FtsTextFilter::Match(tokens.join(" AND "))
     }
 }
 
@@ -1227,6 +1218,44 @@ fn count_message_refs_conn(conn: &Connection, telegram_message_id: i64) -> Store
         |r| r.get(0),
     )?;
     Ok((active + trashed).cast_unsigned())
+}
+
+fn collect_subtree_nodes_tx(
+    tx: &Transaction<'_>,
+    root_path: &str,
+    include_descendants: bool,
+) -> StoreResult<Vec<(i64, DriveNode)>> {
+    let mut out = Vec::new();
+    if include_descendants {
+        let like_pattern = format!("{}/%", escape_like(root_path));
+        let mut stmt = tx.prepare(
+            "SELECT id, path, parent_path, name, is_folder, size, modified_at, created_at,
+                    sha256, telegram_message_id, telegram_file_id, mime_type, extension, entry_version
+             FROM nodes
+             WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'
+             ORDER BY length(path) ASC",
+        )?;
+        let rows = stmt.query_map(params![root_path, like_pattern], |row| {
+            Ok((row.get::<_, i64>(0)?, row_to_node_offset(row, 1)?))
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+    } else {
+        let mut stmt = tx.prepare(
+            "SELECT id, path, parent_path, name, is_folder, size, modified_at, created_at,
+                    sha256, telegram_message_id, telegram_file_id, mime_type, extension, entry_version
+             FROM nodes
+             WHERE path = ?1",
+        )?;
+        let rows = stmt.query_map([root_path], |row| {
+            Ok((row.get::<_, i64>(0)?, row_to_node_offset(row, 1)?))
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    Ok(out)
 }
 
 fn query_node_tx(tx: &Transaction<'_>, canonical_path: &str) -> StoreResult<DriveNode> {
