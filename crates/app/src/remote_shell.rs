@@ -146,6 +146,7 @@ pub(crate) struct TgUploadOutcome {
 /// `Skipped`); if the drive is offline or `job.id` is deferred for retry, returns
 /// `completed == false` so Move operations never delete a local file still needed by the
 /// durable `Upload Queue`.
+#[cfg(test)]
 pub(crate) fn upload_tree_telegram(
     drive: &arke_remote::tg::TelegramDrive,
     local: &Path,
@@ -240,6 +241,200 @@ pub(crate) fn upload_tree_telegram(
                 arke_remote::tg::QueueStepOutcome::Empty
                 | arke_remote::tg::QueueStepOutcome::Offline => {
                     break;
+                }
+            }
+        }
+    }
+    sink.item_done();
+    Ok(TgUploadOutcome {
+        completed,
+        skipped_symlink: false,
+    })
+}
+
+/// Uploads a local file or folder tree to ARC Drive (`tg://drive/...`) with per-file tracking in
+/// the Google Drive-style floating upload tray ([`crate::upload_tray`]), real-time byte-level
+/// progress from TDLib `updateFile`, and individual per-file cancellation.
+fn upload_tree_telegram_tracked(
+    drive: &arke_remote::tg::TelegramDrive,
+    local: &Path,
+    url: &RemoteUrl,
+    policy: arke_remote::tg_store::CollisionPolicy,
+    progress: &Arc<OpProgress>,
+    handles: &mut HashMap<(PathBuf, String), crate::upload_tray::UploadHandle>,
+) -> Result<TgUploadOutcome, RemoteError> {
+    let sink = Sink(progress);
+    if sink.cancelled() {
+        return Err(RemoteError::Cancelled);
+    }
+    let meta = std::fs::symlink_metadata(local)?;
+    if meta.is_dir() {
+        let mut completed = drive.is_online();
+        let mut skipped_symlink = false;
+        if drive.is_online() {
+            match drive.mkdir(&url.path) {
+                Ok(()) | Err(RemoteError::Exists) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        for item in std::fs::read_dir(local)? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            let child = upload_tree_telegram_tracked(
+                drive,
+                &item.path(),
+                &url.join(&name),
+                policy,
+                progress,
+                handles,
+            )?;
+            completed &= child.completed;
+            skipped_symlink |= child.skipped_symlink;
+        }
+        sink.item_done();
+        return Ok(TgUploadOutcome {
+            completed,
+            skipped_symlink,
+        });
+    }
+    if meta.is_symlink() && std::fs::metadata(local).is_ok_and(|m| m.is_dir()) {
+        return Ok(TgUploadOutcome {
+            completed: false,
+            skipped_symlink: true,
+        });
+    }
+    let len = std::fs::metadata(local)?.len();
+    let handle = handles
+        .remove(&(local.to_path_buf(), url.path.clone()))
+        .unwrap_or_else(|| {
+            crate::upload_tray::register_upload(
+                local.to_path_buf(),
+                crate::upload_tray::target_folder_url(&url.path),
+                url.path.clone(),
+                len,
+                policy,
+                Some(Arc::clone(progress)),
+            )
+        });
+
+    // If the user cancelled this specific file before its turn arrived, skip it without aborting
+    // the rest of the batch.
+    if handle.is_cancelled() {
+        handle.mark_cancelled();
+        sink.item_done();
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err(RemoteError::Cancelled);
+        }
+        return Ok(TgUploadOutcome {
+            completed: false,
+            skipped_symlink: false,
+        });
+    }
+
+    handle.mark_preparing();
+    if let Err(err) = arke_remote::tg_ffi::validate_file_size(len, drive.is_premium()) {
+        handle.mark_failed(err.to_string());
+        return Err(err.into());
+    }
+    let job = match drive.enqueue_upload(arke_remote::tg_store::EnqueueUpload {
+        local_source_path: local.to_path_buf(),
+        target_drive_path: url.path.clone(),
+        collision_policy: policy,
+        is_live_edit: false,
+    }) {
+        Ok(job) => job,
+        Err(err) => {
+            handle.mark_failed(err.to_string());
+            return Err(err);
+        }
+    };
+    handle.set_job_id(job.id);
+
+    let mut completed = false;
+    if !drive.is_online() {
+        handle.mark_offline_queued();
+    } else {
+        const MAX_FOREGROUND_RATE_LIMIT_WAIT_MS: u64 = 30_000;
+        const MAX_FOREGROUND_RETRIES: u32 = 2;
+        let mut attempts = 0u32;
+        loop {
+            handle.mark_uploading();
+            match drive.process_upload_job_with_progress(job.id, Some(&handle)) {
+                Ok(arke_remote::tg::QueueStepOutcome::Uploaded { outcome, .. }) => {
+                    handle.mark_done(outcome.deduplicated);
+                    changed_elsewhere(crate::upload_tray::target_folder_url(&outcome.path));
+                    completed = true;
+                    break;
+                }
+                Ok(arke_remote::tg::QueueStepOutcome::Skipped { .. }) => {
+                    handle.mark_done(false);
+                    completed = true;
+                    break;
+                }
+                Ok(arke_remote::tg::QueueStepOutcome::RejectedTooLarge {
+                    size,
+                    limit,
+                    is_premium,
+                    ..
+                }) => {
+                    let err = arke_remote::tg_ffi::TdError::FileTooLarge {
+                        size,
+                        limit,
+                        is_premium,
+                    };
+                    handle.mark_failed(err.to_string());
+                    return Err(err.into());
+                }
+                Ok(arke_remote::tg::QueueStepOutcome::DeferredRetry {
+                    retry_after_ms,
+                    error,
+                    ..
+                }) => {
+                    if attempts < MAX_FOREGROUND_RETRIES
+                        && retry_after_ms <= MAX_FOREGROUND_RATE_LIMIT_WAIT_MS
+                    {
+                        attempts += 1;
+                        let deadline =
+                            std::time::Instant::now() + Duration::from_millis(retry_after_ms);
+                        while std::time::Instant::now() < deadline {
+                            if handle.is_cancelled() {
+                                let _ = drive.cancel_upload_job(job.id);
+                                handle.mark_cancelled();
+                                if progress.cancel.load(Ordering::Relaxed) {
+                                    return Err(RemoteError::Cancelled);
+                                }
+                                break;
+                            }
+                            progress.wait_if_paused();
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            std::thread::sleep(rem.min(Duration::from_millis(200)));
+                        }
+                        if handle.is_cancelled() {
+                            break;
+                        }
+                        continue;
+                    }
+                    handle.mark_failed(error);
+                    break;
+                }
+                Ok(arke_remote::tg::QueueStepOutcome::Offline) => {
+                    handle.mark_offline_queued();
+                    break;
+                }
+                Ok(arke_remote::tg::QueueStepOutcome::Empty) => {
+                    handle.mark_cancelled();
+                    break;
+                }
+                Err(RemoteError::Cancelled) => {
+                    handle.mark_cancelled();
+                    if progress.cancel.load(Ordering::Relaxed) {
+                        return Err(RemoteError::Cancelled);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    handle.mark_failed(err.to_string());
+                    return Err(err);
                 }
             }
         }
@@ -1313,6 +1508,77 @@ impl RemoteShell {
         }
         let mut failed: Vec<ItemFailure> = Vec::new();
         let mut moved_local = Vec::new();
+        // Pre-register every local file destined for ARC Drive upfront so the Google Drive-style
+        // floating upload tray lists the whole batch immediately at 0% / Queued.
+        // An RAII guard ensures any remaining unclaimed handles are marked Cancelled on early exit.
+        struct RemainingHandles(HashMap<(PathBuf, String), crate::upload_tray::UploadHandle>);
+        impl Drop for RemainingHandles {
+            fn drop(&mut self) {
+                for (_, handle) in self.0.drain() {
+                    handle.mark_cancelled();
+                }
+            }
+        }
+        let mut tg_handles = RemainingHandles(HashMap::new());
+        let has_tg_upload = items.iter().any(|item| {
+            remote(&item.source).is_none()
+                && remote(&item.folder).is_some_and(|folder| folder.scheme.is_telegram())
+        });
+        // Drop order matters: `_tg_fg_guard` drops first (releasing the foreground batch flag),
+        // then `_tg_batch_flush` spawns a detached Manifest flush once for the whole batch.
+        struct FlushManifestOnDrop(Option<Arc<arke_remote::tg::TelegramDrive>>);
+        impl Drop for FlushManifestOnDrop {
+            fn drop(&mut self) {
+                if let Some(drive) = self.0.take() {
+                    crate::explorer::spawn_thread("tg-batch-manifest-flush", move || {
+                        if let Err(err) = drive.maybe_flush_manifest() {
+                            log::warn!("ARC Drive post-batch manifest flush failed: {err}");
+                        }
+                    });
+                }
+            }
+        }
+        let tg_batch_drive = if has_tg_upload {
+            remotes.telegram()
+        } else {
+            None
+        };
+        let _tg_batch_flush = FlushManifestOnDrop(tg_batch_drive.clone());
+        let _tg_fg_guard = tg_batch_drive
+            .as_deref()
+            .map(arke_remote::tg::TelegramDrive::begin_foreground_upload);
+        for item in &items {
+            if remote(&item.source).is_none()
+                && !matches!(item.landing, Landing::Duplicate)
+                && let Some(folder) = remote(&item.folder)
+                && folder.scheme.is_telegram()
+            {
+                let own = item
+                    .source
+                    .file_name()
+                    .map_or_default(|n| n.to_string_lossy().into_owned());
+                let name = match &item.landing {
+                    Landing::Renamed(name) => name.clone(),
+                    _ => own,
+                };
+                let url = folder.join(&name);
+                let policy = collision_policy_for_landing(&item.landing);
+                let mut files = Vec::new();
+                if crate::upload_tray::collect_local_files(&item.source, &url, &mut files).is_ok() {
+                    for (local_path, file_url, len) in files {
+                        let handle = crate::upload_tray::register_upload(
+                            local_path.clone(),
+                            crate::upload_tray::target_folder_url(&file_url.path),
+                            file_url.path.clone(),
+                            len,
+                            policy,
+                            Some(Arc::clone(progress)),
+                        );
+                        tg_handles.0.insert((local_path, file_url.path), handle);
+                    }
+                }
+            }
+        }
         // Names in the folders copies beside themselves go into, read once.
         let mut names: HashMap<String, HashSet<String>> = HashMap::new();
         for item in &items {
@@ -1363,8 +1629,14 @@ impl RemoteShell {
                     let drive = remotes.telegram().ok_or(RemoteError::NeedsLogin)?;
                     let url = folder.join(&name);
                     let policy = collision_policy_for_landing(&item.landing);
-                    let outcome =
-                        upload_tree_telegram(&drive, &item.source, &url, policy, progress)?;
+                    let outcome = upload_tree_telegram_tracked(
+                        &drive,
+                        &item.source,
+                        &url,
+                        policy,
+                        progress,
+                        &mut tg_handles.0,
+                    )?;
                     if is_move && outcome.completed {
                         moved_local.push(item.source.clone());
                     } else if is_move && outcome.skipped_symlink {

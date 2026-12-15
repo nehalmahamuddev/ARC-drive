@@ -386,6 +386,7 @@ impl Explorer {
         if self.running.count() > 0 {
             // A card's own run shows on its card, and a dialog's in the dialog.
             let own_card = self.admin_dialog_waiting()
+                || crate::upload_tray::UploadTrayStore::has_active(cx)
                 || self.running.progress.as_ref().is_some_and(|(progress, _)| {
                     admin.iter().any(|(_, _, p, _)| Arc::ptr_eq(p, progress))
                 });

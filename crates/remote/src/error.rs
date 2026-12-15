@@ -152,6 +152,7 @@ impl From<crate::tg_ffi::TdError> for RemoteError {
     fn from(err: crate::tg_ffi::TdError) -> Self {
         use crate::tg_ffi::TdError;
         match err {
+            TdError::Cancelled => Self::Cancelled,
             TdError::Timeout { .. } => Self::Timeout,
             TdError::InvalidAuthState { .. } | TdError::Api { code: 401, .. } => Self::NeedsLogin,
             TdError::Api { code: 403, .. } => Self::Denied,

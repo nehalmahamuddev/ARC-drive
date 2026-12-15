@@ -249,6 +249,60 @@ impl UploadQueue {
         })
     }
 
+    /// Atomically claims a specific upload job by `job_id` if it is currently eligible
+    /// (`Queued` or `FailedRetryable`), transitioning it to `Uploading`.
+    ///
+    /// Returns `Ok(None)` if the job does not exist or is already being processed / finished.
+    pub fn claim_job(&self, job_id: i64, now_ms: i64) -> StoreResult<Option<UploadJob>> {
+        with_tx(&self.conn, |tx| {
+            let candidate: Option<UploadJob> = tx
+                .query_row(
+                    "SELECT id, local_source_path, target_drive_path, collision_policy, is_live_edit,
+                            state, retry_count, next_retry_at, last_error, created_at, updated_at
+                     FROM upload_queue
+                     WHERE id = ?1 AND (state = ?2 OR state = ?3)",
+                    params![
+                        job_id,
+                        UploadState::Queued.as_str(),
+                        UploadState::FailedRetryable.as_str(),
+                    ],
+                    row_to_job,
+                )
+                .optional()?
+                .transpose()?;
+            let Some(mut job) = candidate else {
+                return Ok(None);
+            };
+            if !job.local_source_path.is_file() {
+                let msg = format!(
+                    "local source file missing: {}",
+                    job.local_source_path.display()
+                );
+                tx.execute(
+                    "UPDATE upload_queue
+                     SET state = ?1, last_error = ?2, updated_at = ?3
+                     WHERE id = ?4",
+                    params![
+                        UploadState::FailedMissingSource.as_str(),
+                        msg,
+                        now_ms,
+                        job.id,
+                    ],
+                )?;
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE upload_queue
+                 SET state = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                params![UploadState::Uploading.as_str(), now_ms, job.id],
+            )?;
+            job.state = UploadState::Uploading;
+            job.updated_at = now_ms;
+            Ok(Some(job))
+        })
+    }
+
     /// Marks an upload job as completed (`Done`).
     pub fn mark_done(&self, job_id: i64, now_ms: i64) -> StoreResult<()> {
         with_conn(&self.conn, |conn| {

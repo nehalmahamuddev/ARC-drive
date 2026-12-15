@@ -24,6 +24,10 @@ use crate::tg_ffi::types::{
 /// Maximum number of unsolicited TDLib updates buffered before dropping the oldest entry.
 const MAX_BUFFERED_UPDATES: usize = 1024;
 
+/// Maximum number of early `updateMessageSendSucceeded`/`Failed` outcomes retained in
+/// `recent_sends` so noisy channels cannot evict them from the shared `updates` ring buffer.
+const MAX_RECENT_SENDS: usize = 256;
+
 /// Maximum number of non-title-matching channels probed via `getSupergroupFullInfo` during Drive
 /// Channel discovery so accounts subscribed to hundreds of public channels do not stall for 30s.
 const MAX_FALLBACK_CHANNEL_PROBES: usize = 15;
@@ -51,6 +55,15 @@ impl Default for TdClientConfig {
     }
 }
 
+/// Real-time byte progress and cancellation observer for an in-flight TDLib document upload.
+pub trait UploadProgressObserver: Send + Sync {
+    /// Called monotonically as TDLib streams `updateFile` upload progress (`uploaded <= total`).
+    fn on_progress(&self, uploaded: u64, total: u64);
+
+    /// Returns `true` when the user has requested cancellation of this upload.
+    fn is_cancelled(&self) -> bool;
+}
+
 struct ClientState {
     auth_state: AuthState,
     is_premium: Option<bool>,
@@ -60,6 +73,12 @@ struct ClientState {
     /// In-flight `(chat_id, provisional_message_id)` sends awaiting `updateMessageSendSucceeded`
     /// or `updateMessageSendFailed`.
     pending_sends: HashMap<(i64, i64), Option<PendingSendOutcome>>,
+    /// Early `updateMessageSendSucceeded`/`Failed` outcomes that arrived before `pending_sends`
+    /// was registered, isolated from `updates` so noisy channels cannot evict them.
+    recent_sends: HashMap<(i64, i64), PendingSendOutcome>,
+    recent_send_order: VecDeque<(i64, i64)>,
+    /// In-flight TDLib `file_id` uploads mapped to their monotonic `uploaded_size` atomic counter.
+    pending_uploads: HashMap<i32, Arc<AtomicU64>>,
     /// True while a thread is actively blocked inside `transport.receive(...)`.
     receiving: bool,
 }
@@ -140,6 +159,20 @@ impl Drop for PendingSendGuard<'_> {
     }
 }
 
+/// Ensures an in-flight `file_id` progress counter is removed from `pending_uploads` on drop.
+struct PendingUploadGuard<'a> {
+    client: &'a TdClient,
+    file_id: i32,
+}
+
+impl Drop for PendingUploadGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.client.state.lock();
+        state.pending_uploads.remove(&self.file_id);
+        drop(state);
+    }
+}
+
 /// Ensures `ClientState::receiving` is always cleared and waiters notified when a receive call
 /// exits (including on error or panic).
 struct ReceivingGuard<'a> {
@@ -189,6 +222,9 @@ impl TdClient {
                 updates: VecDeque::new(),
                 pending: HashMap::new(),
                 pending_sends: HashMap::new(),
+                recent_sends: HashMap::new(),
+                recent_send_order: VecDeque::new(),
+                pending_uploads: HashMap::new(),
                 receiving: false,
             }),
             notify: Condvar::new(),
@@ -739,6 +775,19 @@ impl TdClient {
     /// Rejects files larger than Telegram's native limit (2 GB standard / 4 GB Premium) with
     /// [`TdError::FileTooLarge`] before invoking the transport.
     pub fn send_document(&self, req: &UploadDocumentRequest) -> TdResult<TdMessage> {
+        self.send_document_with_progress(req, None)
+    }
+
+    /// Uploads a lossless Telegram document with real-time byte-level progress from TDLib
+    /// `updateFile` events and cooperative cancellation (`cancelUploadFile` + provisional delete).
+    pub fn send_document_with_progress(
+        &self,
+        req: &UploadDocumentRequest,
+        observer: Option<&dyn UploadProgressObserver>,
+    ) -> TdResult<TdMessage> {
+        if observer.is_some_and(UploadProgressObserver::is_cancelled) {
+            return Err(TdError::Cancelled);
+        }
         validate_file_size(req.file_size, self.is_premium())?;
 
         let resp = self.request_raw(
@@ -767,7 +816,13 @@ impl TdClient {
                 },
             }),
         )?;
-        self.await_sent_message("sendMessage(document)", resp, self.upload_timeout())
+        self.await_sent_message_with_progress(
+            "sendMessage(document)",
+            resp,
+            req.file_size,
+            self.upload_timeout(),
+            observer,
+        )
     }
 
     /// Sends a plain text message (`inputMessageText`) to `chat_id`.
@@ -952,10 +1007,26 @@ impl TdClient {
         provisional: Value,
         timeout: Duration,
     ) -> TdResult<TdMessage> {
+        self.await_sent_message_with_progress(method, provisional, 0, timeout, None)
+    }
+
+    fn await_sent_message_with_progress(
+        &self,
+        method: &str,
+        provisional: Value,
+        total_bytes: u64,
+        timeout: Duration,
+        observer: Option<&dyn UploadProgressObserver>,
+    ) -> TdResult<TdMessage> {
         let is_pending = provisional
             .get("sending_state")
             .is_some_and(Value::is_object);
         if !is_pending {
+            if let Some(obs) = observer
+                && total_bytes > 0
+            {
+                obs.on_progress(total_bytes, total_bytes);
+            }
             return TdMessage::from_td_json(&provisional);
         }
 
@@ -972,17 +1043,52 @@ impl TdClient {
             .unwrap_or(0);
         let key = (chat_id, old_id);
 
+        // Track TDLib's provisional document `file_id` so `updateFile` events stream real
+        // `uploaded_size` bytes lock-free during the upload.
+        let tracked_file = provisional
+            .pointer("/content/document/document/id")
+            .and_then(Value::as_i64)
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 0);
+        let initial_uploaded = provisional
+            .pointer("/content/document/document/remote/uploaded_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let upload_counter = tracked_file.map(|_| Arc::new(AtomicU64::new(initial_uploaded)));
+        let _upload_guard = tracked_file.zip(upload_counter.as_ref()).map(|(fid, ctr)| {
+            let mut state = self.state.lock();
+            state.pending_uploads.insert(fid, Arc::clone(ctr));
+            drop(state);
+            PendingUploadGuard {
+                client: self,
+                file_id: fid,
+            }
+        });
+
+        let mut last_reported = 0u64;
+        if let Some(obs) = observer
+            && initial_uploaded > 0
+        {
+            let clamped = if total_bytes > 0 {
+                initial_uploaded.min(total_bytes)
+            } else {
+                initial_uploaded
+            };
+            obs.on_progress(clamped, total_bytes);
+            last_reported = clamped;
+        }
+
         {
             let mut state = self.state.lock();
-            if let Some(pos) = state
-                .updates
-                .iter()
-                .position(|u| parse_send_update(u).is_some_and(|(k, _)| k == key))
-                && let Some(buffered) = state.updates.remove(pos)
-                && let Some((_, outcome)) = parse_send_update(&buffered)
-            {
+            if let Some(outcome) = state.recent_sends.remove(&key) {
                 drop(state);
-                return TdMessage::from_td_json(&outcome?);
+                let msg = TdMessage::from_td_json(&outcome?)?;
+                if let Some(obs) = observer
+                    && total_bytes > 0
+                {
+                    obs.on_progress(total_bytes, total_bytes);
+                }
+                return Ok(msg);
             }
             state.pending_sends.insert(key, None);
         }
@@ -990,13 +1096,54 @@ impl TdClient {
 
         let deadline = Instant::now() + timeout;
         loop {
+            if let (Some(obs), Some(ctr)) = (observer, &upload_counter) {
+                let current = ctr.load(Ordering::Relaxed);
+                let clamped = if total_bytes > 0 {
+                    current.min(total_bytes)
+                } else {
+                    current
+                };
+                if clamped > last_reported {
+                    obs.on_progress(clamped, total_bytes);
+                    last_reported = clamped;
+                }
+            }
+
+            if observer.is_some_and(UploadProgressObserver::is_cancelled) {
+                if let Some(fid) = tracked_file {
+                    let cancel_req = json!({
+                        "@type": "cancelUploadFile",
+                        "file_id": fid,
+                    })
+                    .to_string();
+                    let _ = self.transport.send(self.client_id, &cancel_req);
+                }
+                if chat_id != 0 && old_id != 0 {
+                    let del_req = json!({
+                        "@type": "deleteMessages",
+                        "chat_id": chat_id,
+                        "message_ids": [old_id],
+                        "revoke": true,
+                    })
+                    .to_string();
+                    let _ = self.transport.send(self.client_id, &del_req);
+                }
+                return Err(TdError::Cancelled);
+            }
+
             let poll_secs = {
                 let mut state = self.state.lock();
                 if let Some(outcome) = state.pending_sends.get_mut(&key).and_then(Option::take) {
                     state.pending_sends.remove(&key);
                     drop(state);
                     send_guard.disarm();
-                    return TdMessage::from_td_json(&outcome?);
+                    let msg = TdMessage::from_td_json(&outcome?)?;
+                    if let Some(obs) = observer
+                        && total_bytes > 0
+                    {
+                        obs.on_progress(total_bytes, total_bytes);
+                    }
+                    return Ok(msg);
                 }
 
                 let now = Instant::now();
@@ -1006,8 +1153,15 @@ impl TdClient {
                     });
                 }
 
+                let max_wait = if observer.is_some() {
+                    Duration::from_millis(80)
+                } else {
+                    Duration::from_secs_f64(self.config.receive_poll_secs)
+                };
+
                 if state.receiving {
-                    self.notify.wait_until(&mut state, deadline);
+                    let wait_until = (now + max_wait).min(deadline);
+                    self.notify.wait_until(&mut state, wait_until);
                     continue;
                 }
 
@@ -1015,8 +1169,8 @@ impl TdClient {
                 drop(state);
                 deadline
                     .saturating_duration_since(now)
+                    .min(max_wait)
                     .as_secs_f64()
-                    .min(self.config.receive_poll_secs)
             };
 
             let got_message = self.pump_receive_holding_flag(poll_secs)?;
@@ -1078,6 +1232,19 @@ impl TdClient {
             None
         };
 
+        let file_upload_update = if client_matches && msg_type == "updateFile" {
+            let file_id = msg
+                .pointer("/file/id")
+                .and_then(Value::as_i64)
+                .and_then(|id| i32::try_from(id).ok());
+            let uploaded = msg
+                .pointer("/file/remote/uploaded_size")
+                .and_then(Value::as_u64);
+            file_id.zip(uploaded)
+        } else {
+            None
+        };
+
         let result = {
             let mut state = self.state.lock();
             if let Some(extra) = extra_key
@@ -1085,10 +1252,23 @@ impl TdClient {
             {
                 *slot = Some(msg);
                 None
-            } else if let Some((send_key, outcome)) = send_update
-                && let Some(slot) = state.pending_sends.get_mut(&send_key)
+            } else if let Some((send_key, outcome)) = send_update {
+                if let Some(slot) = state.pending_sends.get_mut(&send_key) {
+                    *slot = Some(outcome);
+                } else {
+                    if state.recent_send_order.len() >= MAX_RECENT_SENDS
+                        && let Some(oldest) = state.recent_send_order.pop_front()
+                    {
+                        state.recent_sends.remove(&oldest);
+                    }
+                    state.recent_send_order.push_back(send_key);
+                    state.recent_sends.insert(send_key, outcome);
+                }
+                None
+            } else if let Some((file_id, uploaded)) = file_upload_update
+                && let Some(counter) = state.pending_uploads.get(&file_id)
             {
-                *slot = Some(outcome);
+                counter.fetch_max(uploaded, Ordering::Relaxed);
                 None
             } else {
                 if let Some(auth) = new_auth {
@@ -1931,5 +2111,64 @@ mod tests {
 
         let sent = client.send_text_message(chat_id, "manifest", true).unwrap();
         assert_eq!(sent.id, 9_437_184_000_i64);
+    }
+
+    #[test]
+    fn send_succeeded_update_is_not_evicted_by_noisy_channel_flood() {
+        let mock = Arc::new(MockTdJson::new());
+        let client = test_client(&mock);
+        let chat_id = -100_999_888_i64;
+        let old_id = 2_097_152_i64;
+
+        // Early confirmation arrives BEFORE `await_sent_message_with_progress` registers
+        // `pending_sends`, followed by > MAX_BUFFERED_UPDATES unrelated channel updates.
+        mock.push_update(json!({
+            "@type": "updateMessageSendSucceeded",
+            "old_message_id": old_id,
+            "message": {
+                "@type": "message",
+                "id": 9_999_000_000_i64,
+                "chat_id": chat_id,
+                "date": 1_760_000_002,
+                "content": {
+                    "@type": "messageText",
+                    "text": { "@type": "formattedText", "text": "confirmed" }
+                }
+            }
+        }));
+        for i in 0..(MAX_BUFFERED_UPDATES + 200) {
+            mock.push_update(json!({
+                "@type": "updateNewMessage",
+                "message": {
+                    "@type": "message",
+                    "id": i as i64,
+                    "chat_id": -100_431_809_0518_i64
+                }
+            }));
+        }
+
+        // Drain all updates via `poll_updates`, which overflows `state.updates` but must preserve
+        // the send confirmation in `recent_sends`.
+        let _ = client.poll_updates(0.05).unwrap();
+
+        mock.push_response(
+            "sendMessage",
+            json!({
+                "@type": "message",
+                "id": old_id,
+                "chat_id": chat_id,
+                "date": 1_760_000_000,
+                "sending_state": { "@type": "messageSendingStatePending", "sending_id": 0 },
+                "content": {
+                    "@type": "messageText",
+                    "text": { "@type": "formattedText", "text": "confirmed" }
+                }
+            }),
+        );
+
+        let sent = client
+            .send_text_message(chat_id, "confirmed", true)
+            .unwrap();
+        assert_eq!(sent.id, 9_999_000_000_i64);
     }
 }

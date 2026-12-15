@@ -22,7 +22,7 @@ exclude = ["third_party"]
 [workspace.package]
 # Arke's version. Only the crates that use it take it (`arke-app` and `arke-indexd`): a crate with a
 # version is rebuilt, with everything that depends on it, each time the version changes.
-version = "0.13.1"
+version = "0.13.2"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
@@ -39,7 +39,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 # its async-io backend: no second D-Bus stack and no async runtime of its own
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 # Linux: popups' monitors, work areas and input shapes under X11, the x11rb GPUI's X11 uses
-x11rb = { version = "0.13.1", default-features = false, features = ["randr", "shape"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["randr", "shape"] }
 # Linux: HTTP for update checks and WebDAV (`linux/http.rs`): blocking, pure Rust (rustls with the
 # ring provider), any method (PROPFIND). The certificates are the system's, through
 # rustls-platform-verifier (the distro's CA store). No gzip: downloads must arrive byte for byte.

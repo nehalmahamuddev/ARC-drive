@@ -251,6 +251,8 @@ impl Sidebar {
         let this_pc_hidden = !settings.section_visible(SidebarSection::ThisPc);
         let network_collapsed = settings.is_collapsed(SidebarSection::Network);
         let network_hidden = settings.is_hidden(SidebarSection::Network);
+        let arc_collapsed = settings.is_collapsed(SidebarSection::ArcDrive);
+        let arc_hidden = settings.is_hidden(SidebarSection::ArcDrive);
         let shelf_hidden = settings.is_hidden(SidebarSection::Shelf);
         let recycle_hidden = settings.is_hidden(SidebarSection::RecycleBin);
         let favorites_hidden = settings.is_hidden(SidebarSection::Favorites);
@@ -349,6 +351,13 @@ impl Sidebar {
                         let start = items.len();
                         self.render_this_pc(places, current, network_hidden, &mut items, cx);
                         self.drop_in(SidebarSection::ThisPc, &mut items, start);
+                    }
+                }
+                Item::ArcDrive => {
+                    if !arc_hidden {
+                        self.render_arc_drive(current, arc_collapsed, rule, &mut items, cx);
+                    } else if editing {
+                        items.push(hidden_section_row(Item::ArcDrive));
                     }
                 }
                 Item::Network => {

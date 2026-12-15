@@ -109,6 +109,8 @@ pub(crate) enum Item {
     /// 0.13 (#1028).
     Shelf,
     ThisPc,
+    /// ARC Drive: the app's primary section, apart from Network.
+    ArcDrive,
     Network,
     /// The vertical tabs (with the tabs on top, the sidebar has none).
     Tabs,
@@ -139,6 +141,7 @@ impl Region {
             ],
             Self::Sidebar => &[
                 Item::Home,
+                Item::ArcDrive,
                 Item::Favorites,
                 Item::RecycleBin,
                 Item::Shelf,
@@ -197,7 +200,7 @@ impl Area {
 
 impl Item {
     /// Every item.
-    pub(crate) const ALL: [Self; 26] = [
+    pub(crate) const ALL: [Self; 27] = [
         Self::Back,
         Self::Forward,
         Self::Refresh,
@@ -222,6 +225,7 @@ impl Item {
         Self::RecycleBin,
         Self::Shelf,
         Self::ThisPc,
+        Self::ArcDrive,
         Self::Network,
         Self::Tabs,
     ];
@@ -253,6 +257,7 @@ impl Item {
             Self::RecycleBin => "recycle_bin",
             Self::Shelf => "shelf",
             Self::ThisPc => "this_pc",
+            Self::ArcDrive => "arc_drive",
             Self::Network => "network",
             Self::Tabs => "tabs",
         }
@@ -280,6 +285,7 @@ impl Item {
             | Self::RecycleBin
             | Self::Shelf
             | Self::ThisPc
+            | Self::ArcDrive
             | Self::Network
             | Self::Tabs => Region::Sidebar,
         }
@@ -327,6 +333,7 @@ impl Item {
             Self::RecycleBin => t!("recycle.title"),
             Self::Shelf => t!("shelf.title"),
             Self::ThisPc => t!("sidebar.this_pc"),
+            Self::ArcDrive => t!("tg_drive.name"),
             Self::Network => t!("sidebar.network"),
             Self::Tabs => t!("sidebar.tabs"),
         }
@@ -340,6 +347,7 @@ impl Item {
             Self::RecycleBin => SidebarSection::RecycleBin,
             Self::Shelf => SidebarSection::Shelf,
             Self::ThisPc => SidebarSection::ThisPc,
+            Self::ArcDrive => SidebarSection::ArcDrive,
             Self::Network => SidebarSection::Network,
             _ => return None,
         })
@@ -353,6 +361,7 @@ impl Item {
             SidebarSection::RecycleBin => Self::RecycleBin,
             SidebarSection::Shelf => Self::Shelf,
             SidebarSection::ThisPc => Self::ThisPc,
+            SidebarSection::ArcDrive => Self::ArcDrive,
             SidebarSection::Network => Self::Network,
         }
     }
@@ -953,6 +962,7 @@ mod tests {
                 "recycle_bin",
                 "shelf",
                 "this_pc",
+                "arc_drive",
                 "tabs",
                 "network"
             ]

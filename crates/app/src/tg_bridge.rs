@@ -400,12 +400,18 @@ fn run_worker_loop(drive: &TelegramDrive, tick: Duration, rx: &flume::Receiver<W
 }
 
 /// Executes one background tick: drains ready `Upload Queue` jobs and runs throttled `Manifest`
-/// flush when online and authenticated.
+/// flush when online, authenticated, and no foreground upload batch is actively running.
 fn process_worker_tick(drive: &TelegramDrive) {
-    if !drive.is_online() || drive.auth_state() != AuthState::Ready {
+    if !drive.is_online()
+        || drive.auth_state() != AuthState::Ready
+        || drive.has_foreground_uploads()
+    {
         return;
     }
     loop {
+        if drive.has_foreground_uploads() {
+            return;
+        }
         match drive.process_upload_queue_once() {
             Ok(QueueStepOutcome::Uploaded { outcome, .. }) => {
                 let parent = parent_drive_url(&outcome.path);
@@ -432,6 +438,9 @@ fn process_worker_tick(drive: &TelegramDrive) {
                 break;
             }
         }
+    }
+    if drive.has_foreground_uploads() {
+        return;
     }
     if let Err(err) = drive.maybe_flush_manifest() {
         log::warn!("ARC Drive throttled manifest flush failed: {err}");

@@ -132,6 +132,23 @@ pub struct MetadataStore {
     throttle: CommitThrottleConfig,
 }
 
+/// Summary of stored bytes and item counts across the three ARC Drive buckets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArcDriveStorageStats {
+    /// Total bytes across all active files in ARC Drive.
+    pub drive_bytes: u64,
+    /// Total count of active files in ARC Drive.
+    pub drive_files: u64,
+    /// Total bytes of files in the virtual `/Inbox` folder.
+    pub inbox_bytes: u64,
+    /// Total count of files in the virtual `/Inbox` folder.
+    pub inbox_files: u64,
+    /// Total bytes of soft-deleted files in virtual Trash.
+    pub trash_bytes: u64,
+    /// Total count of soft-deleted files in virtual Trash.
+    pub trash_items: u64,
+}
+
 impl MetadataStore {
     pub(crate) fn new(conn: Arc<Mutex<Connection>>, throttle: CommitThrottleConfig) -> Self {
         Self { conn, throttle }
@@ -274,6 +291,36 @@ impl MetadataStore {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    /// Computes total stored bytes and item counts for ARC Drive, Inbox, and Trash.
+    pub fn storage_stats(&self) -> StoreResult<ArcDriveStorageStats> {
+        with_conn(&self.conn, |conn| {
+            let (drive_bytes, drive_files): (i64, i64) = conn.query_row(
+                "SELECT COALESCE(SUM(size), 0), COUNT(*) FROM nodes WHERE is_folder = 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let (inbox_bytes, inbox_files): (i64, i64) = conn.query_row(
+                "SELECT COALESCE(SUM(size), 0), COUNT(*) FROM nodes
+                 WHERE is_folder = 0 AND (path = '/Inbox' OR path LIKE '/Inbox/%')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let (trash_bytes, trash_items): (i64, i64) = conn.query_row(
+                "SELECT COALESCE(SUM(size), 0), COUNT(*) FROM trash_entries WHERE is_folder = 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok(ArcDriveStorageStats {
+                drive_bytes: u64::try_from(drive_bytes.max(0)).unwrap_or(0),
+                drive_files: u64::try_from(drive_files.max(0)).unwrap_or(0),
+                inbox_bytes: u64::try_from(inbox_bytes.max(0)).unwrap_or(0),
+                inbox_files: u64::try_from(inbox_files.max(0)).unwrap_or(0),
+                trash_bytes: u64::try_from(trash_bytes.max(0)).unwrap_or(0),
+                trash_items: u64::try_from(trash_items.max(0)).unwrap_or(0),
+            })
         })
     }
 

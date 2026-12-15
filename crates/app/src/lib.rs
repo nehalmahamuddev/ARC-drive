@@ -145,6 +145,7 @@ mod update;
 mod update_quiet;
 mod update_route;
 mod update_sig;
+mod upload_tray;
 mod video_host;
 mod whats_new;
 mod window_place;
@@ -563,6 +564,7 @@ fn app_main(mut args: Args) {
         follow_language_setting(&store, cx);
         follow_update_route(&store, cx);
         let remotes = remote_shell::start(&store, cx);
+        upload_tray::UploadTrayStore::init(cx);
         if bench.is_none() {
             tg_bridge::TgRuntime::init(&remotes, cx);
         }

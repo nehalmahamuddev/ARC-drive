@@ -101,6 +101,7 @@ enum Spot {
 enum Section {
     Favorites,
     Drives,
+    ArcDrive,
     Network,
     Recent,
 }
@@ -298,6 +299,10 @@ fn card_bg(selected: bool) -> gpui::Rgba {
 
 /// A drive's usage bar, `used` being the fraction in use.
 fn usage_bar(used: f32) -> gpui::Div {
+    usage_bar_colored(used, theme::usage_fill(used))
+}
+
+fn usage_bar_colored(used: f32, fill: gpui::Rgba) -> gpui::Div {
     div()
         .h(usage_h())
         .w_full()
@@ -308,7 +313,7 @@ fn usage_bar(used: f32) -> gpui::Div {
                 .h_full()
                 .w(gpui::relative(used.clamp(0., 1.)))
                 .rounded(theme::R_FULL)
-                .bg(theme::usage_fill(used)),
+                .bg(fill),
         )
 }
 
@@ -479,6 +484,8 @@ pub(crate) struct HomePage {
     favorite_images: HashMap<PathBuf, Arc<gpui::RenderImage>>,
     /// Recently opened shares (`\\server\share`)
     shares: Vec<PathBuf>,
+    /// Stored bytes and item counts for ARC Drive, Inbox, and Trash.
+    arc_stats: arke_remote::ArcDriveStorageStats,
     /// Names given to mapped drives and network places (settings).
     names: crate::place_names::Names,
     /// The place being renamed here and its box.
@@ -658,6 +665,7 @@ impl HomePage {
             favorites,
             favorite_images: HashMap::new(),
             shares,
+            arc_stats: arke_remote::ArcDriveStorageStats::default(),
             names: crate::place_names::Names::new(),
             rename: None,
             selected_recent: None,
@@ -680,6 +688,18 @@ impl HomePage {
         };
         this.reload(cx);
         this
+    }
+
+    /// Updates the ARC Drive storage stats shown on the Home cards.
+    pub(crate) fn set_arc_stats(
+        &mut self,
+        stats: arke_remote::ArcDriveStorageStats,
+        cx: &mut Context<Self>,
+    ) {
+        if self.arc_stats != stats {
+            self.arc_stats = stats;
+            cx.notify();
+        }
     }
 
     /// Esc during a card drag: the favorites go back to the order they had when it started.
@@ -1302,6 +1322,24 @@ impl HomePage {
         event: HomeEvent,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        Self::place_card_bar(id, selected, icon, label, detail, space, None, event, cx)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "card layout shared by drives, network places, and ARC Drive buckets"
+    )]
+    fn place_card_bar(
+        id: (&'static str, usize),
+        selected: bool,
+        icon: Icon,
+        label: CardName,
+        detail: Option<String>,
+        space: Option<(u64, u64)>,
+        cloud_bar: Option<f32>,
+        event: HomeEvent,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let text = match &label {
             CardName::Text(text) => text.clone(),
             CardName::Editing(_) => String::new(),
@@ -1365,6 +1403,7 @@ impl HomePage {
                     .gap(theme::s_4())
                     .child(card_label(label))
                     .children(used.map(usage_bar))
+                    .children(cloud_bar.map(|u| usage_bar_colored(u, theme::signal())))
                     .children(detail.map(|d| {
                         div()
                             .truncate()
@@ -1779,12 +1818,20 @@ impl Render for HomePage {
         self.spots.borrow_mut().clear();
         // The recent files, unless Windows' own list is off, Settings hides them (#710 #1021), or
         // local drives are disabled.
-        let (show_recent, favorites_hidden, network_hidden, local_drives, recycle_pinned) = {
+        let (
+            show_recent,
+            favorites_hidden,
+            network_hidden,
+            arc_hidden,
+            local_drives,
+            recycle_pinned,
+        ) = {
             let s = &SettingsStore::global(cx).read(cx).settings;
             (
                 self.show_recent && s.home_recent_files && s.enable_local_drives,
                 s.is_hidden(SidebarSection::Favorites),
                 s.is_hidden(SidebarSection::Network),
+                s.is_hidden(SidebarSection::ArcDrive),
                 s.enable_local_drives,
                 s.recycle_pinned,
             )
@@ -1860,25 +1907,81 @@ impl Render for HomePage {
             );
             drives.push(card.into_any_element());
         }
-        // Network: ARC Drive places, mapped drives and recently opened shares
-        let mut net: Vec<(String, PathBuf, Icon)> = Vec::new();
-        if !network_hidden {
-            net.push((
+        // ARC Drive: the primary section, apart from Network.
+        let total_arc = (self.arc_stats.drive_bytes + self.arc_stats.trash_bytes).max(1);
+        let bucket_bar = |bytes: u64| -> f32 {
+            if bytes == 0 {
+                0.
+            } else {
+                (bytes as f32 / total_arc as f32).clamp(0.03, 1.0)
+            }
+        };
+        let bucket_detail = |bytes: u64, count: u64| -> String {
+            if count == 0 {
+                format!("{} used", format_size(bytes))
+            } else if count == 1 {
+                format!("{} used · 1 item", format_size(bytes))
+            } else {
+                format!("{} used · {count} items", format_size(bytes))
+            }
+        };
+        let mut arc_cards_data: Vec<(String, PathBuf, Icon, f32, String)> = Vec::new();
+        if !arc_hidden {
+            arc_cards_data.push((
                 t!("tg_drive.name").into_owned(),
                 PathBuf::from(crate::tg_bridge::TG_DRIVE_ROOT),
                 Icon::Cloud,
+                bucket_bar(self.arc_stats.drive_bytes),
+                bucket_detail(self.arc_stats.drive_bytes, self.arc_stats.drive_files),
             ));
-            net.push((
+            arc_cards_data.push((
                 t!("tg_drive.inbox").into_owned(),
                 PathBuf::from(crate::tg_bridge::TG_INBOX_PATH),
                 Icon::Folder,
+                bucket_bar(self.arc_stats.inbox_bytes),
+                bucket_detail(self.arc_stats.inbox_bytes, self.arc_stats.inbox_files),
             ));
-            net.push((
+            arc_cards_data.push((
                 t!("tg_drive.trash").into_owned(),
                 PathBuf::from(crate::tg_bridge::TG_TRASH_PATH),
                 Icon::Trash,
+                bucket_bar(self.arc_stats.trash_bytes),
+                bucket_detail(self.arc_stats.trash_bytes, self.arc_stats.trash_items),
             ));
         }
+        let arc: Vec<AnyElement> = arc_cards_data
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (label, path, icon, bar, detail))| {
+                let id = ("home-arc", ix);
+                let card = Self::place_card_bar(
+                    id,
+                    self.card_picked(id),
+                    icon,
+                    self.card_name(&path, label),
+                    Some(detail),
+                    None,
+                    Some(bar),
+                    HomeEvent::OpenFolder(path.clone()),
+                    cx,
+                );
+                self.key_spot(
+                    card,
+                    || {
+                        KeySpot::new(
+                            Spot::Card(card_key(id)),
+                            Section::ArcDrive,
+                            Open::Event(HomeEvent::OpenFolder(path.clone())),
+                            Some((MenuOf::Place, path)),
+                        )
+                    },
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
+        // Network: mapped drives and recently opened shares
+        let mut net: Vec<(String, PathBuf, Icon)> = Vec::new();
         net.extend(
             self.places
                 .iter()
@@ -1900,45 +2003,52 @@ impl Render for HomePage {
                 net.push((label, share.clone(), Icon::NetDrive));
             }
         }
-        let net: Vec<AnyElement> = net
-            .into_iter()
-            .enumerate()
-            .map(|(ix, (label, path, icon))| {
-                // The path under the name, unless the name already is the path, or it is a
-                // mapped drive's `Z:\`, whose letter the name already ends with.
-                let detail = (label != path.display().to_string()
-                    && crate::place_names::drive_letter(&path).is_none())
-                .then(|| path.display().to_string());
-                let id = ("home-net", ix);
-                let card = Self::place_card(
-                    id,
-                    self.card_picked(id),
-                    icon,
-                    self.card_name(&path, label),
-                    detail,
-                    None,
-                    HomeEvent::OpenFolder(path.clone()),
-                    cx,
-                );
-                self.key_spot(
-                    card,
-                    || {
-                        KeySpot::new(
-                            Spot::Card(card_key(id)),
-                            Section::Network,
-                            Open::Event(HomeEvent::OpenFolder(path.clone())),
-                            Some((MenuOf::Place, path)),
-                        )
-                    },
-                    cx,
-                )
-                .into_any_element()
-            })
-            .collect();
+        let mut place_cards = |items: Vec<(String, PathBuf, Icon)>,
+                               name: &'static str,
+                               section: Section|
+         -> Vec<AnyElement> {
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (label, path, icon))| {
+                    // The path under the name, unless the name already is the path, or it is a
+                    // mapped drive's `Z:\`, whose letter the name already ends with.
+                    let detail = (label != path.display().to_string()
+                        && crate::place_names::drive_letter(&path).is_none())
+                    .then(|| path.display().to_string());
+                    let id = (name, ix);
+                    let card = Self::place_card(
+                        id,
+                        self.card_picked(id),
+                        icon,
+                        self.card_name(&path, label),
+                        detail,
+                        None,
+                        HomeEvent::OpenFolder(path.clone()),
+                        cx,
+                    );
+                    self.key_spot(
+                        card,
+                        || {
+                            KeySpot::new(
+                                Spot::Card(card_key(id)),
+                                section,
+                                Open::Event(HomeEvent::OpenFolder(path.clone())),
+                                Some((MenuOf::Place, path)),
+                            )
+                        },
+                        cx,
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        };
+        let net: Vec<AnyElement> = place_cards(net, "home-net", Section::Network);
         let cards =
             |items: Vec<AnyElement>| div().flex().flex_wrap().gap(theme::s_12()).children(items);
         let has_quick = !quick.is_empty();
         let has_drives = !drives.is_empty();
+        let has_arc = !arc.is_empty();
         let has_net = !net.is_empty();
         let page = div()
             .id("home-scroll")
@@ -1997,6 +2107,9 @@ impl Render for HomePage {
                             .when(has_quick, |d| {
                                 d.child(Self::section(t!("sidebar.favorites")))
                                     .child(cards(quick))
+                            })
+                            .when(has_arc, |d| {
+                                d.child(Self::section(t!("tg_drive.name"))).child(cards(arc))
                             })
                             .when(has_drives, |d| {
                                 d.child(Self::section(t!("home.drives")))

@@ -791,10 +791,7 @@ impl Sidebar {
             self.section_header(
                 SidebarSection::Network,
                 collapsed,
-                vec![
-                    tg_sign_out_button(cx).into_any_element(),
-                    map_drive_button(cx).into_any_element(),
-                ],
+                vec![map_drive_button(cx).into_any_element()],
                 cx,
             )
             .into_any_element(),
@@ -804,7 +801,6 @@ impl Sidebar {
             return;
         }
         let start = out.len();
-        self.render_tg_drive_rows(current, out, cx);
         for place in places
             .iter()
             .filter(|p| matches!(p.kind, PlaceKind::Drive { remote: true, .. }))
@@ -877,6 +873,36 @@ impl Sidebar {
             );
         }
         self.drop_in(SidebarSection::Network, out, start);
+    }
+
+    /// ARC Drive section, the app's primary one: header (with its sign-out button), then the
+    /// drive root, its virtual Inbox and Trash. `rule`: something is drawn above the heading.
+    pub(super) fn render_arc_drive(
+        &self,
+        current: Option<&Path>,
+        collapsed: bool,
+        rule: bool,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        if rule {
+            out.push(section_rule(section_id(SidebarSection::ArcDrive).0));
+        }
+        out.push(
+            self.section_header(
+                SidebarSection::ArcDrive,
+                collapsed,
+                vec![tg_sign_out_button(cx).into_any_element()],
+                cx,
+            )
+            .into_any_element(),
+        );
+        if collapsed {
+            return;
+        }
+        let start = out.len();
+        self.render_tg_drive_rows(current, out, cx);
+        self.drop_in(SidebarSection::ArcDrive, out, start);
     }
 
     /// Renders the ARC Drive root (`tg://drive`), virtual `/Inbox`, and virtual `Trash` entries.
@@ -1147,7 +1173,7 @@ fn map_drive_button(cx: &mut Context<Sidebar>) -> impl IntoElement + use<> {
     .tooltip_below(t!("sidebar.add_location"))
 }
 
-/// Button next to the Network header: opens the ARC Drive logout confirmation dialog.
+/// Button next to the ARC Drive header: opens the ARC Drive logout confirmation dialog.
 fn tg_sign_out_button(cx: &mut Context<Sidebar>) -> impl IntoElement + use<> {
     IconButton::new(
         "tg-sign-out",

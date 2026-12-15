@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arke_core::{Entry, EntryKind};
@@ -241,6 +241,24 @@ struct DriveRuntimeState {
     drive_channel: Option<DriveChannel>,
     last_synced_manifest: Option<Manifest>,
     staging_seq: u64,
+    /// Epoch-ms deadline until which throttled Manifest flushes back off after a Telegram
+    /// `FLOOD_WAIT` on `sendMessage` or `pinChatMessage`.
+    manifest_cooldown_until_ms: i64,
+}
+
+/// RAII guard marking an active foreground upload batch on a [`TelegramDrive`].
+///
+/// While at least one guard is held, throttled Manifest flushes and background queue workers yield
+/// so multi-file folder uploads never stall on repeated `pinChatMessage` rate limits or race on
+/// newly enqueued jobs.
+pub struct ForegroundUploadGuard<'a> {
+    drive: &'a TelegramDrive,
+}
+
+impl Drop for ForegroundUploadGuard<'_> {
+    fn drop(&mut self) {
+        self.drive.foreground_uploads.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// ARC Drive v1 orchestrator bridging [`TdClient`] and per-account [`DriveStore`].
@@ -251,6 +269,8 @@ pub struct TelegramDrive {
     online: AtomicBool,
     init_lock: Mutex<()>,
     pub(crate) channel_lock: Mutex<()>,
+    pub(crate) manifest_lock: Mutex<()>,
+    foreground_uploads: AtomicUsize,
     runtime: Mutex<DriveRuntimeState>,
 }
 
@@ -283,11 +303,14 @@ impl TelegramDrive {
             online,
             init_lock: Mutex::new(()),
             channel_lock: Mutex::new(()),
+            manifest_lock: Mutex::new(()),
+            foreground_uploads: AtomicUsize::new(0),
             runtime: Mutex::new(DriveRuntimeState {
                 user_profile: None,
                 drive_channel: None,
                 last_synced_manifest: None,
                 staging_seq: 0,
+                manifest_cooldown_until_ms: 0,
             }),
         })
     }
@@ -342,6 +365,18 @@ impl TelegramDrive {
     /// Updates the online/offline connectivity flag.
     pub fn set_online(&self, online: bool) {
         self.online.store(online, Ordering::Relaxed);
+    }
+
+    /// Marks the start of a foreground upload batch and returns an RAII guard that clears the
+    /// active count on drop.
+    pub fn begin_foreground_upload(&self) -> ForegroundUploadGuard<'_> {
+        self.foreground_uploads.fetch_add(1, Ordering::AcqRel);
+        ForegroundUploadGuard { drive: self }
+    }
+
+    /// Returns `true` while one or more foreground upload batches are actively running.
+    pub fn has_foreground_uploads(&self) -> bool {
+        self.foreground_uploads.load(Ordering::Acquire) > 0
     }
 
     /// Returns the cached authenticated [`UserProfile`], if loaded via `getMe`.

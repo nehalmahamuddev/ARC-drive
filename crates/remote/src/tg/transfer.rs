@@ -16,7 +16,9 @@ use crate::tg::{
     INBOX_PATH, QueueStepOutcome, TRASH_PATH, TelegramDrive, UploadOutcome, node_to_entry,
     normalize_drive_path, now_epoch_ms, trash_entry_to_entry,
 };
-use crate::tg_ffi::{DownloadOptions, TdError, UploadDocumentRequest, validate_file_size};
+use crate::tg_ffi::{
+    DownloadOptions, TdError, UploadDocumentRequest, UploadProgressObserver, validate_file_size,
+};
 use crate::tg_store::{
     CacheEntryKind, CaptionMetadata, CollisionPolicy, DriveNode, EnqueueUpload, FileReference,
     SearchQuery, TrashEntry, UploadJob, encode_caption, hash_file, normalize_non_root_path,
@@ -33,6 +35,11 @@ const MAX_RETRY_BACKOFF_MS: u64 = 300_000;
 
 impl TelegramDrive {
     // ─── Offline-capable browsing, search, and Content Cache reads ────────────────────────────
+
+    /// Returns stored bytes and item counts for ARC Drive, Inbox, and Trash.
+    pub fn storage_stats(&self) -> RemoteResult<crate::tg_store::ArcDriveStorageStats> {
+        self.with_store(|store| Ok(store.metadata().storage_stats()?))
+    }
 
     /// Lists entries in `drive_path` directly from the offline SQLite Metadata Cache.
     ///
@@ -461,9 +468,39 @@ impl TelegramDrive {
         self.with_store(|store| Ok(store.upload_queue().list(include_done)?))
     }
 
+    /// Cancels and removes a queued upload job from SQLite so it will not be retried.
+    pub fn cancel_upload_job(&self, job_id: i64) -> RemoteResult<bool> {
+        self.with_store(|store| Ok(store.upload_queue().cancel(job_id)?))
+    }
+
     /// Processes a single eligible job from the durable Upload Queue.
     pub fn process_upload_queue_once(&self) -> RemoteResult<QueueStepOutcome> {
         self.process_upload_queue_once_at(now_epoch_ms())
+    }
+
+    /// Processes a specific queued upload `job_id` immediately with real-time byte progress
+    /// updates and cooperative cancellation via `observer`.
+    pub fn process_upload_job_with_progress(
+        &self,
+        job_id: i64,
+        observer: Option<&dyn UploadProgressObserver>,
+    ) -> RemoteResult<QueueStepOutcome> {
+        let now_ms = now_epoch_ms();
+        if !self.is_online() {
+            return Ok(QueueStepOutcome::Offline);
+        }
+        if observer.is_some_and(UploadProgressObserver::is_cancelled) {
+            let _ = self.cancel_upload_job(job_id);
+            return Err(RemoteError::Cancelled);
+        }
+        let Some(job) =
+            self.with_store(|store| Ok(store.upload_queue().claim_job(job_id, now_ms)?))?
+        else {
+            return Ok(QueueStepOutcome::Empty);
+        };
+        // Foreground batch uploads flush the Manifest once after the batch finishes rather than
+        // blocking every file on `pinChatMessage`.
+        self.run_claimed_upload_job(job, now_ms, observer, false)
     }
 
     /// Deterministic timestamp variant of [`Self::process_upload_queue_once`] for testing.
@@ -478,13 +515,15 @@ impl TelegramDrive {
             return Ok(QueueStepOutcome::Empty);
         };
 
-        self.run_claimed_upload_job(job, now_ms)
+        self.run_claimed_upload_job(job, now_ms, None, true)
     }
 
     fn run_claimed_upload_job(
         &self,
         job: UploadJob,
         now_ms: i64,
+        observer: Option<&dyn UploadProgressObserver>,
+        flush_manifest: bool,
     ) -> RemoteResult<QueueStepOutcome> {
         let Ok(meta) = fs::metadata(&job.local_source_path) else {
             let msg = format!(
@@ -544,9 +583,21 @@ impl TelegramDrive {
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(now_ms);
 
-        self.finish_claimed_upload_job(&job, &resolved_path, file_size, mtime_ms, now_ms)
+        self.finish_claimed_upload_job(
+            &job,
+            &resolved_path,
+            file_size,
+            mtime_ms,
+            now_ms,
+            observer,
+            flush_manifest,
+        )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal claimed upload job completion helper"
+    )]
     fn finish_claimed_upload_job(
         &self,
         job: &UploadJob,
@@ -554,6 +605,8 @@ impl TelegramDrive {
         file_size: u64,
         mtime_ms: i64,
         now_ms: i64,
+        observer: Option<&dyn UploadProgressObserver>,
+        flush_manifest: bool,
     ) -> RemoteResult<QueueStepOutcome> {
         match self.execute_dedup_or_upload(
             &job.local_source_path,
@@ -562,6 +615,7 @@ impl TelegramDrive {
             mtime_ms,
             job.is_live_edit,
             now_ms,
+            observer,
         ) {
             Ok(outcome) => {
                 self.with_store(|store| {
@@ -569,11 +623,21 @@ impl TelegramDrive {
                     Ok(())
                 })?;
                 self.cleanup_if_staged(&job.local_source_path);
-                let _ = self.maybe_flush_manifest_at(now_ms);
+                if flush_manifest {
+                    let _ = self.maybe_flush_manifest_at(now_ms);
+                }
                 Ok(QueueStepOutcome::Uploaded {
                     job_id: job.id,
                     outcome,
                 })
+            }
+            Err(UploadFailure::Cancelled) => {
+                let _ = self.with_store(|store| {
+                    let _ = store.upload_queue().cancel(job.id)?;
+                    Ok(())
+                });
+                self.cleanup_if_staged(&job.local_source_path);
+                Err(RemoteError::Cancelled)
             }
             Err(UploadFailure::Retryable(td_err)) => {
                 let backoff_ms = retry_backoff_ms(&td_err, job.retry_count);
@@ -660,14 +724,22 @@ impl TelegramDrive {
             return Ok(());
         }
 
-        let result =
-            self.execute_dedup_or_upload(&staging_path, &canonical, written, now_ms, false, now_ms);
+        let result = self.execute_dedup_or_upload(
+            &staging_path,
+            &canonical,
+            written,
+            now_ms,
+            false,
+            now_ms,
+            None,
+        );
         let _ = fs::remove_file(&staging_path);
         match result {
             Ok(_) => {
                 let _ = self.maybe_flush_manifest_at(now_ms);
                 Ok(())
             }
+            Err(UploadFailure::Cancelled) => Err(RemoteError::Cancelled),
             Err(UploadFailure::Retryable(td_err)) => Err(td_err.into()),
             Err(UploadFailure::Fatal(err)) => Err(err),
         }
@@ -774,6 +846,10 @@ impl TelegramDrive {
         Ok(put.path)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "upload pipeline needs source, destination, metadata, edit flag, timestamp, and optional progress observer"
+    )]
     fn execute_dedup_or_upload(
         &self,
         local_source_path: &Path,
@@ -782,9 +858,16 @@ impl TelegramDrive {
         mtime_ms: i64,
         is_live_edit: bool,
         now_ms: i64,
+        observer: Option<&dyn UploadProgressObserver>,
     ) -> Result<UploadOutcome, UploadFailure> {
+        if observer.is_some_and(UploadProgressObserver::is_cancelled) {
+            return Err(UploadFailure::Cancelled);
+        }
         let sha256 = hash_file(local_source_path)
             .map_err(|err| UploadFailure::Fatal(RemoteError::from(err)))?;
+        if observer.is_some_and(UploadProgressObserver::is_cancelled) {
+            return Err(UploadFailure::Cancelled);
+        }
 
         // 1. Check SHA-256 dedup across active + Trash entries (ADR-0005).
         let dedup_hit = self
@@ -794,8 +877,14 @@ impl TelegramDrive {
         let (message_id, telegram_file_id, deduplicated) = if file_size == 0 {
             // Telegram rejects 0-byte `inputMessageDocument` uploads; track empty files directly
             // in the Manifest until non-empty content is saved via live-edit or replacement.
+            if let Some(obs) = observer {
+                obs.on_progress(0, 0);
+            }
             (0, "empty".to_owned(), false)
         } else if let Some(hit) = dedup_hit {
+            if let Some(obs) = observer {
+                obs.on_progress(file_size, file_size);
+            }
             (hit.telegram_message_id, hit.telegram_file_id, true)
         } else {
             let channel = self.ensure_drive_channel().map_err(UploadFailure::Fatal)?;
@@ -810,13 +899,14 @@ impl TelegramDrive {
 
             let req =
                 UploadDocumentRequest::new(channel.chat_id, local_source_path, file_size, caption);
-            let sent = self.client.send_document(&req).map_err(|err| {
-                if err.is_retryable() {
-                    UploadFailure::Retryable(err)
-                } else {
-                    UploadFailure::Fatal(err.into())
-                }
-            })?;
+            let sent = self
+                .client
+                .send_document_with_progress(&req, observer)
+                .map_err(|err| match err {
+                    TdError::Cancelled => UploadFailure::Cancelled,
+                    err if err.is_retryable() => UploadFailure::Retryable(err),
+                    err => UploadFailure::Fatal(err.into()),
+                })?;
             let remote_id = sent
                 .document()
                 .map_or_else(|| format!("msg_{}", sent.id), document_file_id);
@@ -893,6 +983,7 @@ impl TelegramDrive {
 }
 
 enum UploadFailure {
+    Cancelled,
     Retryable(TdError),
     Fatal(RemoteError),
 }

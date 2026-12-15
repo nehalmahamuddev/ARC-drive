@@ -293,9 +293,16 @@ impl Workspace {
             .net_places
             .clone();
         let favorites = sidebar_favorites(&places, cx);
+        let arc_stats = self
+            .services
+            .remotes
+            .telegram()
+            .and_then(|d| d.storage_stats().ok())
+            .unwrap_or_default();
         let under = crate::spring::Target::Explorer(self.active_view().downgrade());
         let view = cx.new(|cx| {
             let mut page = HomePage::new(shell, places, favorites, shares, window, cx);
+            page.set_arc_stats(arc_stats, cx);
             page.set_drop_tab(under);
             page
         });
@@ -576,8 +583,17 @@ impl Workspace {
 
     /// Reloads on window activation; recent files may have changed.
     pub(super) fn home_refresh(&self, cx: &mut App) {
+        let arc_stats = self
+            .services
+            .remotes
+            .telegram()
+            .and_then(|d| d.storage_stats().ok())
+            .unwrap_or_default();
         for page in &self.pages.homes {
-            page.view.update(cx, HomePage::reload);
+            page.view.update(cx, |home, cx| {
+                home.set_arc_stats(arc_stats, cx);
+                home.reload(cx);
+            });
         }
     }
 

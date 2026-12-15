@@ -136,6 +136,10 @@ pub enum TdError {
     #[error("ARC Drive channel not found")]
     ChannelNotFound,
 
+    /// The user cancelled the operation while it was in flight.
+    #[error("Telegram operation cancelled")]
+    Cancelled,
+
     /// An operation was attempted while the account was in an incompatible auth state.
     #[error("invalid Telegram auth state: expected {expected}, got {actual}")]
     InvalidAuthState {

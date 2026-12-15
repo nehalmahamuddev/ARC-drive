@@ -22,9 +22,9 @@ use crate::shell::OpProgress;
 use crate::theme;
 use crate::workspace::TooltipBelowExt as _;
 
-/// As wide as the toasts, so a running job's status line fits beside its Cancel button.
+/// As wide as the toasts, with room for per-file upload percentages, speed, and ring.
 fn panel_w() -> gpui::Pixels {
-    crate::theme::scaled_px(360.)
+    crate::theme::scaled_px(380.)
 }
 fn panel_max_h() -> gpui::Pixels {
     crate::theme::scaled_px(440.)
@@ -176,7 +176,13 @@ impl Explorer {
         self.ops_list.open = true;
         self.ops_list.closing = None;
         OpCenter::mark_seen(cx);
+        crate::upload_tray::UploadTrayStore::mark_seen(cx);
         cx.notify();
+    }
+
+    /// Closes the ops popover immediately (e.g. after navigating to a completed upload's folder).
+    pub(crate) fn dismiss_ops(&mut self, cx: &mut Context<Self>) {
+        let _ = self.close_ops(cx);
     }
 
     /// Dismisses the list (its button or a click outside): it fades out. Returns whether it was
@@ -213,13 +219,16 @@ impl Explorer {
 
     fn op_center_and_list(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let jobs = OpCenter::jobs(cx);
-        if jobs.is_empty() {
+        let uploads = crate::upload_tray::UploadTrayStore::summary(cx);
+        if jobs.is_empty() && uploads.total_items == 0 {
             return None;
         }
-        // Newest first
+        // Newest first, skipping generic OpCenter rows that are already represented by the
+        // per-file ARC Drive upload rows so the popover never duplicates them.
         let rows: Vec<Row> = jobs
             .iter()
             .rev()
+            .filter(|job| !crate::upload_tray::UploadTrayStore::covers_op(&job.progress, cx))
             .map(|job| Row {
                 id: job.id,
                 icon: crate::op_center::op_icon(job.verb),
@@ -250,28 +259,51 @@ impl Explorer {
             .iter()
             .filter(|row| row.state == JobState::Running)
             .collect();
+        let total_running = running.len() + uploads.active_items;
         // Several running: ring shows the average; any unknown total makes it spin.
-        let overall = running
-            .iter()
-            .map(|row| row.fraction)
-            .sum::<Option<f32>>()
-            .map(|sum| sum / running.len().max(1) as f32);
+        let overall = if running.is_empty() {
+            uploads.overall_fraction
+        } else if uploads.active_items == 0 {
+            running
+                .iter()
+                .map(|row| row.fraction)
+                .sum::<Option<f32>>()
+                .map(|sum| sum / running.len().max(1) as f32)
+        } else {
+            let ops_sum = running.iter().map(|row| row.fraction).sum::<Option<f32>>();
+            ops_sum
+                .zip(uploads.overall_fraction)
+                .map(|(a, b)| (a + b) / (running.len() + 1) as f32)
+        };
         // A card asking about permission waits on the user: the button keeps a dot until then.
-        let unseen = OpCenter::unseen(cx).or_else(|| OpCenter::asking_admin(cx).then_some(false));
+        let unseen = match (OpCenter::unseen(cx), uploads.unseen) {
+            (Some(a), Some(b)) => Some(a || b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => OpCenter::asking_admin(cx).then_some(false),
+        };
         let open = self.ops_list.is_open();
-        let tip = if running.is_empty() {
+        let tip = if total_running == 0 {
             t!("ops.center_title").into_owned()
         } else {
-            t!("ops.center_running", count = running.len()).into_owned()
+            t!("ops.center_running", count = total_running).into_owned()
         };
-        let busy = !running.is_empty();
-        // Speed next to the ring (first running job with a known speed)
-        let speed = jobs
-            .iter()
-            .rev()
-            .filter(|job| job.running())
-            .find_map(crate::op_center::Job::speed_text);
-        let ring = busy.then(|| self.header_ring(&running, overall, cx));
+        let busy = total_running > 0;
+        // Speed next to the ring (prefer live per-file upload speed, else running op speed).
+        let speed = uploads.speed_text.clone().or_else(|| {
+            jobs.iter()
+                .rev()
+                .filter(|job| job.running())
+                .find_map(crate::op_center::Job::speed_text)
+        });
+        let ring = busy.then(|| {
+            if running.is_empty() {
+                let (start, sweep) = self.ring_frame(overall, cx);
+                (start, sweep, false)
+            } else {
+                self.header_ring(&running, overall, cx)
+            }
+        });
         let button = button(ring, unseen, open, tip, speed, cx);
         let viewport = window.viewport_size();
         // A short window: the list ends above the window's edge (and scrolls) rather than being
@@ -425,12 +457,20 @@ fn panel(
     max_h: gpui::Pixels,
     cx: &mut Context<Explorer>,
 ) -> gpui::Stateful<gpui::Div> {
-    let any_finished = rows.iter().any(|row| row.state != JobState::Running);
-    let any_running = rows.iter().any(|row| row.state == JobState::Running);
+    let uploads = crate::upload_tray::UploadTrayStore::summary(cx);
+    let any_finished =
+        rows.iter().any(|row| row.state != JobState::Running) || uploads.finished_items > 0;
+    let any_running =
+        rows.iter().any(|row| row.state == JobState::Running) || uploads.active_items > 0;
     let paused = crate::op_queue::paused();
-    let mut list: Vec<AnyElement> = Vec::with_capacity(rows.len() * 2);
+    let upload_section = crate::upload_tray::render_upload_section(cx);
+    let has_uploads = upload_section.is_some();
+    let mut list: Vec<AnyElement> = Vec::with_capacity(rows.len() * 2 + 2);
+    if let Some(section) = upload_section {
+        list.push(section);
+    }
     for (ix, row) in rows.into_iter().enumerate() {
-        if ix > 0 {
+        if ix > 0 || has_uploads {
             list.push(rule(format!("op-center-rule-{ix}")).into_any_element());
         }
         list.push(job_row(ix, row, cx));
@@ -745,8 +785,10 @@ fn clear_button(enabled: bool, cx: &mut Context<Explorer>) -> AnyElement {
         enabled,
         cx.listener(|this, _: &ClickEvent, _, cx| {
             OpCenter::clear_finished(cx);
+            crate::upload_tray::UploadTrayStore::clear_finished(cx);
             // Nothing left in the list once everything is cleared, so close it.
-            if OpCenter::jobs(cx).is_empty() {
+            let uploads_empty = crate::upload_tray::UploadTrayStore::summary(cx).total_items == 0;
+            if OpCenter::jobs(cx).is_empty() && uploads_empty {
                 this.ops_list.open = false;
             }
             cx.notify();

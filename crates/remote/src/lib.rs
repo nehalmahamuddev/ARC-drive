@@ -48,3 +48,5 @@ pub use error::{HostKey, RemoteError, RemoteResult};
 pub use hub::{NoProgress, Remotes, RemotesConfig, TransferSink};
 pub use routing::RoutingFs;
 pub use tg::{TelegramDrive, TelegramDriveConfig};
+pub use tg_ffi::UploadProgressObserver;
+pub use tg_store::ArcDriveStorageStats;

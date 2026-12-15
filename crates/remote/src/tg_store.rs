@@ -40,7 +40,9 @@ pub use manifest::{
     CommitThrottleConfig, DirtyState, ENTRY_FORMAT_VERSION_V1, FileReference, FolderEntry,
     MANIFEST_SCHEMA_VERSION, Manifest, MergeConflict, MergeResult, Tombstone, TrashEntry,
 };
-pub use metadata::{DEFAULT_SEARCH_LIMIT, DriveNode, MetadataStore, SearchQuery};
+pub use metadata::{
+    ArcDriveStorageStats, DEFAULT_SEARCH_LIMIT, DriveNode, MetadataStore, SearchQuery,
+};
 pub use path::{INBOX_PATH, ROOT_PATH, normalize_non_root_path, normalize_path};
 pub use queue::{CollisionPolicy, EnqueueUpload, UploadJob, UploadQueue, UploadState};
 

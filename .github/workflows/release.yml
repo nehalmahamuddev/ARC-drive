@@ -9,6 +9,21 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel (stable or rc)
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - rc
+      number:
+        description: RC number (only for rc channel)
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -40,6 +55,9 @@ jobs:
       - name: tag matches the version
         id: version
         shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_NUMBER: ${{ inputs.number }}
         run: bash .github/release-tag.sh
       - name: test
         run: cargo nextest run --locked --workspace --profile ci
@@ -77,6 +95,9 @@ jobs:
       - name: tag matches the version
         id: version
         shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_NUMBER: ${{ inputs.number }}
         run: bash .github/release-tag.sh
       # The installers (installer/arke.iss) need Inno Setup 6.7.4 or later (#406).
       - name: install Inno Setup
@@ -165,6 +186,9 @@ jobs:
       - name: tag matches the version
         id: version
         shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_NUMBER: ${{ inputs.number }}
         run: bash .github/release-tag.sh
       - name: build
         shell: bash

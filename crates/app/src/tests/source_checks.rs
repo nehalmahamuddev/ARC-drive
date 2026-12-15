@@ -1100,6 +1100,14 @@ const SHARED_STATE: &[(&str, &str)] = &[
         "phones last read; the sidebar reloads its places when a new list is in",
     ),
     (
+        "upload_tray.rs EVENTS",
+        "channel from background upload threads into UploadTrayStore (observed via Stores::UPLOADS)",
+    ),
+    (
+        "upload_tray.rs NEXT_ID",
+        "monotonic id counter for ARC Drive upload tray rows; never drawn directly",
+    ),
+    (
         "resident.rs RESIDENT",
         "whether this process stays in the background; never drawn",
     ),

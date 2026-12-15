@@ -68,6 +68,9 @@ pub(crate) enum SidebarSection {
     /// The Recycle Bin's row, a section of its own since 0.13 (#1026): hidden while it isn't
     /// pinned (`Settings::recycle_pinned`), never stored in `hidden_sections`.
     RecycleBin,
+    /// ARC Drive (`tg://drive`, its Inbox and Trash): the app's primary section, apart from
+    /// Network. Added after 0.13; older versions skip the name (`known_sections`).
+    ArcDrive,
 }
 
 /// Reads the collapsed sections, skipping names this version doesn't know (a section added later):
@@ -1301,7 +1304,7 @@ impl Default for Settings {
             remember_folders: true,
             remember_commands: true,
             home_recent_files: true,
-            enable_local_drives: false,
+            enable_local_drives: true,
             net_places: Vec::new(),
             net_places_removed: Vec::new(),
             remote_places: Vec::new(),

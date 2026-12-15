@@ -13,7 +13,7 @@ pub mod mock;
 pub mod transport;
 pub mod types;
 
-pub use client::{TdClient, TdClientConfig};
+pub use client::{TdClient, TdClientConfig, UploadProgressObserver};
 pub use error::{
     PREMIUM_MAX_FILE_SIZE, STANDARD_MAX_FILE_SIZE, TdError, TdResult, max_file_size,
     validate_file_size,

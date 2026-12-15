@@ -1374,3 +1374,90 @@ fn offline_upload_stream_cleans_up_staged_file_after_queue_completion() {
     ));
     assert!(user_file.exists(), "user-owned file must never be deleted");
 }
+
+#[test]
+fn foreground_upload_guard_and_throttled_manifest_flood_wait_cooldown_never_stall() {
+    use crate::tg::QueueStepOutcome;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTdJson::new());
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_fg_cooldown"));
+    seed_ready_channel(&mock, &drive, -100777);
+
+    // 1. While a foreground upload batch guard is held, `maybe_flush_manifest_at` and
+    //    `process_upload_job_with_progress` must NOT fire `pinChatMessage`, even past 10 ops.
+    let fg = drive.begin_foreground_upload();
+    assert!(drive.has_foreground_uploads());
+    for i in 0..12 {
+        let local = tmp.path().join(format!("img_{i}.png"));
+        std::fs::write(&local, format!("payload-{i}")).unwrap();
+        let job = drive
+            .enqueue_upload_at(
+                EnqueueUpload {
+                    local_source_path: local,
+                    target_drive_path: format!("/Batch/img_{i}.png"),
+                    collision_policy: CollisionPolicy::KeepBoth,
+                    is_live_edit: false,
+                },
+                1_000 + i,
+            )
+            .unwrap();
+        mock.push_response(
+            "sendMessage",
+            doc_message_json(
+                5000 + i,
+                -100777,
+                100 + i,
+                10 + i as i32,
+                &format!("rem_{i}"),
+                &format!("img_{i}.png"),
+                9,
+                "",
+            ),
+        );
+        let step = drive
+            .process_upload_job_with_progress(job.id, None)
+            .unwrap();
+        assert!(matches!(step, QueueStepOutcome::Uploaded { .. }));
+    }
+    assert!(drive.maybe_flush_manifest_at(10_000).unwrap().is_none());
+    let pin_count_during_batch = mock
+        .sent_requests()
+        .iter()
+        .filter(|(_, req)| req.get("@type").and_then(Value::as_str) == Some("pinChatMessage"))
+        .count();
+    assert_eq!(
+        pin_count_during_batch, 0,
+        "foreground batch must not pin manifest per file"
+    );
+    drop(fg);
+    assert!(!drive.has_foreground_uploads());
+
+    // 2. Once the batch ends, a throttled flush hitting `FLOOD_WAIT_120` must return Ok(None)
+    //    immediately (recording cooldown) instead of blocking or failing.
+    mock.push_response(
+        "getChatPinnedMessage",
+        json!({ "@type": "error", "code": 404, "message": "Not found" }),
+    );
+    mock.push_response("sendMessage", text_message_json(6001, -100777, 200, "{}"));
+    mock.push_response(
+        "pinChatMessage",
+        json!({ "@type": "error", "code": 420, "message": "FLOOD_WAIT_120" }),
+    );
+    assert!(drive.maybe_flush_manifest_at(20_000).unwrap().is_none());
+
+    // 3. Before the 120s cooldown expires, subsequent calls are no-ops (no RPCs sent).
+    let reqs_before = mock.sent_requests().len();
+    assert!(drive.maybe_flush_manifest_at(100_000).unwrap().is_none());
+    assert_eq!(mock.sent_requests().len(), reqs_before);
+
+    // 4. After the 120s cooldown expires (20_000 + 120_000 = 140_000), the flush succeeds.
+    mock.push_response(
+        "getChatPinnedMessage",
+        json!({ "@type": "error", "code": 404, "message": "Not found" }),
+    );
+    mock.push_response("sendMessage", text_message_json(6002, -100777, 300, "{}"));
+    mock.push_response("pinChatMessage", json!({ "@type": "ok" }));
+    let flushed = drive.maybe_flush_manifest_at(140_000).unwrap().unwrap();
+    assert_eq!(flushed.message_id, 6002);
+}

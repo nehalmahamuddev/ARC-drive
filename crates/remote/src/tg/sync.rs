@@ -22,6 +22,11 @@ const MAX_TEXT_MANIFEST_CHARS: usize = 4096;
 /// never mistake historical Manifest documents for unmanaged user files.
 pub(crate) const MANIFEST_DOCUMENT_MARKER: &str = "[arc-drive:manifest:v1]";
 
+/// Maximum `FLOOD_WAIT` duration (seconds) that `retry_flood_wait` will synchronously sleep for
+/// when `sleep_on_flood_wait` is enabled; longer waits return immediately instead of stalling a
+/// worker thread for minutes.
+const MAX_SYNC_FLOOD_WAIT_SLEEP_SECS: u64 = 15;
+
 impl TelegramDrive {
     /// Discovers an existing private `ARC Drive` channel (`[arc-drive:v1]`) or automatically
     /// creates one if none exists, caching the result on this instance (ADR-0001).
@@ -190,18 +195,43 @@ impl TelegramDrive {
     }
 
     /// Deterministic timestamp variant of [`Self::maybe_flush_manifest`] for testing.
+    ///
+    /// Returns `Ok(None)` without blocking when:
+    /// - the drive is offline or a foreground upload batch is actively running,
+    /// - another Manifest flush is already in progress,
+    /// - a prior Telegram `FLOOD_WAIT` cooldown has not elapsed yet, or
+    /// - Telegram responds with `FLOOD_WAIT` (recording the cooldown deadline for the next tick).
     pub fn maybe_flush_manifest_at(
         &self,
         now_ms: i64,
     ) -> RemoteResult<Option<ManifestFlushResult>> {
-        if !self.is_online() {
+        if !self.is_online() || self.has_foreground_uploads() {
+            return Ok(None);
+        }
+        if now_ms < self.runtime.lock().manifest_cooldown_until_ms {
+            return Ok(None);
+        }
+        let Some(_manifest_guard) = self.manifest_lock.try_lock() else {
+            return Ok(None);
+        };
+        if !self.is_online()
+            || self.has_foreground_uploads()
+            || now_ms < self.runtime.lock().manifest_cooldown_until_ms
+        {
             return Ok(None);
         }
         let due = self.with_store(|store| Ok(store.metadata().should_flush_manifest(now_ms)?))?;
         if !due {
             return Ok(None);
         }
-        self.flush_manifest_now_at(now_ms).map(Some)
+        match self.flush_manifest_locked(now_ms, false) {
+            Ok(result) => Ok(Some(result)),
+            Err(ManifestCommitError::FloodWait { retry_after_secs }) => {
+                self.record_manifest_cooldown(now_ms, retry_after_secs);
+                Ok(None)
+            }
+            Err(ManifestCommitError::Other(err)) => Err(err),
+        }
     }
 
     /// Immediately commits and pins the local Manifest to Telegram with compare-and-merge against
@@ -213,17 +243,56 @@ impl TelegramDrive {
     /// Deterministic timestamp variant of [`Self::flush_manifest_now`] for testing.
     pub fn flush_manifest_now_at(&self, now_ms: i64) -> RemoteResult<ManifestFlushResult> {
         self.require_ready()?;
-        let channel = self.ensure_drive_channel()?;
+        let _manifest_guard = self.manifest_lock.lock();
+        match self.flush_manifest_locked(now_ms, true) {
+            Ok(result) => Ok(result),
+            Err(ManifestCommitError::FloodWait { retry_after_secs }) => {
+                self.record_manifest_cooldown(now_ms, retry_after_secs);
+                Err(RemoteError::Server(
+                    TdError::FloodWait {
+                        retry_after_secs,
+                        message: format!("FLOOD_WAIT_{retry_after_secs}"),
+                    }
+                    .to_string(),
+                ))
+            }
+            Err(ManifestCommitError::Other(err)) => Err(err),
+        }
+    }
 
-        let (dirty, mut candidate) = self.with_store(|store| {
-            let meta = store.metadata();
-            Ok((meta.dirty_state()?, meta.prepare_manifest_commit(now_ms)?))
-        })?;
+    fn record_manifest_cooldown(&self, now_ms: i64, retry_after_secs: u64) {
+        let delay_ms = i64::try_from(retry_after_secs.max(1))
+            .unwrap_or(60)
+            .saturating_mul(1_000);
+        let until = now_ms.saturating_add(delay_ms);
+        let mut rt = self.runtime.lock();
+        rt.manifest_cooldown_until_ms = rt.manifest_cooldown_until_ms.max(until);
+    }
+
+    fn flush_manifest_locked(
+        &self,
+        now_ms: i64,
+        allow_blocking_retry: bool,
+    ) -> Result<ManifestFlushResult, ManifestCommitError> {
+        self.require_ready().map_err(ManifestCommitError::Other)?;
+        let channel = self
+            .ensure_drive_channel()
+            .map_err(ManifestCommitError::Other)?;
+
+        let (dirty, mut candidate) = self
+            .with_store(|store| {
+                let meta = store.metadata();
+                Ok((meta.dirty_state()?, meta.prepare_manifest_commit(now_ms)?))
+            })
+            .map_err(ManifestCommitError::Other)?;
 
         let mut merged_with_remote = false;
         let mut conflicts = Vec::new();
 
-        if let Some(pinned_msg) = self.client.get_chat_pinned_message(channel.chat_id)?
+        if let Some(pinned_msg) = self
+            .client
+            .get_chat_pinned_message(channel.chat_id)
+            .map_err(|err| ManifestCommitError::from_td(err, allow_blocking_retry))?
             && let Some(remote_manifest) = self.decode_manifest_message(&pinned_msg)
         {
             if remote_manifest.revision == dirty.last_committed_revision {
@@ -243,7 +312,8 @@ impl TelegramDrive {
             }
         }
 
-        let pinned_msg_id = self.commit_and_pin_manifest(channel.chat_id, &candidate)?;
+        let pinned_msg_id =
+            self.commit_and_pin_manifest_inner(channel.chat_id, &candidate, allow_blocking_retry)?;
 
         self.with_store(|store| {
             if merged_with_remote {
@@ -258,9 +328,14 @@ impl TelegramDrive {
                 )?;
             }
             Ok(())
-        })?;
+        })
+        .map_err(ManifestCommitError::Other)?;
 
-        self.runtime.lock().last_synced_manifest = Some(candidate.clone());
+        {
+            let mut rt = self.runtime.lock();
+            rt.last_synced_manifest = Some(candidate.clone());
+            rt.manifest_cooldown_until_ms = 0;
+        }
 
         Ok(ManifestFlushResult {
             revision: candidate.revision,
@@ -435,28 +510,71 @@ impl TelegramDrive {
     }
 
     fn commit_and_pin_manifest(&self, chat_id: i64, manifest: &Manifest) -> RemoteResult<i64> {
-        let json = manifest.to_json()?;
+        match self.commit_and_pin_manifest_inner(chat_id, manifest, true) {
+            Ok(id) => Ok(id),
+            Err(ManifestCommitError::FloodWait { retry_after_secs }) => Err(RemoteError::Server(
+                TdError::FloodWait {
+                    retry_after_secs,
+                    message: format!("FLOOD_WAIT_{retry_after_secs}"),
+                }
+                .to_string(),
+            )),
+            Err(ManifestCommitError::Other(err)) => Err(err),
+        }
+    }
+
+    fn commit_and_pin_manifest_inner(
+        &self,
+        chat_id: i64,
+        manifest: &Manifest,
+        allow_blocking_retry: bool,
+    ) -> Result<i64, ManifestCommitError> {
+        let json = manifest
+            .to_json()
+            .map_err(|e| ManifestCommitError::Other(e.into()))?;
         let sent = if json.chars().count() <= MAX_TEXT_MANIFEST_CHARS {
-            self.retry_flood_wait(|| self.client.send_text_message(chat_id, &json, true))?
+            self.run_manifest_rpc(allow_blocking_retry, || {
+                self.client.send_text_message(chat_id, &json, true)
+            })?
         } else {
             let staging = self.next_staging_path("manifest.json");
             if let Some(parent) = staging.parent() {
-                std::fs::create_dir_all(parent)?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| ManifestCommitError::Other(e.into()))?;
             }
-            std::fs::write(&staging, json.as_bytes())?;
+            std::fs::write(&staging, json.as_bytes())
+                .map_err(|e| ManifestCommitError::Other(e.into()))?;
             let req = UploadDocumentRequest::new(
                 chat_id,
                 &staging,
                 json.len() as u64,
                 format!("{MANIFEST_DOCUMENT_MARKER} rev={}", manifest.revision),
             );
-            let res = self.retry_flood_wait(|| self.client.send_document(&req));
+            let res =
+                self.run_manifest_rpc(allow_blocking_retry, || self.client.send_document(&req));
             let _ = std::fs::remove_file(&staging);
             res?
         };
 
-        self.retry_flood_wait(|| self.client.pin_chat_message(chat_id, sent.id, true))?;
+        self.run_manifest_rpc(allow_blocking_retry, || {
+            self.client.pin_chat_message(chat_id, sent.id, true)
+        })?;
         Ok(sent.id)
+    }
+
+    fn run_manifest_rpc<T, F>(
+        &self,
+        allow_blocking_retry: bool,
+        mut op: F,
+    ) -> Result<T, ManifestCommitError>
+    where
+        F: FnMut() -> Result<T, TdError>,
+    {
+        if !allow_blocking_retry {
+            return op().map_err(|err| ManifestCommitError::from_td(err, false));
+        }
+        self.retry_flood_wait(op)
+            .map_err(ManifestCommitError::Other)
     }
 
     pub(crate) fn retry_flood_wait<T, F>(&self, mut op: F) -> RemoteResult<T>
@@ -471,7 +589,10 @@ impl TelegramDrive {
                     retry_after_secs,
                     message,
                 }) => {
-                    if attempts >= self.config.max_flood_wait_retries {
+                    if attempts >= self.config.max_flood_wait_retries
+                        || (self.config.sleep_on_flood_wait
+                            && retry_after_secs > MAX_SYNC_FLOOD_WAIT_SLEEP_SECS)
+                    {
                         return Err(RemoteError::Server(
                             TdError::FloodWait {
                                 retry_after_secs,
@@ -487,6 +608,22 @@ impl TelegramDrive {
                 }
                 Err(err) => return Err(err.into()),
             }
+        }
+    }
+}
+
+enum ManifestCommitError {
+    FloodWait { retry_after_secs: u64 },
+    Other(RemoteError),
+}
+
+impl ManifestCommitError {
+    fn from_td(err: TdError, allow_blocking_retry: bool) -> Self {
+        match err {
+            TdError::FloodWait {
+                retry_after_secs, ..
+            } if !allow_blocking_retry => Self::FloodWait { retry_after_secs },
+            other => Self::Other(other.into()),
         }
     }
 }
