@@ -474,6 +474,9 @@ impl TgRuntime {
         match TelegramDrive::from_dynamic(&search, config) {
             Ok(drive) => {
                 let drive = Arc::new(drive);
+                if let Err(err) = drive.init_tdlib() {
+                    log::warn!("ARC Drive TDLib init at startup: {err}");
+                }
                 remotes.set_telegram(Some(Arc::clone(&drive)));
                 let worker = TgWorkerHandle::start(Arc::clone(&drive), DEFAULT_WORKER_TICK);
                 let bridge: Arc<dyn TgAuthBridge> = Arc::new(LiveTgAuthBridge::new(

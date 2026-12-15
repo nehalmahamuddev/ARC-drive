@@ -249,6 +249,7 @@ pub struct TelegramDrive {
     config: TelegramDriveConfig,
     store: RwLock<Option<DriveStore>>,
     online: AtomicBool,
+    init_lock: Mutex<()>,
     pub(crate) channel_lock: Mutex<()>,
     runtime: Mutex<DriveRuntimeState>,
 }
@@ -280,6 +281,7 @@ impl TelegramDrive {
             config,
             store: RwLock::new(Some(store)),
             online,
+            init_lock: Mutex::new(()),
             channel_lock: Mutex::new(()),
             runtime: Mutex::new(DriveRuntimeState {
                 user_profile: None,
@@ -368,15 +370,30 @@ impl TelegramDrive {
 
     /// Initializes TDLib with the configured `api_id`, `api_hash`, and per-account database
     /// directory (`<account_dir>/tdlib`), then returns the resulting [`AuthState`].
+    ///
+    /// Idempotent and serialized across threads: if TDLib has already moved past
+    /// `WaitTdlibParameters` (or reports `Unexpected setTdlibParameters`), returns the active
+    /// [`AuthState`] instead of failing.
     pub fn init_tdlib(&self) -> RemoteResult<AuthState> {
         self.require_online()?;
+        let _guard = self.init_lock.lock();
+        if self.auth_state() != AuthState::WaitTdlibParameters {
+            return self.refresh_auth_state();
+        }
         let mut params = TdlibParameters::new(
             self.config.credentials.api_id,
             self.config.credentials.api_hash.clone(),
             self.config.account_dir.join("tdlib"),
         );
         params.use_test_dc = self.config.use_test_dc;
-        self.client.set_tdlib_parameters(&params)?;
+        match self.client.set_tdlib_parameters(&params) {
+            Ok(()) => {}
+            Err(TdError::Api {
+                code: 400,
+                ref message,
+            }) if message.contains("Unexpected setTdlibParameters") => {}
+            Err(err) => return Err(err.into()),
+        }
         self.refresh_auth_state()
     }
 
