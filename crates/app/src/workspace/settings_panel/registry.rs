@@ -1008,6 +1008,14 @@ pub(super) static ROWS: &[Row] = &[
     )
     .holds(on_off!(sidebar_peek)),
     Row::new(
+        (P::SidebarHome, G::Sidebar, 15),
+        "enable-local-drives",
+        "settings.enable_local_drives",
+        tabs_sidebar::enable_local_drives,
+    )
+    .words(&["local", "drives", "disks", "this pc"])
+    .holds(on_off!(enable_local_drives)),
+    Row::new(
         (P::SidebarHome, G::Sidebar, 20),
         "sidebar-follow",
         "settings.sidebar_follow",

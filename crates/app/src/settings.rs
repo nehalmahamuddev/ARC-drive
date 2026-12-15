@@ -953,6 +953,9 @@ pub(crate) struct Settings {
     pub(crate) remember_commands: bool,
     /// Home lists the files recently used (Windows' own list), unless this is off (#710 #1021).
     pub(crate) home_recent_files: bool,
+    /// Show local disks, quick-access local folders, and local drives in Home and the sidebar.
+    /// Off by default in ARC Drive v1 (Telegram cloud-first); turning it on restores local browsing.
+    pub(crate) enable_local_drives: bool,
     /// Network locations added to global search by the user. One index each; the last index is used when offline.
     pub(crate) search_network: Vec<PathBuf>,
     /// Also add network drives and recently opened shares to global search automatically.
@@ -1298,6 +1301,7 @@ impl Default for Settings {
             remember_folders: true,
             remember_commands: true,
             home_recent_files: true,
+            enable_local_drives: false,
             net_places: Vec::new(),
             net_places_removed: Vec::new(),
             remote_places: Vec::new(),
@@ -1560,6 +1564,50 @@ impl Settings {
                 .take(FAVORITES_MAX)
                 .collect(),
         }
+    }
+
+    /// Whether `path` should appear in Home and Sidebar lists under the current local-drive mode.
+    /// When [`Self::enable_local_drives`] is `false`, local disk paths are hidden while remote
+    /// paths (`tg://`, `sftp://`, `https://`, etc.) remain visible.
+    pub(crate) fn path_visible_in_shell(&self, path: &Path) -> bool {
+        self.enable_local_drives || arke_core::remote::is_remote(path)
+    }
+
+    /// Tiles currently visible in the sidebar (hides local quick-access folders when
+    /// [`Self::enable_local_drives`] is `false`).
+    pub(crate) fn visible_tiles(&self, places: &[crate::shell::Place]) -> Vec<PathBuf> {
+        self.tiles(places)
+            .into_iter()
+            .filter(|p| self.path_visible_in_shell(p))
+            .collect()
+    }
+
+    /// Favorites currently visible as cards on Home (hides local folders when
+    /// [`Self::enable_local_drives`] is `false`).
+    pub(crate) fn visible_home_favorites(&self, places: &[crate::shell::Place]) -> Vec<PathBuf> {
+        self.home_favorites(places)
+            .into_iter()
+            .filter(|p| self.path_visible_in_shell(p))
+            .collect()
+    }
+
+    /// Pinned list entries currently visible in the sidebar (hides local folders when
+    /// [`Self::enable_local_drives`] is `false`).
+    pub(crate) fn visible_pinned(&self) -> Vec<PathBuf> {
+        self.pinned
+            .iter()
+            .filter(|p| self.path_visible_in_shell(p))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `section` should be shown in the sidebar right now. Local disks (`ThisPc`) are
+    /// hidden while [`Self::enable_local_drives`] is `false`, without erasing user preferences.
+    pub(crate) fn section_visible(&self, section: SidebarSection) -> bool {
+        if section == SidebarSection::ThisPc && !self.enable_local_drives {
+            return false;
+        }
+        !self.is_hidden(section)
     }
 
     /// The favorites Home shows as cards: the tiles. With every favorite shown as a list
@@ -4424,5 +4472,50 @@ mod tests {
             serde_json::json!([1, 2])
         );
         assert_eq!(settings.remote_places[1].other["label"], "A");
+    }
+
+    /// ARC Drive v1 hides local drives by default (`enable_local_drives = false`) while preserving
+    /// serialization and restoring all local sections/favorites when set to `true`.
+    #[test]
+    fn enable_local_drives_defaults_false_and_filters_local_shell_items() {
+        use crate::shell::{KnownFolder, Place, PlaceKind};
+
+        let mut settings = Settings::default();
+        assert!(!settings.enable_local_drives);
+        assert!(!settings.section_visible(SidebarSection::ThisPc));
+        assert!(settings.section_visible(SidebarSection::Favorites));
+
+        let places = vec![Place {
+            label: "Desktop".into(),
+            path: PathBuf::from(r"C:\Users\me\Desktop"),
+            kind: PlaceKind::Folder(KnownFolder::Desktop),
+        }];
+        settings.pinned = vec![
+            PathBuf::from(r"C:\Local\Work"),
+            PathBuf::from("sftp://me@example.com/docs"),
+        ];
+
+        assert!(settings.visible_tiles(&places).is_empty());
+        assert!(settings.visible_home_favorites(&places).is_empty());
+        assert_eq!(
+            settings.visible_pinned(),
+            vec![PathBuf::from("sftp://me@example.com/docs")]
+        );
+
+        let bytes = serde_json::to_vec(&settings).unwrap();
+        let roundtrip = parse_settings(&bytes, Path::new("settings.json")).unwrap();
+        assert!(!roundtrip.enable_local_drives);
+
+        let enabled = parse_settings(
+            br#"{"enable_local_drives": true}"#,
+            Path::new("settings.json"),
+        )
+        .unwrap();
+        assert!(enabled.enable_local_drives);
+        assert!(enabled.section_visible(SidebarSection::ThisPc));
+        assert_eq!(
+            enabled.visible_tiles(&places),
+            vec![PathBuf::from(r"C:\Users\me\Desktop")]
+        );
     }
 }

@@ -47,7 +47,7 @@ pub(crate) fn note_default_folders(places: &[Place], cx: &mut App) {
 /// The default folders that aren't favorites now, which "Add back default folders" lists: none
 /// with the default tiles, which are those folders.
 pub(crate) fn default_folders_missing(settings: &Settings, cx: &App) -> Vec<Place> {
-    if settings.favorites.is_none() {
+    if !settings.enable_local_drives || settings.favorites.is_none() {
         return Vec::new();
     }
     cx.try_global::<DefaultFolders>()
@@ -119,7 +119,11 @@ impl Global for State {}
 /// Cheap to call often (on startup and whenever a window is activated): it does nothing while a
 /// read is running, within [`MIN_GAP`] of the last one, or before the settings file was read.
 pub(crate) fn refresh(shell: &Arc<dyn Shell>, places: Vec<Place>, cx: &mut App) {
-    if !SettingsStore::global(cx).read(cx).loaded {
+    let (loaded, enable_local) = {
+        let store = SettingsStore::global(cx).read(cx);
+        (store.loaded, store.settings.enable_local_drives)
+    };
+    if !loaded || !enable_local {
         return;
     }
     // Before the places are read the default tiles (Desktop, Downloads...) aren't known, and

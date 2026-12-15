@@ -293,9 +293,9 @@ pub(in crate::workspace) fn item_menu(item: Item, cx: &App) -> Vec<SidebarRow> {
     items
 }
 
-/// Whether a section of the sidebar is hidden (#323).
+/// Whether a section of the sidebar is hidden (#323) or disabled (local drives off).
 pub(in crate::workspace) fn section_hidden(section: SidebarSection, cx: &App) -> bool {
-    SettingsStore::try_global(cx).is_some_and(|s| s.read(cx).settings.is_hidden(section))
+    SettingsStore::try_global(cx).is_some_and(|s| !s.read(cx).settings.section_visible(section))
 }
 
 impl Workspace {

@@ -132,6 +132,19 @@ pub(super) fn home_recent_files(p: &Page<'_>, _: &mut Context<SettingsPanel>) ->
     )
 }
 
+/// Show local disks, Windows quick-access folders, and local drives in Home and the sidebar.
+/// Off by default in ARC Drive v1; turning it on restores local browsing.
+pub(super) fn enable_local_drives(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Drive,
+        t!("settings.enable_local_drives"),
+        Some(t!("settings.enable_local_drives_desc")),
+        switch("enable-local-drives", p.s.enable_local_drives, |st| {
+            st.enable_local_drives = !st.enable_local_drives;
+        }),
+    )
+}
+
 /// The Recycle Bin at the end of the favorites; its page's pin button and the sidebar's menus
 /// change it too (#308).
 pub(super) fn recycle_pinned(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {

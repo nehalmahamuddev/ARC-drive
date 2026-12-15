@@ -131,6 +131,7 @@ mod shell;
 mod shell_host;
 mod spring;
 mod texts;
+pub mod tg_auth;
 #[cfg(windows)]
 mod thumb_host;
 mod touch_hold;

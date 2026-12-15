@@ -198,7 +198,7 @@ impl Sidebar {
     ) -> (Vec<AnyElement>, Option<usize>) {
         let renaming = self.favorite_rename.is_some();
         let settings = &SettingsStore::global(cx).read(cx).settings;
-        let pinned = settings.pinned.clone();
+        let pinned = settings.visible_pinned();
         // Collapsed, Favorites keeps only its heading: the tiles go with the list (#648). While a
         // favorite is renamed it is drawn open, so the box shows (Rename from Home, #795).
         let collapsed = settings.is_collapsed(SidebarSection::Favorites) && !renaming;
@@ -618,7 +618,7 @@ pub(in crate::workspace) fn home_favorites(
 ) -> Vec<(PathBuf, String, Icon)> {
     let store = SettingsStore::global(cx);
     let settings = &store.read(cx).settings;
-    named(settings, places, settings.home_favorites(places))
+    named(settings, places, settings.visible_home_favorites(places))
 }
 
 /// The sidebar's tiles with their names and icons, in order.
@@ -626,7 +626,7 @@ fn tiles_of(
     settings: &crate::settings::Settings,
     places: &[Place],
 ) -> Vec<(PathBuf, String, Icon)> {
-    named(settings, places, settings.tiles(places))
+    named(settings, places, settings.visible_tiles(places))
 }
 
 /// The favorites `paths` with the names and icons they show.

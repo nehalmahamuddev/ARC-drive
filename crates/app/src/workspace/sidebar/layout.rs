@@ -248,7 +248,7 @@ impl Sidebar {
     ) -> Vec<AnyElement> {
         let settings = &SettingsStore::global(cx).read(cx).settings;
         let this_pc_collapsed = settings.is_collapsed(SidebarSection::ThisPc);
-        let this_pc_hidden = settings.is_hidden(SidebarSection::ThisPc);
+        let this_pc_hidden = !settings.section_visible(SidebarSection::ThisPc);
         let network_collapsed = settings.is_collapsed(SidebarSection::Network);
         let network_hidden = settings.is_hidden(SidebarSection::Network);
         let shelf_hidden = settings.is_hidden(SidebarSection::Shelf);
@@ -553,7 +553,7 @@ impl Sidebar {
         let this_pc_open = {
             let settings = &SettingsStore::global(cx).read(cx).settings;
             !settings.is_collapsed(SidebarSection::ThisPc)
-                && !settings.is_hidden(SidebarSection::ThisPc)
+                && settings.section_visible(SidebarSection::ThisPc)
         };
         if this_pc_open {
             self.schedule_follow(current.as_ref(), &places, cx);

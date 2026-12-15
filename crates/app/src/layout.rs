@@ -485,7 +485,9 @@ pub(crate) fn is_hidden(item: Item, s: &Settings) -> bool {
         Region::PaneActions | Region::PaneTools => {
             s.pane_bar_hidden.iter().any(|k| k == item.key())
         }
-        Region::Sidebar => item.section().is_some_and(|section| s.is_hidden(section)),
+        Region::Sidebar => item
+            .section()
+            .is_some_and(|section| !s.section_visible(section)),
     }
 }
 
