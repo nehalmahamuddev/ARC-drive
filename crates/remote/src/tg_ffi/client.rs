@@ -4,12 +4,12 @@
 //! 4 GB limit per ADR-0003), Drive Channel discovery & auto-creation (ADR-0001), and lossless
 //! document / Manifest operations.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::{Value, json};
 
 use crate::tg_ffi::error::{TdError, TdResult, max_file_size, validate_file_size};
@@ -46,18 +46,70 @@ struct ClientState {
     auth_state: AuthState,
     is_premium: Option<bool>,
     updates: VecDeque<Value>,
+    /// In-flight `@extra` request keys mapped to their delivered response (`None` while waiting).
+    pending: HashMap<String, Option<Value>>,
+    /// True while a thread is actively blocked inside `transport.receive(...)`.
+    receiving: bool,
 }
 
 /// Thread-safe, blocking high-level Telegram client over [`TdJsonTransport`].
 ///
 /// Blocking calls are intended to run on background worker threads (matching `arke-remote`'s
-/// architecture); every request enforces [`TdClientConfig::request_timeout`].
+/// architecture); every request enforces [`TdClientConfig::request_timeout`], and concurrent
+/// requests across threads are safely correlated by `@extra`.
 pub struct TdClient {
     transport: Arc<dyn TdJsonTransport>,
     client_id: ClientId,
     next_extra: AtomicU64,
     config: TdClientConfig,
     state: Mutex<ClientState>,
+    notify: Condvar,
+}
+
+/// Ensures an in-flight `@extra` key is removed from `ClientState::pending` even on error/timeout.
+struct PendingGuard<'a> {
+    client: &'a TdClient,
+    extra: String,
+    active: bool,
+}
+
+impl<'a> PendingGuard<'a> {
+    fn new(client: &'a TdClient, extra: String) -> Self {
+        Self {
+            client,
+            extra,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.client.state.lock();
+            state.pending.remove(&self.extra);
+            drop(state);
+        }
+    }
+}
+
+/// Ensures `ClientState::receiving` is always cleared and waiters notified when a receive call
+/// exits (including on error or panic).
+struct ReceivingGuard<'a> {
+    client: &'a TdClient,
+}
+
+impl Drop for ReceivingGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.client.state.lock();
+        state.receiving = false;
+        drop(state);
+        self.client.notify.notify_all();
+    }
 }
 
 impl std::fmt::Debug for TdClient {
@@ -92,7 +144,10 @@ impl TdClient {
                 auth_state: AuthState::WaitTdlibParameters,
                 is_premium: None,
                 updates: VecDeque::new(),
+                pending: HashMap::new(),
+                receiving: false,
             }),
+            notify: Condvar::new(),
         })
     }
 
@@ -154,7 +209,8 @@ impl TdClient {
     }
 
     /// Sends a JSON request tagged with a unique `@extra` token and waits for the correlated
-    /// response, processing any interleaved unsolicited updates along the way.
+    /// response, safely routing concurrent in-flight responses and unsolicited updates across
+    /// threads.
     pub fn request_raw(&self, method: &str, mut request: Value) -> TdResult<Value> {
         let seq = self.next_extra.fetch_add(1, Ordering::Relaxed);
         let extra = format!("arc-{seq}");
@@ -170,51 +226,108 @@ impl TdClient {
         }
 
         let payload = serde_json::to_string(&request)?;
+
+        // Register `@extra` before sending so any concurrent receiver thread immediately routes
+        // the correlated response to us rather than treating it as an unsolicited update.
+        {
+            let mut state = self.state.lock();
+            state.pending.insert(extra.clone(), None);
+        }
+        let mut pending_guard = PendingGuard::new(self, extra.clone());
+
         self.transport.send(self.client_id, &payload)?;
 
         let deadline = Instant::now() + self.config.request_timeout;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(TdError::Timeout {
-                    method: method.to_owned(),
-                });
-            }
-
-            let poll_secs = remaining.as_secs_f64().min(self.config.receive_poll_secs);
-            if let Some(raw) = self.transport.receive(poll_secs)? {
-                let msg: Value = serde_json::from_str(&raw)?;
-                if self.matches_response(&msg, &extra) {
-                    check_td_error(&msg)?;
-                    return Ok(msg);
+            let received_now = {
+                let mut state = self.state.lock();
+                if let Some(resp) = state.pending.get_mut(&extra).and_then(Option::take) {
+                    state.pending.remove(&extra);
+                    drop(state);
+                    pending_guard.disarm();
+                    check_td_error(&resp)?;
+                    return Ok(resp);
                 }
-                self.handle_incoming_event(msg);
-            } else {
-                if Instant::now() >= deadline {
+
+                let now = Instant::now();
+                if now >= deadline {
                     return Err(TdError::Timeout {
                         method: method.to_owned(),
                     });
                 }
-                std::thread::sleep(Duration::from_millis(1));
+
+                if state.receiving {
+                    self.notify.wait_until(&mut state, deadline);
+                    continue;
+                }
+
+                state.receiving = true;
+                drop(state);
+                let remaining = deadline.saturating_duration_since(now);
+                remaining.as_secs_f64().min(self.config.receive_poll_secs)
+            };
+
+            let got_message = self.pump_receive_holding_flag(received_now)?;
+            if !got_message {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(TdError::Timeout {
+                        method: method.to_owned(),
+                    });
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(1));
+                std::thread::sleep(sleep_for);
             }
         }
     }
 
     /// Polls `td_receive` once (plus any immediately queued messages) to process incoming updates
     /// such as `updateAuthorizationState` or `updateFile`.
+    ///
+    /// Any incoming response matching an in-flight `@extra` request from another thread is routed
+    /// to that waiter rather than returned here.
     pub fn poll_updates(&self, timeout_secs: f64) -> TdResult<Vec<Value>> {
         let mut received = Vec::new();
-        if let Some(raw) = self.transport.receive(timeout_secs)? {
+        let deadline = Instant::now()
+            + Duration::from_secs_f64(if timeout_secs.is_finite() && timeout_secs > 0.0 {
+                timeout_secs
+            } else {
+                0.0
+            });
+
+        // Wait briefly for our turn to receive if another thread is already polling `td_receive`.
+        {
+            let mut state = self.state.lock();
+            while state.receiving {
+                if Instant::now() >= deadline {
+                    return Ok(received);
+                }
+                self.notify.wait_until(&mut state, deadline);
+            }
+            state.receiving = true;
+        }
+        let recv_guard = ReceivingGuard { client: self };
+
+        let first_wait = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64();
+        if let Some(raw) = self.transport.receive(first_wait)? {
             let msg: Value = serde_json::from_str(&raw)?;
-            self.handle_incoming_event(msg.clone());
-            received.push(msg);
+            if let Some(unsolicited) = self.route_incoming_message(msg) {
+                received.push(unsolicited);
+            }
 
             while let Some(next_raw) = self.transport.receive(0.0)? {
                 let next_msg: Value = serde_json::from_str(&next_raw)?;
-                self.handle_incoming_event(next_msg.clone());
-                received.push(next_msg);
+                if let Some(unsolicited) = self.route_incoming_message(next_msg) {
+                    received.push(unsolicited);
+                }
             }
         }
+
+        drop(recv_guard);
         Ok(received)
     }
 
@@ -332,29 +445,46 @@ impl TdClient {
 
         let deadline = Instant::now() + self.config.request_timeout;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(TdError::Timeout {
-                    method: "requestQrCodeAuthentication(link)".to_owned(),
-                });
-            }
-
-            let poll_secs = remaining.as_secs_f64().min(self.config.receive_poll_secs);
-            if let Some(raw) = self.transport.receive(poll_secs)? {
-                let msg: Value = serde_json::from_str(&raw)?;
-                self.handle_incoming_event(msg);
-                if let AuthState::WaitOtherDeviceConfirmation { link } = self.auth_state()
+            let poll_secs = {
+                let mut state = self.state.lock();
+                if let AuthState::WaitOtherDeviceConfirmation { link } = &state.auth_state
                     && !link.is_empty()
                 {
-                    return Ok(link);
+                    return Ok(link.clone());
                 }
-            } else {
-                if Instant::now() >= deadline {
+
+                let now = Instant::now();
+                if now >= deadline {
                     return Err(TdError::Timeout {
                         method: "requestQrCodeAuthentication(link)".to_owned(),
                     });
                 }
-                std::thread::sleep(Duration::from_millis(1));
+
+                if state.receiving {
+                    self.notify.wait_until(&mut state, deadline);
+                    continue;
+                }
+
+                state.receiving = true;
+                drop(state);
+                deadline
+                    .saturating_duration_since(now)
+                    .as_secs_f64()
+                    .min(self.config.receive_poll_secs)
+            };
+
+            let got_message = self.pump_receive_holding_flag(poll_secs)?;
+            if !got_message {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(TdError::Timeout {
+                        method: "requestQrCodeAuthentication(link)".to_owned(),
+                    });
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(1));
+                std::thread::sleep(sleep_for);
             }
         }
     }
@@ -727,19 +857,35 @@ impl TdClient {
 
     // ─── Internal helpers ─────────────────────────────────────────────────────────────────────
 
-    fn matches_response(&self, msg: &Value, expected_extra: &str) -> bool {
+    /// Performs one `transport.receive` while `ClientState::receiving` is held by the caller,
+    /// routes any received message to its pending waiter or unsolicited queue, and clears
+    /// `receiving` + wakes all waiters via [`ReceivingGuard`].
+    fn pump_receive_holding_flag(&self, poll_secs: f64) -> TdResult<bool> {
+        let _recv_guard = ReceivingGuard { client: self };
+        let Some(raw) = self.transport.receive(poll_secs)? else {
+            return Ok(false);
+        };
+        let msg: Value = serde_json::from_str(&raw)?;
+        let _unsolicited = self.route_incoming_message(msg);
+        Ok(true)
+    }
+
+    /// Routes an incoming TDLib JSON message:
+    /// - If it matches `self.client_id` and a registered in-flight `@extra`, stores it in
+    ///   `ClientState::pending`, notifies waiters, and returns `None`.
+    /// - Otherwise records it as an unsolicited event (updating `auth_state` if applicable),
+    ///   notifies waiters, and returns `Some(msg)` for callers like `poll_updates`.
+    fn route_incoming_message(&self, msg: Value) -> Option<Value> {
         let client_matches = msg
             .get("@client_id")
             .and_then(Value::as_i64)
             .is_none_or(|id| id == i64::from(self.client_id));
-        let extra_matches = msg
+        let extra_key = msg
             .get("@extra")
             .and_then(Value::as_str)
-            .is_some_and(|extra| extra == expected_extra);
-        client_matches && extra_matches
-    }
+            .filter(|_| client_matches)
+            .map(str::to_owned);
 
-    fn handle_incoming_event(&self, msg: Value) {
         let msg_type = msg.get("@type").and_then(Value::as_str).unwrap_or("");
         let new_auth = if msg_type == "updateAuthorizationState" {
             msg.get("authorization_state")
@@ -748,14 +894,28 @@ impl TdClient {
             None
         };
 
-        let mut state = self.state.lock();
-        if let Some(auth) = new_auth {
-            state.auth_state = auth;
-        }
-        if state.updates.len() >= MAX_BUFFERED_UPDATES {
-            state.updates.pop_front();
-        }
-        state.updates.push_back(msg);
+        let result = {
+            let mut state = self.state.lock();
+            if let Some(extra) = extra_key
+                && let Some(slot) = state.pending.get_mut(&extra)
+            {
+                *slot = Some(msg);
+                None
+            } else {
+                if let Some(auth) = new_auth {
+                    state.auth_state = auth;
+                }
+                if state.updates.len() >= MAX_BUFFERED_UPDATES {
+                    state.updates.pop_front();
+                }
+                state.updates.push_back(msg.clone());
+                drop(state);
+                Some(msg)
+            }
+        };
+
+        self.notify.notify_all();
+        result
     }
 }
 
@@ -1373,5 +1533,139 @@ mod tests {
         assert_eq!(executed.len(), 1);
         assert_eq!(executed[0]["@type"], "setLogVerbosityLevel");
         assert_eq!(executed[0]["new_verbosity_level"], 1);
+    }
+
+    #[test]
+    fn concurrent_requests_route_out_of_order_responses_to_correct_threads() {
+        let mock = Arc::new(MockTdJson::new());
+        let client = Arc::new(
+            TdClient::with_config(
+                Arc::clone(&mock) as Arc<dyn TdJsonTransport>,
+                TdClientConfig {
+                    request_timeout: Duration::from_secs(2),
+                    receive_poll_secs: 0.02,
+                },
+            )
+            .unwrap(),
+        );
+
+        // Hold incoming requests until all 4 concurrent callers have sent their requests,
+        // then emit responses in reverse order with an interleaved auth-state update.
+        let buffered: Arc<Mutex<Vec<(i64, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let buffered_cb = Arc::clone(&buffered);
+        mock.set_handler(Arc::new(move |req| {
+            let file_id = req["file_id"].as_i64().unwrap();
+            let extra = req["@extra"].clone();
+            let mut guard = buffered_cb.lock();
+            guard.push((file_id, extra));
+            if guard.len() < 4 {
+                return Vec::new();
+            }
+
+            let mut out = vec![json!({
+                "@type": "updateAuthorizationState",
+                "authorization_state": { "@type": "authorizationStateReady" }
+            })];
+            // Deliver in reverse order so the thread that receives first gets another thread's response.
+            for (fid, ex) in guard.drain(..).rev() {
+                out.push(json!({
+                    "@type": "file",
+                    "@extra": ex,
+                    "id": fid,
+                    "size": fid * 100,
+                    "expected_size": fid * 100,
+                    "local": {},
+                    "remote": { "id": format!("remote-{fid}"), "unique_id": format!("uniq-{fid}") }
+                }));
+            }
+            drop(guard);
+            out
+        }));
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for file_id in 1..=4_i32 {
+            let c = Arc::clone(&client);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let file = c.get_file(file_id).unwrap();
+                (file_id, file)
+            }));
+        }
+
+        for handle in handles {
+            let (expected_id, file) = handle.join().unwrap();
+            assert_eq!(file.id, expected_id);
+            assert_eq!(file.size, u64::try_from(expected_id).unwrap() * 100);
+            assert_eq!(file.remote.id, format!("remote-{expected_id}"));
+        }
+        assert_eq!(client.auth_state(), AuthState::Ready);
+        assert_eq!(client.drain_updates().len(), 1);
+    }
+
+    #[test]
+    fn poll_updates_routes_inflight_response_to_waiting_request() {
+        let mock = Arc::new(MockTdJson::new());
+        let client = Arc::new(
+            TdClient::with_config(
+                Arc::clone(&mock) as Arc<dyn TdJsonTransport>,
+                TdClientConfig {
+                    request_timeout: Duration::from_secs(2),
+                    receive_poll_secs: 0.01,
+                },
+            )
+            .unwrap(),
+        );
+
+        let captured_extra: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_cb = Arc::clone(&captured_extra);
+        mock.set_handler(Arc::new(move |req| {
+            *captured_cb.lock() = Some(req["@extra"].clone());
+            // Do not enqueue immediately; the second thread will push both an unsolicited update
+            // and the correlated response, then call `poll_updates`.
+            Vec::new()
+        }));
+
+        let c_req = Arc::clone(&client);
+        let req_handle = std::thread::spawn(move || c_req.get_file(77).unwrap());
+
+        // Wait until the request thread has sent and registered its `@extra`.
+        let extra = loop {
+            let captured = captured_extra.lock().clone();
+            if let Some(ex) = captured {
+                break ex;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+
+        // Push an unsolicited update followed by the correlated response.
+        mock.push_update(json!({
+            "@type": "updateAuthorizationState",
+            "authorization_state": { "@type": "authorizationStateReady" }
+        }));
+        mock.push_update(json!({
+            "@type": "file",
+            "@client_id": client.client_id(),
+            "@extra": extra,
+            "id": 77,
+            "size": 7700,
+            "expected_size": 7700,
+            "local": {},
+            "remote": { "id": "r77", "unique_id": "u77" }
+        }));
+
+        // Even if `poll_updates` drains the queue first, the correlated response is routed to
+        // `req_handle` and NEVER leaked into `poll_updates`'s return list.
+        let updates = client.poll_updates(0.05).unwrap();
+        assert!(
+            updates.iter().all(|u| u["@type"] != "file"),
+            "correlated response must not leak into unsolicited updates: {updates:?}"
+        );
+
+        let file = req_handle.join().unwrap();
+        assert_eq!(file.id, 77);
+        assert_eq!(file.size, 7700);
+        assert_eq!(client.auth_state(), AuthState::Ready);
     }
 }

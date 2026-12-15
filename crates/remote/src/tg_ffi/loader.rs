@@ -51,7 +51,7 @@ impl Default for TdLibSearchConfig {
 }
 
 impl TdLibSearchConfig {
-    /// Creates the standard ADR-0004 search order: executable directory, optional configured path,
+    /// Creates the standard ADR-0004 search order: optional configured path, executable directory,
     /// and system `PATH`.
     pub const fn with_configured_path(configured_path: Option<PathBuf>) -> Self {
         Self {
