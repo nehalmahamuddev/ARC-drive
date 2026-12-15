@@ -136,6 +136,8 @@ minisign-verify = "0.2.5"
 minisign = { version = "0.7.9", default-features = false }
 # The release tooling reads the signing key's bytes itself (xtask `signing_key`).
 base64 = "0.22"
+# Dynamic loading of prebuilt TDLib JSON library (`tdjson.dll`, ADR-0004)
+libloading = "0.8"
 
 # ─── Lints (crates opt in with `[lints] workspace = true`)
 [workspace.lints.rust]
