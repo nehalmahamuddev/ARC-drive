@@ -5,6 +5,20 @@ _version: 2
 # every file (e.g. ja: ...) and map it in arke_platform::locale::locale_for.
 # %{name} is substituted; %USERPROFILE% (no braces) is left as is.
 
+# ─── Product branding
+app.name:
+  en: ARC Drive
+  zh-TW: ARC Drive
+  zh-CN: ARC Drive
+  de: ARC Drive
+  es: ARC Drive
+  pt-BR: ARC Drive
+  ja: ARC Drive
+  ru: ARC Drive
+  fr: ARC Drive
+  ko: ARC Drive
+  th: ARC Drive
+
 # ─── Sidebar
 sidebar.this_pc:
   en: This PC

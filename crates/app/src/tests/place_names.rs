@@ -349,14 +349,17 @@ fn the_name_shows_wherever_the_drive_does(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| v.tab_title().to_string()),
         "Backup (Z:)"
     );
-    assert_eq!(cx.window_title().as_deref(), Some("Backup (Z:) - Arke"));
+    assert_eq!(
+        cx.window_title().as_deref(),
+        Some("Backup (Z:) - ARC Drive")
+    );
     let crumbs = super::path_bar::crumbs(cx);
     assert_eq!(crumbs, ["Backup (Z:)"]);
 
     // Back to the default everywhere.
     rename(&ws, cx, DRIVE, "Backup (Z:)", "");
     assert_eq!(view.read_with(cx, |v, _| v.tab_title().to_string()), r"Z:\");
-    assert_eq!(cx.window_title().as_deref(), Some(r"Z:\ - Arke"));
+    assert_eq!(cx.window_title().as_deref(), Some(r"Z:\ - ARC Drive"));
     let crumbs = super::path_bar::crumbs(cx);
     assert_eq!(crumbs, ["Z:"]);
     view.update(cx, |v, cx| {

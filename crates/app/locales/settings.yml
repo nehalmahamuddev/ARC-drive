@@ -3270,31 +3270,55 @@ settings.about:
   fr: "À propos et mises à jour"
   ko: "정보 및 업데이트"
   th: "เกี่ยวกับและการอัปเดต"
+settings.enable_local_drives:
+  en: Show local drives and folders
+  zh-TW: 顯示本機磁碟機與資料夾
+  zh-CN: 显示本地驱动器和文件夹
+  de: Lokale Laufwerke und Ordner anzeigen
+  es: Mostrar unidades y carpetas locales
+  pt-BR: Mostrar unidades e pastas locais
+  ja: ローカル ドライブとフォルダーを表示
+  ru: "Показывать локальные диски и папки"
+  fr: "Afficher les lecteurs et dossiers locaux"
+  ko: "로컬 드라이브 및 폴더 표시"
+  th: "แสดงไดรฟ์และโฟลเดอร์ในเครื่อง"
+settings.enable_local_drives_desc:
+  en: "Show This PC, local disks, and quick-access folders in Home and the sidebar"
+  zh-TW: "在首頁與側邊欄顯示此電腦、本機磁碟與快速存取資料夾"
+  zh-CN: "在主页和侧边栏显示此电脑、本地磁盘和快速访问文件夹"
+  de: "Dieser PC, lokale Datenträger und Schnellzugriffsordner auf Start und in der Seitenleiste anzeigen"
+  es: "Mostrar Este equipo, discos locales y carpetas de acceso rápido en Inicio y la barra lateral"
+  pt-BR: "Mostrar Este Computador, discos locais e pastas de acesso rápido na Página Inicial e na barra lateral"
+  ja: "ホームとサイドバーに PC、ローカル ディスク、クイック アクセス フォルダーを表示します"
+  ru: "Показывать «Этот компьютер», локальные диски и папки быстрого доступа на главной и в боковой панели"
+  fr: "Afficher Ce PC, les disques locaux et les dossiers d'accès rapide dans Accueil et la barre latérale"
+  ko: "홈과 사이드바에 내 PC, 로컬 디스크 및 빠른 실행 폴더 표시"
+  th: "แสดงพีซีเครื่องนี้ ดิสก์ในเครื่อง และโฟลเดอร์การเข้าถึงด่วนในหน้าแรกและแถบด้านข้าง"
 settings.about_tagline:
-  en: A fast file explorer for Windows
-  zh-TW: 快速的 Windows 檔案總管
-  zh-CN: 快速的 Windows 文件管理器
-  de: Ein schneller Datei-Explorer für Windows
-  es: Un explorador de archivos rápido para Windows
-  pt-BR: Um explorador de arquivos rápido para Windows
-  ja: Windows 向けの高速なファイル エクスプローラー
-  ru: "Быстрый проводник для Windows"
-  fr: "Un explorateur de fichiers rapide pour Windows"
-  ko: "Windows용 빠른 파일 탐색기"
-  th: "ตัวจัดการไฟล์ที่รวดเร็วสำหรับ Windows"
+  en: Personal desktop cloud drive powered by Telegram
+  zh-TW: 由 Telegram 驅動的個人桌面雲端硬碟
+  zh-CN: 由 Telegram 驱动的个人桌面云盘
+  de: Persönlicher Desktop-Cloud-Speicher auf Basis von Telegram
+  es: Unidad personal en la nube de escritorio impulsada por Telegram
+  pt-BR: Nuvem pessoal de desktop com tecnologia Telegram
+  ja: Telegram を活用したパーソナル デスクトップ クラウド ドライブ
+  ru: "Персональный облачный диск для ПК на базе Telegram"
+  fr: "Disque cloud personnel de bureau propulsé par Telegram"
+  ko: "Telegram 기반 개인용 데스크톱 클라우드 드라이브"
+  th: "คลาวด์ไดรฟ์ส่วนตัวบนเดสก์ท็อปที่ขับเคลื่อนโดย Telegram"
 # The same line on Linux.
 settings.about_tagline_linux:
-  en: A fast file explorer for Linux
-  zh-TW: 快速的 Linux 檔案管理員
-  zh-CN: 快速的 Linux 文件管理器
-  de: Ein schneller Dateimanager für Linux
-  es: Un explorador de archivos rápido para Linux
-  pt-BR: Um explorador de arquivos rápido para Linux
-  ja: Linux 向けの高速なファイル マネージャー
-  ru: "Быстрый файловый менеджер для Linux"
-  fr: "Un explorateur de fichiers rapide pour Linux"
-  ko: "Linux용 빠른 파일 관리자"
-  th: "ตัวจัดการไฟล์ที่รวดเร็วสำหรับ Linux"
+  en: Personal desktop cloud drive powered by Telegram
+  zh-TW: 由 Telegram 驅動的個人桌面雲端硬碟
+  zh-CN: 由 Telegram 驱动的个人桌面云盘
+  de: Persönlicher Desktop-Cloud-Speicher auf Basis von Telegram
+  es: Unidad personal en la nube de escritorio impulsada por Telegram
+  pt-BR: Nuvem pessoal de desktop com tecnologia Telegram
+  ja: Telegram を活用したパーソナル デスクトップ クラウド ドライブ
+  ru: "Персональный облачный диск для ПК на базе Telegram"
+  fr: "Disque cloud personnel de bureau propulsé par Telegram"
+  ko: "Telegram 기반 개인용 데스크톱 클라우드 드라이브"
+  th: "คลาวด์ไดรฟ์ส่วนตัวบนเดสก์ท็อปที่ขับเคลื่อนโดย Telegram"
 settings.version_line:
   en: "Version %{version}"
   zh-TW: "版本 %{version}"

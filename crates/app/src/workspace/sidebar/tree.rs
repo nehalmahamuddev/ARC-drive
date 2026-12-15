@@ -1286,7 +1286,7 @@ impl Workspace {
         let settings = &SettingsStore::global(cx).read(cx).settings;
         let mapped = settings.is_hidden(SidebarSection::Network);
         let off = settings.is_collapsed(SidebarSection::ThisPc)
-            || settings.is_hidden(SidebarSection::ThisPc)
+            || !settings.section_visible(SidebarSection::ThisPc)
             || !settings.sidebar_follow;
         let Some(to_list) = self
             .sidebar

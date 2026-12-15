@@ -27,6 +27,8 @@ static SHOW_LINK_TARGET: AtomicBool = AtomicBool::new(false);
 static SHOW_DIMENSIONS: AtomicBool = AtomicBool::new(false);
 static SINGLE_CLICK: AtomicBool = AtomicBool::new(false);
 static POINT_TO_SELECT: AtomicBool = AtomicBool::new(true);
+/// Show local disks, quick-access local folders, and local drives in Home/Sidebar.
+static ENABLE_LOCAL_DRIVES: AtomicBool = AtomicBool::new(false);
 /// Dragged column widths (px, 0 = default), in [`Col`] order
 static WIDTHS: [AtomicU32; Col::ALL.len()] = [const { AtomicU32::new(0) }; Col::ALL.len()];
 /// Dragged preview pane width (px, 0 = automatic).
@@ -624,6 +626,8 @@ pub(crate) fn apply(settings: &Settings, cx: &mut App) {
     }
     SINGLE_CLICK.store(settings.single_click, Ordering::Relaxed);
     POINT_TO_SELECT.store(settings.point_to_select, Ordering::Relaxed);
+    changed |= ENABLE_LOCAL_DRIVES.swap(settings.enable_local_drives, Ordering::Relaxed)
+        != settings.enable_local_drives;
     crate::platform::sys::set_fast_recycle(settings.fast_recycle);
     crate::platform::sys::set_fast_copy(settings.fast_copy);
     for col in Col::ALL {
@@ -716,6 +720,12 @@ pub(crate) fn single_click() -> bool {
 /// Single-click mode selects the item the pointer rests on (#46).
 pub(crate) fn point_to_select() -> bool {
     single_click() && POINT_TO_SELECT.load(Ordering::Relaxed)
+}
+
+/// Whether local disks, quick-access local folders, and local drives are shown in Home/Sidebar.
+#[expect(dead_code, reason = "read by shell views and Wave 2 drive gating")]
+pub(crate) fn enable_local_drives() -> bool {
+    ENABLE_LOCAL_DRIVES.load(Ordering::Relaxed)
 }
 
 /// Modified column width: dragged value or default (full date-times are longer).

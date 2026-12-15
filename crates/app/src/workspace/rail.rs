@@ -1021,6 +1021,7 @@ impl Sidebar {
                 settings
                     .pinned
                     .iter()
+                    .filter(|path| settings.path_visible_in_shell(path))
                     .map(|path| {
                         let label = settings
                             .favorite_names

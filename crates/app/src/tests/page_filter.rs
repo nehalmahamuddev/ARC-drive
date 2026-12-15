@@ -292,7 +292,7 @@ fn search_results_name_the_search_in_the_tab_and_path_bar(cx: &mut TestAppContex
     assert_eq!(titles(cx), std::slice::from_ref(&in_t));
     assert_eq!(
         ws.update(cx, |ws, cx| ws.window_title(cx)),
-        format!("{in_t} - Arke")
+        format!("{in_t} - {}", t!("app.name"))
     );
     assert!(tagged(cx), "the path bar ends in the search's tag");
 

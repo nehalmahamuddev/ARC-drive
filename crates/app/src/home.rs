@@ -313,14 +313,26 @@ fn usage_bar(used: f32) -> gpui::Div {
 }
 
 /// The space of a place that has a card among the drives (`Some(None)`: no space known), or `None`
-/// when it has none: mapped drives are shown with the network, unless that is hidden.
+/// when it has none: local drives are hidden while `local_drives` is `false`, and mapped drives
+/// are shown with the network unless that is hidden.
 #[expect(
     clippy::option_option,
     reason = "whether the place has a card, then whether its space is known"
 )]
-fn drive_card_space(place: &Place, network_hidden: bool) -> Option<Option<(u64, u64)>> {
+fn drive_card_space(
+    place: &Place,
+    network_hidden: bool,
+    local_drives: bool,
+) -> Option<Option<(u64, u64)>> {
     match place.kind {
-        PlaceKind::Drive { remote, space } if !remote || network_hidden => Some(space),
+        PlaceKind::Drive {
+            remote: false,
+            space,
+        } if local_drives => Some(space),
+        PlaceKind::Drive {
+            remote: true,
+            space,
+        } if network_hidden => Some(space),
         _ => None,
     }
 }
@@ -719,11 +731,11 @@ impl HomePage {
     /// Reload recent files (when the home page opens or Arke regains focus).
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         let shell = Arc::clone(&self.shell);
-        // Hidden in Settings (#710 #1021): the list isn't read either.
-        let wanted = SettingsStore::global(cx)
-            .read(cx)
-            .settings
-            .home_recent_files;
+        // Hidden in Settings (#710 #1021), or local drives disabled: the list isn't read either.
+        let wanted = {
+            let s = &SettingsStore::global(cx).read(cx).settings;
+            s.home_recent_files && s.enable_local_drives
+        };
         let (tx, rx) = flume::bounded::<(bool, Vec<RecentFile>)>(1);
         spawn_thread("home-recent", move || {
             // Off in Windows: the list isn't even read.
@@ -1631,14 +1643,14 @@ impl HomePage {
     /// root (#878): its card is the picked one, scrolled into view, and the page reports it as
     /// the focused item to screen readers. Nothing happens when the drive has no card.
     pub(crate) fn pick_drive(&mut self, root: &Path, cx: &mut Context<Self>) {
-        let network_hidden = SettingsStore::global(cx)
-            .read(cx)
-            .settings
-            .is_hidden(SidebarSection::Network);
+        let (network_hidden, local_drives) = {
+            let s = &SettingsStore::global(cx).read(cx).settings;
+            (s.is_hidden(SidebarSection::Network), s.enable_local_drives)
+        };
         let Some(ix) = self
             .places
             .iter()
-            .filter(|p| drive_card_space(p, network_hidden).is_some())
+            .filter(|p| drive_card_space(p, network_hidden, local_drives).is_some())
             .position(|p| arke_core::path::same(&p.path, root))
         else {
             return;
@@ -1765,37 +1777,34 @@ impl Render for HomePage {
             self.reveal.set(true);
         }
         self.spots.borrow_mut().clear();
-        // The recent files, unless Windows' own list is off or Settings hides them (#710 #1021).
-        let show_recent = self.show_recent
-            && SettingsStore::global(cx)
-                .read(cx)
-                .settings
-                .home_recent_files;
-        // Favorites hidden in the sidebar (#323) are hidden here too (#539); collapsed is not.
-        let favorites_hidden = SettingsStore::global(cx)
-            .read(cx)
-            .settings
-            .is_hidden(SidebarSection::Favorites);
+        // The recent files, unless Windows' own list is off, Settings hides them (#710 #1021), or
+        // local drives are disabled.
+        let (show_recent, favorites_hidden, network_hidden, local_drives, recycle_pinned) = {
+            let s = &SettingsStore::global(cx).read(cx).settings;
+            (
+                self.show_recent && s.home_recent_files && s.enable_local_drives,
+                s.is_hidden(SidebarSection::Favorites),
+                s.is_hidden(SidebarSection::Network),
+                s.enable_local_drives,
+                s.recycle_pinned,
+            )
+        };
         let quick: Vec<AnyElement> = if favorites_hidden {
             Vec::new()
         } else {
             self.favorites
                 .iter()
+                .filter(|(path, ..)| local_drives || arke_core::remote::is_remote(path))
                 .enumerate()
                 .map(|(ix, (path, label, icon))| self.quick_card(ix, path, label, *icon, cx))
                 .collect()
         };
-        // Network hidden in the sidebar (#584) hides the block here too, as for Favorites (#539);
-        // the mapped drives then stay in reach among the drives, as the sidebar keeps them under
-        // This PC (#387). Collapsed is not hidden.
-        let network_hidden = SettingsStore::global(cx)
-            .read(cx)
-            .settings
-            .is_hidden(SidebarSection::Network);
         let places = Arc::clone(&self.places);
         let mut drives: Vec<AnyElement> = places
             .iter()
-            .filter_map(|p| drive_card_space(p, network_hidden).map(|space| (p, space)))
+            .filter_map(|p| {
+                drive_card_space(p, network_hidden, local_drives).map(|space| (p, space))
+            })
             .enumerate()
             .map(|(ix, (p, space))| {
                 let id = ("home-drive", ix);
@@ -1825,7 +1834,7 @@ impl Render for HomePage {
                 .into_any_element()
             })
             .collect();
-        if !SettingsStore::global(cx).read(cx).settings.recycle_pinned {
+        if local_drives && !recycle_pinned {
             let id = ("home-recycle", 0);
             let card = Self::place_card(
                 id,
@@ -1908,6 +1917,7 @@ impl Render for HomePage {
         let cards =
             |items: Vec<AnyElement>| div().flex().flex_wrap().gap(theme::s_12()).children(items);
         let has_quick = !quick.is_empty();
+        let has_drives = !drives.is_empty();
         let has_net = !net.is_empty();
         let page = div()
             .id("home-scroll")
@@ -1967,8 +1977,10 @@ impl Render for HomePage {
                                 d.child(Self::section(t!("sidebar.favorites")))
                                     .child(cards(quick))
                             })
-                            .child(Self::section(t!("home.drives")))
-                            .child(cards(drives))
+                            .when(has_drives, |d| {
+                                d.child(Self::section(t!("home.drives")))
+                                    .child(cards(drives))
+                            })
                             .when(has_net, |d| {
                                 d.child(Self::section(t!("home.network"))).child(cards(net))
                             })
@@ -2151,5 +2163,30 @@ mod tests {
             r"\\nas\team › … › 2026 › Meeting"
         );
         assert_eq!(short(r"D:\a"), r"D:\ › a");
+    }
+
+    #[test]
+    fn local_drives_hidden_when_enable_local_drives_is_false() {
+        let local = place(
+            "Local Disk (C:)",
+            r"C:\",
+            PlaceKind::Drive {
+                remote: false,
+                space: Some((50, 100)),
+            },
+        );
+        let mapped = place(
+            "Share (Z:)",
+            r"Z:\",
+            PlaceKind::Drive {
+                remote: true,
+                space: Some((20, 80)),
+            },
+        );
+        assert_eq!(drive_card_space(&local, false, false), None);
+        assert_eq!(drive_card_space(&local, true, false), None);
+        assert_eq!(drive_card_space(&local, false, true), Some(Some((50, 100))));
+        assert_eq!(drive_card_space(&mapped, false, false), None);
+        assert_eq!(drive_card_space(&mapped, true, false), Some(Some((20, 80))));
     }
 }
