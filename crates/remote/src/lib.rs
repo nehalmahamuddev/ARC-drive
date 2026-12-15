@@ -38,6 +38,7 @@ pub mod testing;
 pub mod testing_dav;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing_mtp;
+pub mod tg_ffi;
 #[cfg(windows)]
 pub mod wpd;
 
