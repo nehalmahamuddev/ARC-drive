@@ -129,6 +129,8 @@ rust-i18n = "4"
 # Settings file (%APPDATA%\Arke\settings.json)
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# ARC Drive per-account SQLite Metadata Cache, FTS5 search index, and Upload Queue
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 # Release tooling and update verification
 sha2 = "0.11"
 # Update signatures (#249): Arke verifies, the release tooling signs.
