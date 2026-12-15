@@ -18,6 +18,10 @@ use crate::tg_store::{
 /// Telegram plain-text message character limit; larger Manifests fall back to document upload.
 const MAX_TEXT_MANIFEST_CHARS: usize = 4096;
 
+/// Caption prefix marking a document-backed Manifest message so `/Inbox` and history recovery
+/// never mistake historical Manifest documents for unmanaged user files.
+pub(crate) const MANIFEST_DOCUMENT_MARKER: &str = "[arc-drive:manifest:v1]";
+
 impl TelegramDrive {
     /// Discovers an existing private `ARC Drive` channel (`[arc-drive:v1]`) or automatically
     /// creates one if none exists, caching the result on this instance (ADR-0001).
@@ -84,7 +88,9 @@ impl TelegramDrive {
                 let Some(doc) = msg.document() else {
                     continue;
                 };
-                if msg.caption.as_deref().and_then(parse_caption).is_some() {
+                if is_manifest_document_caption(msg.caption.as_deref())
+                    || msg.caption.as_deref().and_then(parse_caption).is_some()
+                {
                     continue;
                 }
                 if meta.message_ref_count(msg.id)? > 0 {
@@ -438,7 +444,7 @@ impl TelegramDrive {
                 chat_id,
                 &staging,
                 json.len() as u64,
-                format!("ARC Drive Manifest rev {}", manifest.revision),
+                format!("{MANIFEST_DOCUMENT_MARKER} rev={}", manifest.revision),
             );
             let res = self.retry_flood_wait(|| self.client.send_document(&req));
             let _ = std::fs::remove_file(&staging);
@@ -498,29 +504,39 @@ pub(crate) fn cache_key_for_node(node: &crate::tg_store::DriveNode) -> Option<St
     node.telegram_message_id.map(|id| format!("msg:{id}"))
 }
 
+fn is_manifest_document_caption(caption: Option<&str>) -> bool {
+    caption.is_some_and(|c| c.contains(MANIFEST_DOCUMENT_MARKER))
+}
+
 fn td_message_to_channel_message(msg: &TdMessage) -> ChannelMessage {
     match &msg.content {
-        TdMessageContent::Document(doc) => ChannelMessage {
-            message_id: msg.id,
-            file_id: document_file_id(doc),
-            file_name: (!doc.file_name.is_empty()).then(|| doc.file_name.clone()),
-            file_size: if doc.file.size > 0 {
-                doc.file.size
-            } else {
-                doc.file.expected_size
-            },
-            mime_type: (!doc.mime_type.is_empty()).then(|| doc.mime_type.clone()),
-            date_ms: msg.date.saturating_mul(1_000),
-            caption: msg.caption.clone(),
-        },
-        TdMessageContent::Text(_) | TdMessageContent::Other(_) => ChannelMessage {
-            message_id: msg.id,
-            file_id: String::new(),
-            file_name: None,
-            file_size: 0,
-            mime_type: None,
-            date_ms: msg.date.saturating_mul(1_000),
-            caption: msg.caption.clone(),
-        },
+        TdMessageContent::Document(doc)
+            if !is_manifest_document_caption(msg.caption.as_deref()) =>
+        {
+            ChannelMessage {
+                message_id: msg.id,
+                file_id: document_file_id(doc),
+                file_name: (!doc.file_name.is_empty()).then(|| doc.file_name.clone()),
+                file_size: if doc.file.size > 0 {
+                    doc.file.size
+                } else {
+                    doc.file.expected_size
+                },
+                mime_type: (!doc.mime_type.is_empty()).then(|| doc.mime_type.clone()),
+                date_ms: msg.date.saturating_mul(1_000),
+                caption: msg.caption.clone(),
+            }
+        }
+        TdMessageContent::Document(_) | TdMessageContent::Text(_) | TdMessageContent::Other(_) => {
+            ChannelMessage {
+                message_id: msg.id,
+                file_id: String::new(),
+                file_name: None,
+                file_size: 0,
+                mime_type: None,
+                date_ms: msg.date.saturating_mul(1_000),
+                caption: msg.caption.clone(),
+            }
+        }
     }
 }

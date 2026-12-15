@@ -1168,3 +1168,191 @@ fn full_end_to_end_lifecycle_through_remotes_and_routing_fs() {
         Err(RemoteError::NeedsLogin)
     ));
 }
+
+fn push_manifest_and_unmanaged_history(mock: &MockTdJson, manifest_caption: &str) {
+    mock.push_response(
+        "getChatHistory",
+        json!({
+            "@type": "messages",
+            "messages": [
+                doc_message_json(9900, -100999, 100, 99, "rem_manifest", "upload-1-1.manifest.json", 6000, manifest_caption),
+                doc_message_json(9901, -100999, 101, 100, "rem_user", "camera.jpg", 2048, ""),
+            ]
+        }),
+    );
+    mock.push_response(
+        "getChatHistory",
+        json!({ "@type": "messages", "messages": [] }),
+    );
+}
+
+fn inbox_names(drive: &TelegramDrive) -> Vec<String> {
+    drive
+        .list_dir("/Inbox")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name.to_string())
+        .collect()
+}
+
+#[test]
+fn large_document_manifest_is_tagged_and_never_leaks_into_inbox_or_recovery() {
+    use crate::tg::sync::MANIFEST_DOCUMENT_MARKER;
+    use crate::tg_store::FileReference;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTdJson::new());
+    let drive = test_drive(&mock, &tmp.path().join("acct_doc_manifest"));
+    seed_ready_channel(&mock, &drive, -100999);
+
+    // Seed enough entries so serialized Manifest JSON exceeds Telegram's 4096-char text limit.
+    drive
+        .with_store(|store| {
+            for i in 0..35 {
+                let path =
+                    format!("/VeryLongArchiveFolderName/Subfolder_{i:02}/document_{i:02}.pdf");
+                store.metadata().upsert_file(
+                    FileReference::new(
+                        &path,
+                        4096,
+                        10_000 + i64::from(i),
+                        Some(format!("{i:064x}")),
+                        5_000 + i64::from(i),
+                        format!("rem_{i}"),
+                        Some("application/pdf".to_owned()),
+                    )?,
+                    10_000,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    mock.push_response(
+        "getChatPinnedMessage",
+        json!({ "@type": "error", "code": 404, "message": "Not found" }),
+    );
+    mock.push_response(
+        "sendMessage",
+        doc_message_json(
+            9900,
+            -100999,
+            100,
+            99,
+            "rem_manifest",
+            "upload-1-1.manifest.json",
+            6000,
+            "",
+        ),
+    );
+    mock.push_response("pinChatMessage", json!({ "@type": "ok" }));
+    assert_eq!(
+        drive.flush_manifest_now_at(20_000).unwrap().message_id,
+        9900
+    );
+
+    let manifest_caption = mock
+        .sent_requests()
+        .into_iter()
+        .rev()
+        .find_map(|(_, req)| {
+            (req.get("@type").and_then(Value::as_str) == Some("sendMessage")
+                && req["input_message_content"]["@type"] == "inputMessageDocument")
+                .then(|| {
+                    req["input_message_content"]["caption"]["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .flatten()
+        })
+        .unwrap();
+    assert!(manifest_caption.starts_with(MANIFEST_DOCUMENT_MARKER));
+
+    // 1. sync_inbox must skip the Manifest document and only surface true unmanaged files.
+    push_manifest_and_unmanaged_history(&mock, &manifest_caption);
+    assert_eq!(drive.sync_inbox_at(21_000).unwrap(), 1);
+    assert_eq!(inbox_names(&drive), vec!["camera.jpg"]);
+
+    // 2. Pin-loss history recovery must also skip the Manifest document.
+    mock.push_response(
+        "getChatPinnedMessage",
+        json!({ "@type": "error", "code": 404, "message": "Not found" }),
+    );
+    push_manifest_and_unmanaged_history(&mock, &manifest_caption);
+    mock.push_response("sendMessage", text_message_json(9902, -100999, 102, "{}"));
+    mock.push_response("pinChatMessage", json!({ "@type": "ok" }));
+    let recovered = drive.sync_at(22_000).unwrap();
+    assert!(recovered.recovered_from_history);
+    assert_eq!(recovered.recovered_inbox_files, 1);
+    assert_eq!(inbox_names(&drive), vec!["camera.jpg"]);
+}
+
+#[test]
+fn offline_upload_stream_cleans_up_staged_file_after_queue_completion() {
+    use crate::hub::NoProgress;
+    use crate::tg::QueueStepOutcome;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTdJson::new());
+    let acct_dir = tmp.path().join("acct_staging_cleanup");
+    let drive = test_drive(&mock, &acct_dir);
+    seed_ready_channel(&mock, &drive, -100666);
+
+    // Go offline and call upload_stream -> stages file under <account_dir>/staging/.
+    drive.set_online(false);
+    let payload = b"staged offline bytes";
+    drive
+        .upload_stream(
+            "/Docs/staged.txt",
+            &mut &payload[..],
+            payload.len() as u64,
+            &NoProgress,
+        )
+        .unwrap();
+
+    let jobs = drive.list_upload_queue(false).unwrap();
+    assert_eq!(jobs.len(), 1);
+    let staged_path = jobs[0].local_source_path.clone();
+    assert!(staged_path.starts_with(acct_dir.join("staging")));
+    assert!(staged_path.is_file());
+
+    // Also enqueue a user-owned file outside staging to confirm it is NOT deleted.
+    let user_file = tmp.path().join("user_owned.txt");
+    std::fs::write(&user_file, b"keep this user file").unwrap();
+    drive
+        .enqueue_upload_at(
+            EnqueueUpload {
+                local_source_path: user_file.clone(),
+                target_drive_path: "/Docs/user_owned.txt".to_owned(),
+                collision_policy: CollisionPolicy::Replace,
+                is_live_edit: false,
+            },
+            2_000,
+        )
+        .unwrap();
+
+    // Come back online and process both jobs.
+    drive.set_online(true);
+    mock.push_response(
+        "sendMessage",
+        doc_message_json(8001, -100666, 10, 1, "rem_8001", "staged.txt", 20, ""),
+    );
+    assert!(matches!(
+        drive.process_upload_queue_once_at(3_000).unwrap(),
+        QueueStepOutcome::Uploaded { .. }
+    ));
+    assert!(
+        !staged_path.exists(),
+        "staged file should be removed after upload"
+    );
+
+    mock.push_response(
+        "sendMessage",
+        doc_message_json(8002, -100666, 11, 2, "rem_8002", "user_owned.txt", 19, ""),
+    );
+    assert!(matches!(
+        drive.process_upload_queue_once_at(3_100).unwrap(),
+        QueueStepOutcome::Uploaded { .. }
+    ));
+    assert!(user_file.exists(), "user-owned file must never be deleted");
+}

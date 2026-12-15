@@ -433,6 +433,7 @@ impl TelegramDrive {
                 let _ = store.upload_queue().cancel(job.id)?;
                 Ok(())
             })?;
+            self.cleanup_if_staged(&job.local_source_path);
             return Ok(QueueStepOutcome::RejectedTooLarge {
                 job_id: job.id,
                 size,
@@ -451,6 +452,7 @@ impl TelegramDrive {
                 store.upload_queue().mark_done(job.id, now_ms)?;
                 Ok(())
             })?;
+            self.cleanup_if_staged(&job.local_source_path);
             return Ok(QueueStepOutcome::Skipped {
                 job_id: job.id,
                 target_path: job.target_drive_path,
@@ -488,6 +490,7 @@ impl TelegramDrive {
                     store.upload_queue().mark_done(job.id, now_ms)?;
                     Ok(())
                 })?;
+                self.cleanup_if_staged(&job.local_source_path);
                 let _ = self.maybe_flush_manifest_at(now_ms);
                 Ok(QueueStepOutcome::Uploaded {
                     job_id: job.id,
@@ -780,6 +783,13 @@ impl TelegramDrive {
             return Ok(());
         }
         self.retry_flood_wait(|| self.client.delete_messages(chat_id, message_ids, true))
+    }
+
+    fn cleanup_if_staged(&self, path: &Path) {
+        let staging_dir = self.config.account_dir.join("staging");
+        if path.starts_with(&staging_dir) {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
