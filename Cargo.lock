@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "arke-app"
-version = "0.13.6"
+version = "0.13.8"
 dependencies = [
  "accesskit",
  "arke-core",
@@ -344,6 +344,7 @@ dependencies = [
  "arke-notes",
  "arke-platform",
  "arke-remote",
+ "arke-syncd",
  "arke-ui",
  "arke-video",
  "embed-resource",
@@ -426,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "arke-indexd"
-version = "0.13.6"
+version = "0.13.8"
 dependencies = [
  "arke-core",
  "env_logger",
@@ -500,6 +501,24 @@ dependencies = [
  "tokio",
  "windows 0.62.2",
  "windows-core 0.62.2",
+]
+
+[[package]]
+name = "arke-syncd"
+version = "0.13.8"
+dependencies = [
+ "arke-core",
+ "arke-platform",
+ "arke-remote",
+ "env_logger",
+ "flume",
+ "log",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows 0.62.2",
 ]
 
 [[package]]

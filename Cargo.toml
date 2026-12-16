@@ -8,6 +8,7 @@ members = [
     "crates/notes",
     "crates/platform",
     "crates/remote",
+    "crates/syncd",
     "crates/ui",
     "crates/video",
     "crates/video-host",
@@ -15,7 +16,7 @@ members = [
     "tools/genicon",
     "tools/xtask",
 ]
-default-members = ["crates/app", "crates/indexd"]
+default-members = ["crates/app", "crates/indexd", "crates/syncd"]
 # Patched copies of upstream crates (see third_party/README.md), not workspace members.
 exclude = ["third_party"]
 
@@ -53,6 +54,7 @@ arke-indexd = { path = "crates/indexd" }
 arke-notes = { path = "crates/notes" }
 arke-platform = { path = "crates/platform" }
 arke-remote = { path = "crates/remote" }
+arke-syncd = { path = "crates/syncd" }
 arke-ui = { path = "crates/ui" }
 arke-video = { path = "crates/video" }
 

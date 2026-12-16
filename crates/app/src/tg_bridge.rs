@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arke_remote::tg::{QueueStepOutcome, TelegramDrive, TelegramDriveConfig};
@@ -27,6 +28,7 @@ use gpui::{App, AppContext as _, Context, Entity, Global};
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 
+use crate::syncd_bridge::SyncDaemonBridge;
 use crate::tg_auth::{TgAuthBridge, TgAuthError, TgAuthState};
 
 /// Canonical root URL for the user's ARC Drive (`Drive Channel`).
@@ -713,6 +715,12 @@ impl TgCoordinator {
         }
     }
 
+    fn set_sync_paused(&self, paused: bool) {
+        if let Some(worker) = self.inner.lock().worker.as_ref() {
+            worker.set_paused(paused);
+        }
+    }
+
     fn shutdown(&self) {
         let worker = self.inner.lock().worker.take();
         if let Some(worker) = worker {
@@ -1345,6 +1353,7 @@ type SessionLostCallback = Arc<dyn Fn() + Send + Sync>;
 /// the durable SQLite `Upload Queue`, and flushes throttled `Manifest` commits.
 pub(crate) struct TgWorkerHandle {
     tx: flume::Sender<WorkerCmd>,
+    paused: Arc<AtomicBool>,
 }
 
 impl TgWorkerHandle {
@@ -1362,10 +1371,20 @@ impl TgWorkerHandle {
         on_session_lost: SessionLostCallback,
     ) -> Self {
         let (tx, rx) = flume::unbounded::<WorkerCmd>();
+        let paused = Arc::new(AtomicBool::new(false));
+        let worker_paused = Arc::clone(&paused);
         crate::explorer::spawn_thread("tg-drive-worker", move || {
-            run_worker_loop(&drive, tick, &rx, &on_session_lost);
+            run_worker_loop(&drive, tick, &rx, &worker_paused, &on_session_lost);
         });
-        Self { tx }
+        Self { tx, paused }
+    }
+
+    /// Updates the global Pause/Resume state mirrored from `arke-syncd`.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let was_paused = self.paused.swap(paused, Ordering::SeqCst);
+        if was_paused && !paused {
+            self.wake();
+        }
     }
 
     /// Wakes the worker immediately to drain queued uploads and check `Manifest` flush.
@@ -1387,6 +1406,7 @@ fn run_worker_loop(
     drive: &TelegramDrive,
     tick: Duration,
     rx: &flume::Receiver<WorkerCmd>,
+    paused: &AtomicBool,
     on_session_lost: &SessionLostCallback,
 ) {
     let mut was_ready = drive.auth_state() == AuthState::Ready;
@@ -1396,6 +1416,9 @@ fn run_worker_loop(
                 if check_session_revoked(drive, &mut was_ready) {
                     on_session_lost();
                     return;
+                }
+                if paused.load(Ordering::SeqCst) {
+                    continue;
                 }
                 process_worker_tick(drive);
             }
@@ -1505,6 +1528,7 @@ pub(crate) struct TgRuntime {
     coordinator: Arc<TgCoordinator>,
     bridge: Arc<dyn TgAuthBridge>,
     session: Entity<TgSessionStore>,
+    syncd: SyncDaemonBridge,
 }
 
 impl Global for TgRuntime {}
@@ -1519,6 +1543,14 @@ impl TgRuntime {
         let session = cx.new(|_| TgSessionStore::new(TgSessionStatus::Checking));
         let coordinator =
             TgCoordinator::new_live(Arc::clone(remotes), account_dir, search, status_tx);
+        let session_for_syncd = session.clone();
+        let coordinator_for_syncd = Arc::clone(&coordinator);
+        let syncd = SyncDaemonBridge::init(cx, move |daemon_status, cx| {
+            coordinator_for_syncd.set_sync_paused(daemon_status.paused);
+            if let Some(mapped) = map_daemon_connection(&daemon_status.connection) {
+                session_for_syncd.update(cx, |store, cx| store.apply(mapped, cx));
+            }
+        });
         let bridge: Arc<dyn TgAuthBridge> =
             Arc::new(LiveTgAuthBridge::from_coordinator(Arc::clone(&coordinator)));
 
@@ -1526,6 +1558,7 @@ impl TgRuntime {
             coordinator: Arc::clone(&coordinator),
             bridge,
             session: session.clone(),
+            syncd,
         });
 
         // Forward background status transitions to the reactive GPUI entity so all open
@@ -1608,12 +1641,32 @@ impl TgRuntime {
         }
     }
 
-    /// Flushes any dirty `Manifest` changes to Telegram and stops the background worker cleanly
-    /// on app exit.
+    /// Detaches from `arke-syncd` without stopping the background daemon, and flushes any local
+    /// in-process `Manifest` changes cleanly on app exit.
     pub(crate) fn shutdown(cx: &App) {
         if let Some(rt) = cx.try_global::<Self>() {
+            rt.syncd.detach();
             rt.coordinator.shutdown();
         }
+    }
+}
+
+fn map_daemon_connection(state: &arke_syncd::proto::ConnectionState) -> Option<TgSessionStatus> {
+    use arke_syncd::proto::ConnectionState;
+    match state {
+        ConnectionState::Connected { account_label } => Some(TgSessionStatus::Connected {
+            account_label: account_label.clone(),
+        }),
+        ConnectionState::Offline { has_cached_session } => Some(TgSessionStatus::Offline {
+            has_cached_session: *has_cached_session,
+            reason: None,
+        }),
+        ConnectionState::SignedOut { expired: true } => {
+            Some(TgSessionStatus::SignedOut { expired: true })
+        }
+        ConnectionState::Checking
+        | ConnectionState::SignedOut { expired: false }
+        | ConnectionState::Error { .. } => None,
     }
 }
 

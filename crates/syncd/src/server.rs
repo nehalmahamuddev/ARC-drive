@@ -1,0 +1,720 @@
+//! IPC Named Pipe (Windows) / Unix socket server for `arke-syncd`.
+//!
+//! Restricts connections strictly to the current Windows user SID (`D:P(A;;GA;;;{sid})`), rejects
+//! remote clients (`PIPE_REJECT_REMOTE_CLIENTS`), and claims the first pipe instance with
+//! `FILE_FLAG_FIRST_PIPE_INSTANCE` so another process cannot squat on the endpoint.
+
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::daemon::SyncDaemon;
+use crate::proto::{DaemonEvent, Reply, Request, VERSION, read_request, write_reply};
+
+#[cfg(windows)]
+use crate::sec::{
+    OwnedHandle, SecurityDescriptor, current_user_pipe_sddl, current_user_sid, read_handle,
+    token_user_sid, write_handle,
+};
+#[cfg(windows)]
+use arke_core::wide;
+#[cfg(windows)]
+use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
+use windows::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+#[cfg(windows)]
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
+    FILE_SHARE_MODE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
+#[cfg(windows)]
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
+};
+#[cfg(windows)]
+use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+#[cfg(windows)]
+use windows::core::PCWSTR;
+
+/// Maximum concurrent IPC client connections (`arke.exe`, tray UI, shell extension, CLI).
+const MAX_CLIENTS: usize = 32;
+/// Buffer size for Named Pipe I/O.
+#[cfg(windows)]
+const PIPE_BUF_BYTES: u32 = 64 * 1024;
+/// Keepalive ping interval on idle `Subscribe` streams (also detects disconnected clients promptly).
+const SUBSCRIBE_PING_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum time a remote `Shutdown` command waits for the final `Manifest` flush.
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// IPC server exposing [`SyncDaemon`] over a local authenticated pipe/socket.
+pub struct IpcServer {
+    daemon: Arc<SyncDaemon>,
+    endpoint: String,
+    stopped: AtomicBool,
+    active_clients: AtomicUsize,
+}
+
+impl IpcServer {
+    /// Creates an IPC server bound to `endpoint` serving `daemon`.
+    pub fn new(daemon: Arc<SyncDaemon>, endpoint: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            daemon,
+            endpoint: endpoint.into(),
+            stopped: AtomicBool::new(false),
+            active_clients: AtomicUsize::new(0),
+        })
+    }
+
+    /// Returns the endpoint path / Named Pipe name this server listens on.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Returns `true` once [`Self::stop`] has been called.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Signals the accept loop to exit and wakes it so [`Self::run`] returns promptly.
+    pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.wake_accept_loop();
+    }
+
+    /// Binds the initial pipe/socket synchronously and spawns the accept loop on a background
+    /// thread so callers can connect immediately upon `Ok(...)`.
+    pub fn spawn_run(self: &Arc<Self>) -> io::Result<JoinHandle<()>> {
+        let listener = self.bind_initial()?;
+        let server = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("arke-syncd-ipc".to_owned())
+            .spawn(move || {
+                if let Err(err) = server.accept_loop(listener) {
+                    log::warn!("arke-syncd IPC accept loop ended with error: {err}");
+                }
+            })
+    }
+
+    /// Binds the endpoint and serves clients on the current thread until [`Self::stop`].
+    pub fn run(self: &Arc<Self>) -> io::Result<()> {
+        let listener = self.bind_initial()?;
+        self.accept_loop(listener)
+    }
+
+    fn handle_stream<S: ClientStream>(self: &Arc<Self>, stream: &mut S) -> io::Result<()> {
+        let hello = read_request(stream)?;
+        stream.verify_peer()?;
+
+        write_reply(stream, &Reply::Hello { version: VERSION })?;
+        match hello {
+            Request::Hello { version } if version == VERSION => {}
+            _ => return Ok(()),
+        }
+
+        loop {
+            if self.is_stopped() {
+                return Ok(());
+            }
+            let req = match read_request(stream) {
+                Ok(req) => req,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
+
+            match req {
+                Request::Hello { .. } => {
+                    write_reply(stream, &Reply::Error("duplicate Hello".to_owned()))?;
+                }
+                Request::Status => {
+                    write_reply(stream, &Reply::Status(self.daemon.status()))?;
+                }
+                Request::Pause => {
+                    self.daemon.pause();
+                    write_reply(stream, &Reply::Ack)?;
+                }
+                Request::Resume => {
+                    self.daemon.resume();
+                    write_reply(stream, &Reply::Ack)?;
+                }
+                Request::Shutdown => {
+                    write_reply(stream, &Reply::Ack)?;
+                    self.daemon.shutdown(SHUTDOWN_FLUSH_TIMEOUT);
+                    self.stop();
+                    return Ok(());
+                }
+                Request::Subscribe => {
+                    return self.serve_subscription(stream);
+                }
+            }
+        }
+    }
+
+    fn serve_subscription<S: ClientStream>(&self, stream: &mut S) -> io::Result<()> {
+        let rx = self.daemon.subscribe();
+        write_reply(
+            stream,
+            &Reply::Event(DaemonEvent::StatusChanged(self.daemon.status())),
+        )?;
+
+        loop {
+            if self.is_stopped() || stream.peer_gone() {
+                return Ok(());
+            }
+            match rx.recv_timeout(SUBSCRIBE_PING_INTERVAL) {
+                Ok(event) => {
+                    let closing = event == DaemonEvent::ShuttingDown;
+                    write_reply(stream, &Reply::Event(event))?;
+                    if closing {
+                        return Ok(());
+                    }
+                }
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    if self.is_stopped() || stream.peer_gone() {
+                        return Ok(());
+                    }
+                    write_reply(stream, &Reply::Ping)?;
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+}
+
+trait ClientStream: Read + Write {
+    fn verify_peer(&self) -> io::Result<()>;
+    fn peer_gone(&self) -> bool;
+}
+
+// ─── Windows Named Pipe transport ──────────────────────────────────────────
+
+#[cfg(windows)]
+struct WinListener {
+    sd: SecurityDescriptor,
+    allowed_sid: String,
+    current: OwnedHandle,
+}
+
+#[cfg(windows)]
+impl IpcServer {
+    fn create_pipe_instance(
+        &self,
+        sd: &SecurityDescriptor,
+        first: bool,
+    ) -> io::Result<OwnedHandle> {
+        let wide_name = wide(&self.endpoint);
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0.0,
+            bInheritHandle: false.into(),
+        };
+        let mut open_mode = PIPE_ACCESS_DUPLEX;
+        if first {
+            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        }
+        // SAFETY: wide_name is NUL-terminated; attrs points to a valid SecurityDescriptor for the call.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide_name.as_ptr()),
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                (MAX_CLIENTS as u32) + 1,
+                PIPE_BUF_BYTES,
+                PIPE_BUF_BYTES,
+                0,
+                Some(&raw const attrs),
+            )
+        };
+        if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+            let err = windows::core::Error::from_thread();
+            if first {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("cannot bind pipe {}: {err}", self.endpoint),
+                ));
+            }
+            return Err(io::Error::other(err));
+        }
+        Ok(OwnedHandle(handle))
+    }
+
+    fn bind_initial(&self) -> io::Result<WinListener> {
+        let allowed_sid = current_user_sid().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot resolve current Windows user SID",
+            )
+        })?;
+        let sddl = current_user_pipe_sddl().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot construct current-user pipe SDDL",
+            )
+        })?;
+        let sd = SecurityDescriptor::from_sddl(&sddl).map_err(io::Error::other)?;
+        let current = self.create_pipe_instance(&sd, true)?;
+        Ok(WinListener {
+            sd,
+            allowed_sid,
+            current,
+        })
+    }
+
+    fn accept_loop(self: &Arc<Self>, mut listener: WinListener) -> io::Result<()> {
+        loop {
+            // SAFETY: listener.current is a valid synchronous Named Pipe server handle.
+            let connected = unsafe { ConnectNamedPipe(listener.current.0, None) };
+            if self.is_stopped() {
+                return Ok(());
+            }
+            if let Err(err) = connected
+                && err.code() != ERROR_PIPE_CONNECTED.to_hresult()
+            {
+                log::warn!("arke-syncd pipe connect failed: {err}");
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            // Enforce MAX_CLIENTS before creating another pipe instance so a client burst never
+            // hits nMaxInstances and aborts the accept loop.
+            if self.active_clients.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+                self.active_clients.fetch_sub(1, Ordering::SeqCst);
+                log::warn!("arke-syncd reached max concurrent IPC clients ({MAX_CLIENTS})");
+                // SAFETY: listener.current is a valid connected Named Pipe handle.
+                let _ = unsafe { DisconnectNamedPipe(listener.current.0) };
+                continue;
+            }
+            let next = self.create_pipe_instance(&listener.sd, false)?;
+            let pipe = std::mem::replace(&mut listener.current, next);
+
+            let server = Arc::clone(self);
+            let allowed_sid = listener.allowed_sid.clone();
+            let spawned = std::thread::Builder::new()
+                .name("arke-syncd-client".to_owned())
+                .spawn(move || {
+                    let mut io = WinPipeStream {
+                        pipe: &pipe,
+                        allowed_sid: &allowed_sid,
+                    };
+                    if let Err(err) = server.handle_stream(&mut io) {
+                        log::debug!("arke-syncd IPC client ended: {err}");
+                    }
+                    // SAFETY: pipe is a valid connected Named Pipe handle.
+                    let _ = unsafe { FlushFileBuffers(pipe.0) };
+                    // SAFETY: pipe is a valid connected Named Pipe handle.
+                    let _ = unsafe { DisconnectNamedPipe(pipe.0) };
+                    server.active_clients.fetch_sub(1, Ordering::SeqCst);
+                });
+            if let Err(err) = spawned {
+                log::warn!("failed to spawn arke-syncd client handler thread: {err}");
+                self.active_clients.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn wake_accept_loop(&self) {
+        let wide_name = wide(&self.endpoint);
+        // SAFETY: wide_name is NUL-terminated; briefly opening wakes a blocked ConnectNamedPipe.
+        if let Ok(handle) = unsafe {
+            CreateFileW(
+                PCWSTR(wide_name.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        } {
+            drop(OwnedHandle(handle));
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WinPipeStream<'a> {
+    pipe: &'a OwnedHandle,
+    allowed_sid: &'a str,
+}
+
+#[cfg(windows)]
+impl Read for WinPipeStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        read_handle(self.pipe, buf)
+    }
+}
+
+#[cfg(windows)]
+impl Write for WinPipeStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        write_handle(self.pipe, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl ClientStream for WinPipeStream<'_> {
+    fn verify_peer(&self) -> io::Result<()> {
+        let sid = identify_pipe_client(self.pipe).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot identify IPC pipe client SID",
+            )
+        })?;
+        if sid != self.allowed_sid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IPC client SID does not match current Windows user",
+            ));
+        }
+        Ok(())
+    }
+
+    fn peer_gone(&self) -> bool {
+        // SAFETY: self.pipe is a valid pipe handle; PeekNamedPipe checks liveness without reading.
+        unsafe { PeekNamedPipe(self.pipe.0, None, 0, None, None, None) }.is_err()
+    }
+}
+
+#[cfg(windows)]
+fn identify_pipe_client(pipe: &OwnedHandle) -> Option<String> {
+    // SAFETY: pipe is a valid connected pipe handle whose client has already sent data.
+    unsafe { ImpersonateNamedPipeClient(pipe.0) }.ok()?;
+    let mut token = HANDLE::default();
+    // SAFETY: GetCurrentThread returns a pseudo-handle that requires no closing.
+    let thread = unsafe { GetCurrentThread() };
+    // SAFETY: opening impersonation token with TOKEN_QUERY only while impersonating.
+    let open_res = unsafe { OpenThreadToken(thread, TOKEN_QUERY, true, &raw mut token) };
+    // SAFETY: always revert impersonation immediately regardless of OpenThreadToken result.
+    let revert_res = unsafe { RevertToSelf() };
+    if let Err(err) = revert_res {
+        log::error!("RevertToSelf failed after client identification: {err}");
+        return None;
+    }
+    open_res.ok()?;
+    let owned = OwnedHandle(token);
+    token_user_sid(owned.0)
+}
+
+// ─── Non-Windows Unix domain socket transport ──────────────────────────────
+
+#[cfg(not(windows))]
+impl IpcServer {
+    fn bind_initial(&self) -> io::Result<std::os::unix::net::UnixListener> {
+        let _ = std::fs::remove_file(&self.endpoint);
+        std::os::unix::net::UnixListener::bind(&self.endpoint)
+    }
+
+    fn accept_loop(self: &Arc<Self>, listener: std::os::unix::net::UnixListener) -> io::Result<()> {
+        for incoming in listener.incoming() {
+            if self.is_stopped() {
+                break;
+            }
+            let Ok(stream) = incoming else {
+                continue;
+            };
+            if self.active_clients.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+                self.active_clients.fetch_sub(1, Ordering::SeqCst);
+                log::warn!("arke-syncd reached max concurrent IPC clients ({MAX_CLIENTS})");
+                continue;
+            }
+            let server = Arc::clone(self);
+            let spawned = std::thread::Builder::new()
+                .name("arke-syncd-client".to_owned())
+                .spawn(move || {
+                    let mut io = UnixStreamAdapter(stream);
+                    if let Err(err) = server.handle_stream(&mut io) {
+                        log::debug!("arke-syncd IPC client ended: {err}");
+                    }
+                    server.active_clients.fetch_sub(1, Ordering::SeqCst);
+                });
+            if let Err(err) = spawned {
+                log::warn!("failed to spawn arke-syncd client handler thread: {err}");
+                self.active_clients.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _ = std::fs::remove_file(&self.endpoint);
+        Ok(())
+    }
+
+    fn wake_accept_loop(&self) {
+        let _ = std::os::unix::net::UnixStream::connect(&self.endpoint);
+    }
+}
+
+#[cfg(not(windows))]
+struct UnixStreamAdapter(std::os::unix::net::UnixStream);
+
+#[cfg(not(windows))]
+impl Read for UnixStreamAdapter {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(not(windows))]
+impl Write for UnixStreamAdapter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(not(windows))]
+impl ClientStream for UnixStreamAdapter {
+    fn verify_peer(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn peer_gone(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::client::SyncClient;
+    use crate::daemon::{SyncBackend, SyncDaemon, SyncError, TickOutcome};
+    use crate::proto::{ConnectionState, DaemonEvent};
+
+    struct TestBackend {
+        pending: AtomicU64,
+        flushes: AtomicUsize,
+    }
+
+    impl TestBackend {
+        fn new(pending: u64) -> Arc<Self> {
+            Arc::new(Self {
+                pending: AtomicU64::new(pending),
+                flushes: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl SyncBackend for TestBackend {
+        fn connection_state(&self) -> ConnectionState {
+            ConnectionState::Connected {
+                account_label: "@nehal".to_owned(),
+            }
+        }
+
+        fn pending_uploads(&self) -> u64 {
+            self.pending.load(Ordering::SeqCst)
+        }
+
+        fn tick_sync(&self, _paused: &AtomicBool) -> Result<TickOutcome, SyncError> {
+            Ok(TickOutcome::Idle)
+        }
+
+        fn flush_manifest(&self) -> Result<(), SyncError> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct TestEndpoint {
+        #[cfg(not(windows))]
+        _dir: tempfile::TempDir,
+        endpoint: String,
+    }
+
+    #[cfg_attr(
+        windows,
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "non-Windows branch creates a tempfile::TempDir"
+        )
+    )]
+    fn unique_endpoint(tag: &str) -> io::Result<TestEndpoint> {
+        #[cfg(windows)]
+        {
+            Ok(TestEndpoint {
+                endpoint: format!(r"\\.\pipe\arke-syncd-test.{tag}.{}", std::process::id()),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let dir = tempfile::tempdir()?;
+            let endpoint = dir.path().join(format!("{tag}.sock")).display().to_string();
+            Ok(TestEndpoint {
+                _dir: dir,
+                endpoint,
+            })
+        }
+    }
+
+    #[test]
+    fn client_status_pause_resume_and_reconnect_preserves_daemon_state() -> io::Result<()> {
+        let ep = unique_endpoint("reconnect")?;
+        let backend = TestBackend::new(4);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+
+        // First client connects, verifies status, pauses daemon, then disconnects (simulates arke.exe closing).
+        {
+            let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+            let status = client.status()?;
+            assert!(!status.paused);
+            assert_eq!(status.pending_uploads, 4);
+            assert_eq!(
+                status.connection,
+                ConnectionState::Connected {
+                    account_label: "@nehal".to_owned()
+                }
+            );
+            client.pause()?;
+        }
+
+        // Second client reconnects later and immediately observes preserved paused state and queue count.
+        {
+            let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+            let status = client.status()?;
+            assert!(status.paused, "daemon state must survive client disconnect");
+            assert_eq!(status.pending_uploads, 4);
+            client.resume()?;
+            assert!(!client.status()?.paused);
+        }
+
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+        Ok(())
+    }
+
+    #[test]
+    fn subscribe_streams_live_events_and_client_drop_does_not_stop_daemon() -> io::Result<()> {
+        let ep = unique_endpoint("subscribe")?;
+        let backend = TestBackend::new(2);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+
+        {
+            let sub_client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+            let mut sub = sub_client.subscribe()?;
+
+            // Initial snapshot event arrives immediately.
+            let first = sub.next_event()?;
+            assert!(matches!(first, DaemonEvent::StatusChanged(s) if !s.paused));
+
+            // Control client pauses daemon; subscriber observes it live.
+            let mut ctrl = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+            ctrl.pause()?;
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut saw_paused = false;
+            while Instant::now() < deadline {
+                if let DaemonEvent::StatusChanged(s) = sub.next_event()?
+                    && s.paused
+                {
+                    saw_paused = true;
+                    break;
+                }
+            }
+            assert!(saw_paused, "subscriber should receive live Pause event");
+        }
+
+        // After subscriber dropped, daemon is still alive and responsive.
+        let mut check = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+        assert!(check.status()?.paused);
+
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_command_flushes_manifest_and_stops_server() -> io::Result<()> {
+        let ep = unique_endpoint("shutdown")?;
+        let backend = TestBackend::new(0);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+
+        let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+        client.shutdown()?;
+        drop(client);
+
+        let _ = handle.join();
+        assert_eq!(backend.flushes.load(Ordering::SeqCst), 1);
+        assert!(daemon.is_shutting_down());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_wrong_protocol_version() -> io::Result<()> {
+        let ep = unique_endpoint("badver")?;
+        let backend = TestBackend::new(0);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+
+        let err = SyncClient::connect_with_version(
+            &ep.endpoint,
+            crate::proto::VERSION + 99,
+            Duration::from_secs(2),
+        )
+        .err()
+        .unwrap_or_else(|| io::Error::other("expected version mismatch"));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_guard_rejects_second_daemon() -> io::Result<()> {
+        let name = format!(r"Local\arke-syncd-test-mutex-{}", std::process::id());
+        let first = crate::sec::InstanceGuard::acquire(&name)?;
+        let second = crate::sec::InstanceGuard::acquire(&name);
+        assert!(
+            second.is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists),
+            "second instance must be rejected with AlreadyExists"
+        );
+        drop(first);
+        // Once released, acquiring succeeds again.
+        let _third = crate::sec::InstanceGuard::acquire(&name)?;
+        Ok(())
+    }
+}

@@ -130,6 +130,7 @@ mod shell;
 #[cfg(windows)]
 mod shell_host;
 mod spring;
+mod syncd_bridge;
 mod texts;
 pub mod tg_auth;
 mod tg_bridge;

@@ -1,0 +1,258 @@
+//! Versioned length-prefixed IPC wire protocol between `arke-syncd` and clients (`arke.exe`).
+//!
+//! Transport is a byte stream (Windows Named Pipe restricted to the current user SID; Unix domain
+//! socket on non-Windows). Every frame is prefixed with a 4-byte little-endian payload length and
+//! capped at [`MAX_FRAME`] bytes. The first message on every connection is [`Request::Hello`].
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+
+/// Protocol version exchanged in [`Request::Hello`] / [`Reply::Hello`]; both sides must match.
+pub const VERSION: u32 = 1;
+
+/// Default Windows Named Pipe name for the single-account `arke-syncd` daemon.
+#[cfg(windows)]
+pub const PIPE_NAME: &str = r"\\.\pipe\arke-syncd";
+
+/// Default Unix domain socket filename for `arke-syncd` under the user runtime directory.
+#[cfg(not(windows))]
+pub const SOCKET_NAME: &str = "arke-syncd.sock";
+
+/// Maximum accepted wire frame payload in bytes (4 MiB).
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+/// High-level connectivity and authentication state of the active ARC Drive session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionState {
+    /// Verifying TDLib availability and stored Telegram session.
+    #[default]
+    Checking,
+    /// Signed in and connected to Telegram (`AuthState::Ready`).
+    Connected {
+        /// Display label of the signed-in account (`@username`, full name, or phone).
+        account_label: String,
+    },
+    /// Offline; `has_cached_session` indicates whether the local `Metadata Cache` is browsable.
+    Offline {
+        /// Whether a verified local `Metadata Cache` is available offline.
+        has_cached_session: bool,
+    },
+    /// Not signed in (or session revoked/expired remotely).
+    SignedOut {
+        /// `true` when a previously verified session expired or was revoked remotely.
+        expired: bool,
+    },
+    /// Unrecoverable setup or runtime error until resolved.
+    Error {
+        /// User-readable diagnostic summary.
+        reason: String,
+    },
+}
+
+/// Authoritative snapshot of the background sync daemon's live state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    /// Active ARC Drive session connectivity state.
+    pub connection: ConnectionState,
+    /// `true` when background `Upload Queue` draining and remote sync ticks are globally paused.
+    pub paused: bool,
+    /// Number of durable jobs currently waiting in the SQLite `Upload Queue`.
+    pub pending_uploads: u64,
+    /// Most recent transient or terminal sync error, if any.
+    pub last_error: Option<String>,
+}
+
+/// Push event delivered to clients that issued [`Request::Subscribe`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonEvent {
+    /// The daemon's live [`DaemonStatus`] changed.
+    StatusChanged(DaemonStatus),
+    /// The daemon is shutting down cleanly after flushing pending `Manifest` changes.
+    ShuttingDown,
+}
+
+/// Request sent from a client (`arke.exe` or CLI) to `arke-syncd`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// Mandatory first message on every connection to negotiate protocol [`VERSION`].
+    Hello {
+        /// Client's protocol version.
+        version: u32,
+    },
+    /// Query the daemon's current [`DaemonStatus`] snapshot.
+    Status,
+    /// Subscribe to live [`DaemonEvent`] updates; the connection streams [`Reply::Event`] and
+    /// periodic [`Reply::Ping`] frames until closed.
+    Subscribe,
+    /// Globally pause background `Upload Queue` draining and remote sync ticks.
+    Pause,
+    /// Globally resume background `Upload Queue` draining and remote sync ticks.
+    Resume,
+    /// Request a graceful daemon shutdown (flushes pending `Manifest` changes before exiting).
+    Shutdown,
+}
+
+/// Reply sent from `arke-syncd` back to a client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply {
+    /// Handshake response to [`Request::Hello`].
+    Hello {
+        /// Daemon's protocol version.
+        version: u32,
+    },
+    /// Response to [`Request::Status`].
+    Status(DaemonStatus),
+    /// Live notification pushed to a [`Request::Subscribe`] client.
+    Event(DaemonEvent),
+    /// Acknowledgement for state-mutating requests (`Pause`, `Resume`, `Shutdown`).
+    Ack,
+    /// Periodic keepalive emitted on idle subscription streams.
+    Ping,
+    /// Error message when a request cannot be satisfied.
+    Error(String),
+}
+
+/// Validates that a peer's advertised protocol version matches [`VERSION`].
+pub fn check_version(version: u32) -> io::Result<()> {
+    if version == VERSION {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("incompatible arke-syncd protocol version {version} (expected {VERSION})"),
+        ))
+    }
+}
+
+/// Writes one length-prefixed frame to `writer`.
+pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame too large: {} > {MAX_FRAME}", payload.len()),
+        ));
+    }
+    let len = u32::try_from(payload.len())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    writer.write_all(&len.to_le_bytes())?;
+    writer.write_all(payload)?;
+    writer.flush()
+}
+
+/// Reads one length-prefixed frame from `reader`, rejecting empty or oversized frames.
+pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut header = [0u8; 4];
+    reader.read_exact(&mut header)?;
+    let len = u32::from_le_bytes(header) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid frame length: {len}"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Serializes and writes a [`Request`] frame.
+pub fn write_request<W: Write>(writer: &mut W, req: &Request) -> io::Result<()> {
+    let payload =
+        serde_json::to_vec(req).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    write_frame(writer, &payload)
+}
+
+/// Reads and deserializes a [`Request`] frame.
+pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Request> {
+    let frame = read_frame(reader)?;
+    serde_json::from_slice(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// Serializes and writes a [`Reply`] frame.
+pub fn write_reply<W: Write>(writer: &mut W, reply: &Reply) -> io::Result<()> {
+    let payload =
+        serde_json::to_vec(reply).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    write_frame(writer, &payload)
+}
+
+/// Reads and deserializes a [`Reply`] frame.
+pub fn read_reply<R: Read>(reader: &mut R) -> io::Result<Reply> {
+    let frame = read_frame(reader)?;
+    serde_json::from_slice(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn round_trips_every_request_and_reply_frame() -> io::Result<()> {
+        let requests = [
+            Request::Hello { version: VERSION },
+            Request::Status,
+            Request::Subscribe,
+            Request::Pause,
+            Request::Resume,
+            Request::Shutdown,
+        ];
+        for req in requests {
+            let mut buf = Vec::new();
+            write_request(&mut buf, &req)?;
+            let decoded = read_request(&mut Cursor::new(buf))?;
+            assert_eq!(decoded, req);
+        }
+
+        let snapshot = DaemonStatus {
+            connection: ConnectionState::Connected {
+                account_label: "@nehal".to_owned(),
+            },
+            paused: true,
+            pending_uploads: 7,
+            last_error: Some("transient timeout".to_owned()),
+        };
+
+        let replies = [
+            Reply::Hello { version: VERSION },
+            Reply::Status(snapshot.clone()),
+            Reply::Event(DaemonEvent::StatusChanged(snapshot)),
+            Reply::Event(DaemonEvent::ShuttingDown),
+            Reply::Ack,
+            Reply::Ping,
+            Reply::Error("version mismatch".to_owned()),
+        ];
+        for rep in replies {
+            let mut buf = Vec::new();
+            write_reply(&mut buf, &rep)?;
+            let decoded = read_reply(&mut Cursor::new(buf))?;
+            assert_eq!(decoded, rep);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_and_truncated_frames() {
+        let oversized_len = (MAX_FRAME as u32 + 1).to_le_bytes();
+        let err = read_request(&mut Cursor::new(&oversized_len[..]))
+            .err()
+            .unwrap_or_else(|| io::Error::other("missing error"));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let truncated = [10u8, 0, 0, 0, b'{', b'}'];
+        let err = read_reply(&mut Cursor::new(&truncated[..]))
+            .err()
+            .unwrap_or_else(|| io::Error::other("missing error"));
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn rejects_incompatible_protocol_version() {
+        assert!(check_version(VERSION).is_ok());
+        let err = check_version(VERSION + 1)
+            .err()
+            .unwrap_or_else(|| io::Error::other("missing error"));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}

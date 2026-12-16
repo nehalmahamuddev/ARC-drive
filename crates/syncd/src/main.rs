@@ -1,0 +1,211 @@
+//! Standalone single-instance `arke-syncd` background sync daemon entrypoint.
+//!
+//! Usage:
+//! ```text
+//! arke-syncd [run] [--pipe <endpoint>] [--account-dir <path>]
+//! arke-syncd status | pause | resume | shutdown [--pipe <endpoint>]
+//! ```
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arke_remote::tg::{TelegramDrive, TelegramDriveConfig};
+use arke_remote::tg_ffi::TdLibSearchConfig;
+use arke_syncd::client::{DEFAULT_CONNECT_TIMEOUT, SyncClient, default_endpoint};
+use arke_syncd::daemon::{
+    DEFAULT_SYNC_TICK, IdleBackend, LiveTelegramBackend, SyncBackend, SyncDaemon,
+};
+use arke_syncd::proto::ConnectionState;
+use arke_syncd::server::IpcServer;
+
+const SESSION_MARKER_FILE: &str = ".session_verified";
+
+#[derive(Clone, Copy)]
+enum ClientCommand {
+    Status,
+    Pause,
+    Resume,
+    Shutdown,
+}
+
+impl ClientCommand {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "status" => Some(Self::Status),
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "shutdown" => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
+}
+
+fn write_out(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn fail(msg: &str) -> ExitCode {
+    let _ = writeln!(std::io::stderr(), "arke-syncd: {msg}");
+    log::error!("{msg}");
+    ExitCode::FAILURE
+}
+
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+}
+
+fn default_account_dir() -> PathBuf {
+    arke_platform::paths::local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("arc-drive")
+        .join("default")
+}
+
+fn tdlib_search_config() -> TdLibSearchConfig {
+    let configured = std::env::var_os("ARC_DRIVE_TDJSON_PATH")
+        .or_else(|| std::env::var_os("TDJSON_PATH"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut extra_search_dirs = Vec::new();
+    if let Some(local) = arke_platform::paths::local_dir() {
+        extra_search_dirs.push(local.join("tdlib"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            extra_search_dirs.push(PathBuf::from(local).join("Programs").join("ARC Drive"));
+        }
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                extra_search_dirs.push(PathBuf::from(base).join("ARC Drive"));
+            }
+        }
+    }
+    TdLibSearchConfig {
+        configured_path: configured,
+        search_exe_dir: true,
+        extra_search_dirs,
+        search_system_path: true,
+    }
+}
+
+fn build_backend(account_dir: PathBuf) -> Arc<dyn SyncBackend> {
+    let has_cached_session = account_dir.join(SESSION_MARKER_FILE).is_file()
+        && account_dir.join("metadata.db").is_file();
+    let cfg = TelegramDriveConfig::new(account_dir);
+    let search = tdlib_search_config();
+
+    match TelegramDrive::from_dynamic(&search, cfg) {
+        Ok(drive) => {
+            let drive = Arc::new(drive);
+            if let Err(err) = drive.init_tdlib() {
+                log::warn!("arke-syncd TDLib init did not reach ready state yet: {err}");
+            }
+            Arc::new(LiveTelegramBackend::new(drive, has_cached_session))
+        }
+        Err(err) => {
+            log::info!("arke-syncd starting in idle/offline mode (TDLib unavailable: {err})");
+            let state = if has_cached_session {
+                ConnectionState::Offline {
+                    has_cached_session: true,
+                }
+            } else {
+                ConnectionState::SignedOut { expired: false }
+            };
+            Arc::new(IdleBackend::new(state))
+        }
+    }
+}
+
+fn run_daemon(args: &[String]) -> ExitCode {
+    let endpoint = arg_value(args, "--pipe").map_or_else(default_endpoint, str::to_owned);
+    let account_dir =
+        arg_value(args, "--account-dir").map_or_else(default_account_dir, PathBuf::from);
+
+    #[cfg(windows)]
+    let _instance_guard = {
+        let mutex_name =
+            arg_value(args, "--mutex").unwrap_or(arke_syncd::sec::DEFAULT_INSTANCE_MUTEX);
+        match arke_syncd::sec::InstanceGuard::acquire(mutex_name) {
+            Ok(guard) => guard,
+            Err(err) => return fail(&format!("already running: {err}")),
+        }
+    };
+
+    let backend = build_backend(account_dir);
+    let daemon = SyncDaemon::start(backend, DEFAULT_SYNC_TICK);
+    let server = IpcServer::new(Arc::clone(&daemon), &endpoint);
+    log::info!("arke-syncd listening on {endpoint}");
+
+    let res = server.run();
+    daemon.shutdown(Duration::from_secs(3));
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => fail(&format!("IPC server exited with error: {err}")),
+    }
+}
+
+fn run_client_cmd(cmd: ClientCommand, args: &[String]) -> ExitCode {
+    let endpoint = arg_value(args, "--pipe").map_or_else(default_endpoint, str::to_owned);
+    let mut client = match SyncClient::connect(&endpoint, DEFAULT_CONNECT_TIMEOUT) {
+        Ok(c) => c,
+        Err(err) => return fail(&format!("cannot connect to {endpoint}: {err}")),
+    };
+    match cmd {
+        ClientCommand::Status => match client.status() {
+            Ok(status) => match serde_json::to_string_pretty(&status) {
+                Ok(json) => {
+                    write_out(&json);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => fail(&format!("failed to serialize status: {err}")),
+            },
+            Err(err) => fail(&format!("status query failed: {err}")),
+        },
+        ClientCommand::Pause => match client.pause() {
+            Ok(()) => {
+                write_out("paused");
+                ExitCode::SUCCESS
+            }
+            Err(err) => fail(&format!("pause failed: {err}")),
+        },
+        ClientCommand::Resume => match client.resume() {
+            Ok(()) => {
+                write_out("resumed");
+                ExitCode::SUCCESS
+            }
+            Err(err) => fail(&format!("resume failed: {err}")),
+        },
+        ClientCommand::Shutdown => match client.shutdown() {
+            Ok(()) => {
+                write_out("shutting down");
+                ExitCode::SUCCESS
+            }
+            Err(err) => fail(&format!("shutdown failed: {err}")),
+        },
+    }
+}
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+
+    match args.first().map(String::as_str) {
+        None | Some("run") => run_daemon(&args),
+        Some(flag) if flag.starts_with("--") => run_daemon(&args),
+        Some(raw) => match ClientCommand::parse(raw) {
+            Some(cmd) => run_client_cmd(cmd, &args),
+            None => fail(&format!(
+                "unknown subcommand '{raw}' (expected run | status | pause | resume | shutdown)"
+            )),
+        },
+    }
+}

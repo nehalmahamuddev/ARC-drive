@@ -1,0 +1,633 @@
+//! Single-account ARC Drive background sync daemon engine and backend abstraction.
+//!
+//! [`SyncDaemon`] owns the background sync loop, global Pause/Resume state, live [`DaemonStatus`]
+//! snapshots, subscriber broadcast fan-out, and graceful `Manifest` flush on shutdown.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use arke_remote::tg::{QueueStepOutcome, TelegramDrive};
+use arke_remote::tg_ffi::AuthState;
+use parking_lot::Mutex;
+use thiserror::Error;
+
+use crate::proto::{ConnectionState, DaemonEvent, DaemonStatus};
+
+/// Default interval between background `Upload Queue` / `Manifest` sync ticks.
+pub const DEFAULT_SYNC_TICK: Duration = Duration::from_secs(5);
+
+/// Interval between remote `Drive Channel` `Manifest` pull syncs when idle and unpaused.
+const REMOTE_SYNC_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Short non-blocking TDLib poll window used to detect session readiness or remote revocation.
+const AUTH_POLL_SECS: f64 = 0.02;
+
+/// Typed domain error returned by [`SyncBackend`] operations.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum SyncError {
+    /// File exceeded the ADR-0003 per-file Telegram upload size limit.
+    #[error("upload rejected: file size {size} exceeds limit {limit} (premium={is_premium})")]
+    FileTooLarge {
+        /// Actual file size in bytes.
+        size: u64,
+        /// Maximum allowed size in bytes for this account.
+        limit: u64,
+        /// Whether the signed-in Telegram account has Premium limits.
+        is_premium: bool,
+    },
+    /// Remote or local store operation failed during a sync tick or `Manifest` flush.
+    #[error("{0}")]
+    Backend(String),
+}
+
+/// Result of a single background sync tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickOutcome {
+    /// No work was pending or ready on this tick.
+    Idle,
+    /// At least one `Upload Queue` job, remote `Manifest` sync, or flush progressed.
+    Progressed,
+}
+
+/// Backend seam driven by [`SyncDaemon`] (implemented by [`LiveTelegramBackend`] in production
+/// and mock backends in tests).
+pub trait SyncBackend: Send + Sync + 'static {
+    /// Returns the current ARC Drive connectivity and authentication state.
+    fn connection_state(&self) -> ConnectionState;
+
+    /// Returns the number of durable jobs waiting in the `Upload Queue`.
+    fn pending_uploads(&self) -> u64;
+
+    /// Executes one background sync step (polling live auth state, draining ready `Upload Queue`
+    /// jobs while `!paused`, pulling remote `Manifest` changes, and running throttled commits).
+    fn tick_sync(&self, paused: &AtomicBool) -> Result<TickOutcome, SyncError>;
+
+    /// Flushes any pending `Manifest` mutations immediately during graceful shutdown.
+    fn flush_manifest(&self) -> Result<(), SyncError>;
+}
+
+/// Production [`SyncBackend`] backed by a live [`TelegramDrive`] instance.
+pub struct LiveTelegramBackend {
+    drive: Arc<TelegramDrive>,
+    has_cached_session: bool,
+    last_remote_sync: Mutex<Option<Instant>>,
+}
+
+impl LiveTelegramBackend {
+    /// Wraps an initialized [`TelegramDrive`] as a daemon backend.
+    pub fn new(drive: Arc<TelegramDrive>, has_cached_session: bool) -> Self {
+        Self {
+            drive,
+            has_cached_session,
+            last_remote_sync: Mutex::new(None),
+        }
+    }
+
+    /// Returns a shared handle to the underlying [`TelegramDrive`].
+    pub fn drive(&self) -> Arc<TelegramDrive> {
+        Arc::clone(&self.drive)
+    }
+
+    fn account_label(&self) -> String {
+        if let Some(profile) = self.drive.user_profile() {
+            if let Some(username) = profile.username.filter(|u| !u.is_empty()) {
+                return format!("@{username}");
+            }
+            let full_name = if profile.last_name.is_empty() {
+                profile.first_name
+            } else {
+                format!("{} {}", profile.first_name, profile.last_name)
+            };
+            if !full_name.trim().is_empty() {
+                return full_name.trim().to_owned();
+            }
+            if let Some(phone) = profile.phone_number.filter(|p| !p.is_empty()) {
+                return phone;
+            }
+        }
+        "Telegram".to_owned()
+    }
+}
+
+impl SyncBackend for LiveTelegramBackend {
+    fn connection_state(&self) -> ConnectionState {
+        if !self.drive.is_online() {
+            return ConnectionState::Offline {
+                has_cached_session: self.has_cached_session,
+            };
+        }
+        match self.drive.auth_state() {
+            AuthState::Ready => ConnectionState::Connected {
+                account_label: self.account_label(),
+            },
+            AuthState::WaitTdlibParameters | AuthState::Unknown(_) => ConnectionState::Checking,
+            AuthState::WaitPhoneNumber
+            | AuthState::WaitOtherDeviceConfirmation { .. }
+            | AuthState::WaitCode { .. }
+            | AuthState::WaitPassword { .. }
+            | AuthState::WaitRegistration => ConnectionState::SignedOut { expired: false },
+            AuthState::LoggingOut | AuthState::Closing | AuthState::Closed => {
+                ConnectionState::SignedOut { expired: true }
+            }
+        }
+    }
+
+    fn pending_uploads(&self) -> u64 {
+        self.drive.pending_uploads_count().unwrap_or(0)
+    }
+
+    fn tick_sync(&self, paused: &AtomicBool) -> Result<TickOutcome, SyncError> {
+        if !self.drive.is_online() || self.drive.has_foreground_uploads() {
+            return Ok(TickOutcome::Idle);
+        }
+
+        // Poll TDLib briefly so startup readiness and remote session revocations surface live.
+        let _ = self.drive.poll_auth_state(AUTH_POLL_SECS);
+        if self.drive.auth_state() != AuthState::Ready {
+            return Ok(TickOutcome::Idle);
+        }
+
+        let mut progressed = false;
+        loop {
+            if paused.load(Ordering::SeqCst) || self.drive.has_foreground_uploads() {
+                break;
+            }
+            match self.drive.process_upload_queue_once() {
+                Ok(QueueStepOutcome::Uploaded { .. }) => {
+                    progressed = true;
+                }
+                Ok(QueueStepOutcome::Skipped { .. }) => {}
+                Ok(
+                    QueueStepOutcome::Empty
+                    | QueueStepOutcome::Offline
+                    | QueueStepOutcome::DeferredRetry { .. },
+                ) => break,
+                Ok(QueueStepOutcome::RejectedTooLarge {
+                    size,
+                    limit,
+                    is_premium,
+                    ..
+                }) => {
+                    return Err(SyncError::FileTooLarge {
+                        size,
+                        limit,
+                        is_premium,
+                    });
+                }
+                Err(err) => return Err(SyncError::Backend(err.to_string())),
+            }
+        }
+
+        if !paused.load(Ordering::SeqCst) && !self.drive.has_foreground_uploads() {
+            let should_pull = {
+                let last = self.last_remote_sync.lock();
+                last.is_none_or(|t| t.elapsed() >= REMOTE_SYNC_INTERVAL)
+            };
+            if should_pull {
+                self.drive
+                    .sync()
+                    .map_err(|err| SyncError::Backend(err.to_string()))?;
+                *self.last_remote_sync.lock() = Some(Instant::now());
+                progressed = true;
+            }
+
+            if self
+                .drive
+                .maybe_flush_manifest()
+                .map_err(|err| SyncError::Backend(err.to_string()))?
+                .is_some()
+            {
+                progressed = true;
+            }
+        }
+
+        if progressed {
+            Ok(TickOutcome::Progressed)
+        } else {
+            Ok(TickOutcome::Idle)
+        }
+    }
+
+    fn flush_manifest(&self) -> Result<(), SyncError> {
+        if self.drive.is_online() && self.drive.auth_state() == AuthState::Ready {
+            self.drive
+                .flush_manifest_now()
+                .map(|_| ())
+                .map_err(|err| SyncError::Backend(err.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Passive backend used when no Telegram session is currently signed in or TDLib is unavailable.
+pub struct IdleBackend {
+    state: ConnectionState,
+}
+
+impl IdleBackend {
+    /// Creates a passive backend reporting `state` with zero queued uploads.
+    pub fn new(state: ConnectionState) -> Self {
+        Self { state }
+    }
+}
+
+impl SyncBackend for IdleBackend {
+    fn connection_state(&self) -> ConnectionState {
+        self.state.clone()
+    }
+
+    fn pending_uploads(&self) -> u64 {
+        0
+    }
+
+    fn tick_sync(&self, _paused: &AtomicBool) -> Result<TickOutcome, SyncError> {
+        Ok(TickOutcome::Idle)
+    }
+
+    fn flush_manifest(&self) -> Result<(), SyncError> {
+        Ok(())
+    }
+}
+
+enum LoopCmd {
+    Wake,
+    Shutdown(flume::Sender<()>),
+}
+
+enum ErrorUpdate {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+struct DaemonInner {
+    status: DaemonStatus,
+    subscribers: Vec<flume::Sender<DaemonEvent>>,
+}
+
+/// Owns the single-account background sync loop and broadcasts live status updates to IPC clients.
+pub struct SyncDaemon {
+    backend: Arc<dyn SyncBackend>,
+    paused: AtomicBool,
+    shutting_down: AtomicBool,
+    inner: Mutex<DaemonInner>,
+    cmd_tx: flume::Sender<LoopCmd>,
+}
+
+impl SyncDaemon {
+    /// Starts the background sync daemon in active (unpaused) mode.
+    pub fn start(backend: Arc<dyn SyncBackend>, tick: Duration) -> Arc<Self> {
+        Self::start_with_pause(backend, tick, false)
+    }
+
+    /// Starts the background sync daemon initially paused.
+    pub fn start_paused(backend: Arc<dyn SyncBackend>, tick: Duration) -> Arc<Self> {
+        Self::start_with_pause(backend, tick, true)
+    }
+
+    fn start_with_pause(
+        backend: Arc<dyn SyncBackend>,
+        tick: Duration,
+        initially_paused: bool,
+    ) -> Arc<Self> {
+        let initial = DaemonStatus {
+            connection: backend.connection_state(),
+            paused: initially_paused,
+            pending_uploads: backend.pending_uploads(),
+            last_error: None,
+        };
+        let (cmd_tx, cmd_rx) = flume::unbounded();
+        let daemon = Arc::new(Self {
+            backend,
+            paused: AtomicBool::new(initially_paused),
+            shutting_down: AtomicBool::new(false),
+            inner: Mutex::new(DaemonInner {
+                status: initial,
+                subscribers: Vec::new(),
+            }),
+            cmd_tx,
+        });
+
+        let worker = Arc::clone(&daemon);
+        arke_platform::spawn_thread("arke-syncd-loop", move || {
+            worker.run_loop(tick, &cmd_rx);
+        });
+        daemon
+    }
+
+    /// Returns the latest [`DaemonStatus`] snapshot.
+    pub fn status(&self) -> DaemonStatus {
+        self.inner.lock().status.clone()
+    }
+
+    /// Returns `true` when background sync is globally paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` once [`Self::shutdown`] has been requested.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Globally pauses background `Upload Queue` draining and remote sync ticks.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        self.refresh_status(ErrorUpdate::Keep);
+    }
+
+    /// Globally resumes background `Upload Queue` draining and wakes the sync loop immediately.
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.refresh_status(ErrorUpdate::Keep);
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+    }
+
+    /// Wakes the background sync loop immediately (e.g., after an external enqueue).
+    pub fn wake(&self) {
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+    }
+
+    /// Subscribes to live [`DaemonEvent`] transitions. Disconnected receivers are pruned
+    /// automatically on subsequent broadcasts.
+    pub fn subscribe(&self) -> flume::Receiver<DaemonEvent> {
+        let (tx, rx) = flume::unbounded();
+        self.inner.lock().subscribers.push(tx);
+        rx
+    }
+
+    /// Requests a graceful shutdown: halts the sync loop, flushes pending `Manifest` changes once,
+    /// broadcasts [`DaemonEvent::ShuttingDown`], and waits up to `timeout` for completion.
+    pub fn shutdown(&self, timeout: Duration) {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (done_tx, done_rx) = flume::bounded(1);
+        if self.cmd_tx.send(LoopCmd::Shutdown(done_tx)).is_ok() {
+            let _ = done_rx.recv_timeout(timeout);
+        }
+    }
+
+    fn run_loop(&self, tick: Duration, cmd_rx: &flume::Receiver<LoopCmd>) {
+        loop {
+            match cmd_rx.recv_timeout(tick) {
+                Ok(LoopCmd::Wake) | Err(flume::RecvTimeoutError::Timeout) => {
+                    if self.shutting_down.load(Ordering::SeqCst) {
+                        self.finish_shutdown();
+                        return;
+                    }
+                    if self.paused.load(Ordering::SeqCst) {
+                        self.refresh_status(ErrorUpdate::Keep);
+                        continue;
+                    }
+                    match self.backend.tick_sync(&self.paused) {
+                        Ok(_) => self.refresh_status(ErrorUpdate::Clear),
+                        Err(err) => self.refresh_status(ErrorUpdate::Set(err.to_string())),
+                    }
+                }
+                Ok(LoopCmd::Shutdown(done)) => {
+                    self.finish_shutdown();
+                    let _ = done.send(());
+                    return;
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    self.finish_shutdown();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn finish_shutdown(&self) {
+        if let Err(err) = self.backend.flush_manifest() {
+            log::warn!("arke-syncd manifest flush on shutdown failed: {err}");
+        }
+        self.broadcast(DaemonEvent::ShuttingDown);
+    }
+
+    fn refresh_status(&self, error_update: ErrorUpdate) {
+        let connection = self.backend.connection_state();
+        let pending_uploads = self.backend.pending_uploads();
+        let paused = self.paused.load(Ordering::SeqCst);
+
+        let changed = {
+            let mut guard = self.inner.lock();
+            let last_error = match error_update {
+                ErrorUpdate::Keep => guard.status.last_error.clone(),
+                ErrorUpdate::Clear => None,
+                ErrorUpdate::Set(err) => Some(err),
+            };
+            let next = DaemonStatus {
+                connection,
+                paused,
+                pending_uploads,
+                last_error,
+            };
+            if guard.status == next {
+                drop(guard);
+                None
+            } else {
+                guard.status = next.clone();
+                drop(guard);
+                Some(next)
+            }
+        };
+
+        if let Some(status) = changed {
+            self.broadcast(DaemonEvent::StatusChanged(status));
+        }
+    }
+
+    fn broadcast(&self, event: DaemonEvent) {
+        let mut guard = self.inner.lock();
+        guard
+            .subscribers
+            .retain(|tx| tx.send(event.clone()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use parking_lot::Mutex;
+
+    use super::*;
+    use crate::proto::{ConnectionState, DaemonEvent};
+
+    struct MockBackend {
+        connection: Mutex<ConnectionState>,
+        pending: AtomicU64,
+        ticks: AtomicUsize,
+        flushes: AtomicUsize,
+        fail_next: AtomicBool,
+    }
+
+    impl MockBackend {
+        fn connected(pending: u64) -> Arc<Self> {
+            Arc::new(Self {
+                connection: Mutex::new(ConnectionState::Connected {
+                    account_label: "@nehal".to_owned(),
+                }),
+                pending: AtomicU64::new(pending),
+                ticks: AtomicUsize::new(0),
+                flushes: AtomicUsize::new(0),
+                fail_next: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl SyncBackend for MockBackend {
+        fn connection_state(&self) -> ConnectionState {
+            self.connection.lock().clone()
+        }
+
+        fn pending_uploads(&self) -> u64 {
+            self.pending.load(Ordering::SeqCst)
+        }
+
+        fn tick_sync(&self, paused: &AtomicBool) -> Result<TickOutcome, SyncError> {
+            if paused.load(Ordering::SeqCst) {
+                return Ok(TickOutcome::Idle);
+            }
+            self.ticks.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(SyncError::Backend("network unreachable".to_owned()));
+            }
+            let prev = self
+                .pending
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    (v > 0).then_some(v - 1)
+                });
+            if prev.is_ok() {
+                Ok(TickOutcome::Progressed)
+            } else {
+                Ok(TickOutcome::Idle)
+            }
+        }
+
+        fn flush_manifest(&self) -> Result<(), SyncError> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pred()
+    }
+
+    #[test]
+    fn pause_halts_upload_queue_draining_and_resume_restarts_immediately() {
+        let backend = MockBackend::connected(3);
+        let daemon = SyncDaemon::start_paused(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(20),
+        );
+
+        assert!(daemon.status().paused);
+        assert_eq!(daemon.status().pending_uploads, 3);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            backend.ticks.load(Ordering::SeqCst),
+            0,
+            "paused daemon must not drain Upload Queue"
+        );
+
+        daemon.resume();
+        assert!(!daemon.status().paused);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                daemon.status().pending_uploads == 0
+            }),
+            "resumed daemon should drain pending uploads"
+        );
+
+        let ticks_before_pause = backend.ticks.load(Ordering::SeqCst);
+        daemon.pause();
+        std::thread::sleep(Duration::from_millis(40));
+        let settled_ticks = backend.ticks.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            backend.ticks.load(Ordering::SeqCst),
+            settled_ticks,
+            "re-pausing must halt ticks"
+        );
+        assert!(settled_ticks >= ticks_before_pause);
+
+        daemon.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn subscribers_receive_live_status_transitions_and_error_recovery() {
+        let backend = MockBackend::connected(1);
+        backend.fail_next.store(true, Ordering::SeqCst);
+        let daemon = SyncDaemon::start_paused(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(25),
+        );
+        let rx = daemon.subscribe();
+
+        daemon.resume();
+
+        let mut saw_error = false;
+        let mut saw_recovered = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !(saw_error && saw_recovered) {
+            if let Ok(DaemonEvent::StatusChanged(status)) =
+                rx.recv_timeout(Duration::from_millis(100))
+            {
+                if status.last_error.as_deref() == Some("network unreachable") {
+                    saw_error = true;
+                }
+                if saw_error && status.last_error.is_none() && status.pending_uploads == 0 {
+                    saw_recovered = true;
+                }
+            }
+        }
+        assert!(saw_error, "subscriber should observe transient sync error");
+        assert!(
+            saw_recovered,
+            "subscriber should observe error clearing after recovery"
+        );
+
+        daemon.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn shutdown_flushes_manifest_once_and_notifies_subscribers() {
+        let backend = MockBackend::connected(0);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        let rx = daemon.subscribe();
+
+        daemon.shutdown(Duration::from_secs(2));
+        daemon.shutdown(Duration::from_secs(1));
+
+        assert_eq!(
+            backend.flushes.load(Ordering::SeqCst),
+            1,
+            "graceful shutdown must flush Manifest exactly once"
+        );
+
+        let mut saw_shutdown = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            if ev == DaemonEvent::ShuttingDown {
+                saw_shutdown = true;
+                break;
+            }
+        }
+        assert!(saw_shutdown, "subscribers must receive ShuttingDown event");
+    }
+}
