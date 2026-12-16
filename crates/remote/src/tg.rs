@@ -528,7 +528,12 @@ impl TelegramDrive {
 
         let tdlib_logged_out = if self.is_online() {
             match self.client.log_out() {
-                Ok(()) => true,
+                Ok(()) => {
+                    // Wait briefly for TDLib to finish transitioning to `Closed` and release
+                    // `td.binlog` before wiping the account directory and recreating a client.
+                    let _ = self.client.wait_until_closed(Duration::from_secs(5));
+                    true
+                }
                 Err(TdError::Api { code: 401, .. } | TdError::InvalidAuthState { .. }) => false,
                 Err(err) if force => {
                     log::warn!("TDLib logOut failed during forced logout: {err}");

@@ -599,6 +599,59 @@ impl TdClient {
         Ok(())
     }
 
+    /// Requests TDLib to close this client instance (`close`) without revoking the session.
+    pub fn close(&self) -> TdResult<()> {
+        let resp = self.request_raw("close", json!({ "@type": "close" }))?;
+        expect_ok(&resp)?;
+        let mut state = self.state.lock();
+        if state.auth_state != AuthState::Closed {
+            state.auth_state = AuthState::Closing;
+        }
+        drop(state);
+        Ok(())
+    }
+
+    /// Pumps incoming TDLib updates until this client reaches [`AuthState::Closed`] or `timeout`
+    /// elapses.
+    ///
+    /// Should be called after [`Self::log_out`] or [`Self::close`] before deleting `<account_dir>`
+    /// or creating a new client on the same database directory, so TDLib finishes flushing and
+    /// releasing `td.binlog` and drains its shutdown `updateAuthorizationState` events.
+    pub fn wait_until_closed(&self, timeout: Duration) -> bool {
+        if self.auth_state() == AuthState::Closed {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.auth_state() == AuthState::Closed {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let poll_secs = remaining.as_secs_f64().min(self.config.receive_poll_secs);
+            match self.poll_updates(poll_secs) {
+                Ok(updates) => {
+                    if self.auth_state() == AuthState::Closed {
+                        return true;
+                    }
+                    if updates.is_empty() {
+                        let sleep_for = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(5));
+                        if sleep_for.is_zero() {
+                            return self.auth_state() == AuthState::Closed;
+                        }
+                        std::thread::sleep(sleep_for);
+                    }
+                }
+                Err(_) => return self.auth_state() == AuthState::Closed,
+            }
+        }
+    }
+
     /// Fetches the authenticated user's profile (`getMe`) and caches `is_premium` so subsequent
     /// uploads enforce Telegram's 2 GB vs 4 GB native limit (ADR-0003).
     pub fn get_me(&self) -> TdResult<UserProfile> {
@@ -1212,10 +1265,16 @@ impl TdClient {
             .get("@client_id")
             .and_then(Value::as_i64)
             .is_none_or(|id| id == i64::from(self.client_id));
+        if !client_matches {
+            // `td_receive` is process-wide across all TDLib client IDs. Ignore responses and
+            // unsolicited updates (including `updateAuthorizationState` from a previously logged-
+            // out client) that belong to a different client ID so they cannot poison this
+            // client's state.
+            return None;
+        }
         let extra_key = msg
             .get("@extra")
             .and_then(Value::as_str)
-            .filter(|_| client_matches)
             .map(str::to_owned);
 
         let msg_type = msg.get("@type").and_then(Value::as_str).unwrap_or("");
@@ -1226,13 +1285,9 @@ impl TdClient {
             None
         };
 
-        let send_update = if client_matches {
-            parse_send_update(&msg)
-        } else {
-            None
-        };
+        let send_update = parse_send_update(&msg);
 
-        let file_upload_update = if client_matches && msg_type == "updateFile" {
+        let file_upload_update = if msg_type == "updateFile" {
             let file_id = msg
                 .pointer("/file/id")
                 .and_then(Value::as_i64)
@@ -2170,5 +2225,61 @@ mod tests {
             .send_text_message(chat_id, "confirmed", true)
             .unwrap();
         assert_eq!(sent.id, 9_999_000_000_i64);
+    }
+
+    #[test]
+    fn foreign_client_auth_state_updates_do_not_poison_new_client() {
+        let mock = Arc::new(MockTdJson::new());
+        let client = test_client(&mock);
+        let foreign_id = client.client_id() + 99;
+
+        // Simulate stale shutdown events emitted by a previously logged-out TDLib client on the
+        // process-wide `td_receive` queue.
+        for state_type in [
+            "authorizationStateLoggingOut",
+            "authorizationStateClosing",
+            "authorizationStateClosed",
+        ] {
+            mock.push_update(json!({
+                "@type": "updateAuthorizationState",
+                "@client_id": foreign_id,
+                "authorization_state": { "@type": state_type }
+            }));
+        }
+
+        let updates = client.poll_updates(0.05).unwrap();
+        assert!(
+            updates.is_empty(),
+            "updates from another client_id must be ignored: {updates:?}"
+        );
+        assert_eq!(client.auth_state(), AuthState::WaitTdlibParameters);
+        assert!(client.drain_updates().is_empty());
+    }
+
+    #[test]
+    fn wait_until_closed_drains_shutdown_updates_until_closed() {
+        let mock = Arc::new(MockTdJson::new());
+        let client = test_client(&mock);
+
+        mock.push_response("logOut", json!({ "@type": "ok" }));
+        mock.push_update(json!({
+            "@type": "updateAuthorizationState",
+            "@client_id": client.client_id(),
+            "authorization_state": { "@type": "authorizationStateLoggingOut" }
+        }));
+        mock.push_update(json!({
+            "@type": "updateAuthorizationState",
+            "@client_id": client.client_id(),
+            "authorization_state": { "@type": "authorizationStateClosing" }
+        }));
+        mock.push_update(json!({
+            "@type": "updateAuthorizationState",
+            "@client_id": client.client_id(),
+            "authorization_state": { "@type": "authorizationStateClosed" }
+        }));
+
+        client.log_out().unwrap();
+        assert!(client.wait_until_closed(Duration::from_secs(1)));
+        assert_eq!(client.auth_state(), AuthState::Closed);
     }
 }

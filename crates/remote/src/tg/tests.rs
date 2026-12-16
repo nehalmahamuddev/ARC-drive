@@ -192,6 +192,10 @@ fn logout_checks_pending_uploads_and_wipes_account_directory() {
 
     // Forced logout calls TDLib logOut and wipes the entire account directory cleanly.
     mock.push_response("logOut", json!({ "@type": "ok" }));
+    mock.push_update(json!({
+        "@type": "updateAuthorizationState",
+        "authorization_state": { "@type": "authorizationStateClosed" }
+    }));
     let summary = drive.logout(true).unwrap();
     assert_eq!(summary.pending_uploads_discarded, 1);
     assert!(summary.tdlib_logged_out);
@@ -1177,6 +1181,10 @@ fn full_end_to_end_lifecycle_through_remotes_and_routing_fs() {
 
     drive_a.set_online(true);
     mock_a.push_response("logOut", json!({ "@type": "ok" }));
+    mock_a.push_update(json!({
+        "@type": "updateAuthorizationState",
+        "authorization_state": { "@type": "authorizationStateClosed" }
+    }));
     let logout = drive_a.logout(false).unwrap();
     assert!(logout.tdlib_logged_out);
     assert!(!acct_a.exists());

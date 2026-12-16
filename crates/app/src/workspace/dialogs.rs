@@ -511,7 +511,7 @@ impl Workspace {
                 TgSessionStatus::LibraryMissing { reason } => TgAuthState::LibraryMissing {
                     reason: Some(reason),
                 },
-                _ => TgAuthState::WaitPhoneNumber,
+                _ => TgAuthState::Loading,
             };
             self.open_tg_auth(next_state, None, window, cx);
         }

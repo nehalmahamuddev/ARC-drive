@@ -646,6 +646,48 @@ impl TgCoordinator {
         self.inner.lock().drive.as_ref().map(Arc::clone)
     }
 
+    fn is_dynamic_factory(&self) -> bool {
+        self.inner.lock().dynamic_factory
+    }
+
+    /// Closes any existing TDLib client instance and allocates a fresh [`TelegramDrive`] so
+    /// subsequent sign-in attempts (phone or QR) start cleanly from `WaitTdlibParameters`.
+    fn recreate_fresh_drive(self: &Arc<Self>) -> Result<Arc<TelegramDrive>, TgAuthError> {
+        let old_drive = {
+            let mut guard = self.inner.lock();
+            if !guard.dynamic_factory {
+                return guard.drive.as_ref().map(Arc::clone).ok_or_else(|| {
+                    TgAuthError::Backend("Telegram Drive backend is unavailable".to_owned())
+                });
+            }
+            guard.last_phone = None;
+            guard.drive.take()
+        };
+
+        if let Some(old) = old_drive {
+            let state = old.auth_state();
+            if !matches!(state, AuthState::Closed | AuthState::WaitTdlibParameters) {
+                if !matches!(state, AuthState::LoggingOut | AuthState::Closing) {
+                    let _ = old.client().close();
+                }
+                let _ = old.client().wait_until_closed(Duration::from_secs(3));
+            }
+            drop(old);
+        }
+
+        let fresh = TelegramDrive::from_dynamic(
+            &self.search_config,
+            TelegramDriveConfig::new(&self.account_dir),
+        )
+        .map_err(|err| TgAuthError::Backend(err.to_string()))?;
+        let fresh = Arc::new(fresh);
+        let mut guard = self.inner.lock();
+        guard.drive = Some(Arc::clone(&fresh));
+        guard.init_error = None;
+        drop(guard);
+        Ok(fresh)
+    }
+
     fn status(&self) -> TgSessionStatus {
         self.inner.lock().status.clone()
     }
@@ -1060,9 +1102,52 @@ impl LiveTgAuthBridge {
             return Ok(drive.auth_state());
         }
         if drive.auth_state() == AuthState::WaitTdlibParameters {
-            return drive.init_tdlib().map_err(map_remote_error);
+            return init_or_refresh_with_lock_retry(drive).map_err(map_remote_error);
         }
         Ok(drive.auth_state())
+    }
+
+    /// Ensures the active TDLib client is initialized and ready for a fresh login action (phone
+    /// number submission or QR code request), recreating a closed/stale client when running
+    /// dynamically and waiting briefly if TDLib is still transitioning past `WaitTdlibParameters`.
+    fn prepare_for_login(
+        &self,
+        for_qr: bool,
+    ) -> Result<(Arc<TelegramDrive>, AuthState), TgAuthError> {
+        let mut drive = self.require_drive()?;
+        let mut state = Self::ensure_initialized(&drive)?;
+
+        let needs_fresh_client = matches!(
+            state,
+            AuthState::LoggingOut | AuthState::Closing | AuthState::Closed
+        ) || (for_qr
+            && matches!(
+                state,
+                AuthState::WaitCode { .. } | AuthState::WaitPassword { .. }
+            ));
+
+        if needs_fresh_client && self.coordinator.is_dynamic_factory() {
+            drive = self.coordinator.recreate_fresh_drive()?;
+            state = init_or_refresh_with_lock_retry(&drive).map_err(map_remote_error)?;
+        }
+
+        // After `setTdlibParameters` succeeds, TDLib may briefly still report `WaitTdlibParameters`
+        // while opening its local database. Poll briefly so `requestQrCodeAuthentication` /
+        // `setAuthenticationPhoneNumber` is not sent prematurely.
+        if state == AuthState::WaitTdlibParameters && drive.is_online() {
+            for _ in 0..10 {
+                let polled = drive.poll_auth_state(0.2).map_err(map_remote_error)?;
+                if polled != AuthState::WaitTdlibParameters {
+                    state = polled;
+                    break;
+                }
+            }
+            if state == AuthState::WaitTdlibParameters {
+                state = drive.refresh_auth_state().map_err(map_remote_error)?;
+            }
+        }
+
+        Ok((drive, state))
     }
 
     fn map_auth_state(
@@ -1188,18 +1273,27 @@ impl TgAuthBridge for LiveTgAuthBridge {
     }
 
     fn submit_phone(&self, phone: &str) -> Result<TgAuthState, TgAuthError> {
-        let drive = self.require_drive()?;
+        let (drive, state) = self.prepare_for_login(false)?;
+        if state == AuthState::Ready {
+            return self.map_auth_state(&drive, state);
+        }
         self.coordinator.inner.lock().last_phone = Some(phone.to_owned());
-        let _ = Self::ensure_initialized(&drive)?;
         let state = drive.submit_phone_number(phone).map_err(map_remote_error)?;
         self.map_auth_state(&drive, state)
     }
 
     fn request_qr_code(&self) -> Result<TgAuthState, TgAuthError> {
-        let drive = self.require_drive()?;
-        let _ = Self::ensure_initialized(&drive)?;
-        let link = drive.request_qr_login().map_err(map_remote_error)?;
-        Ok(TgAuthState::WaitQrCode { link })
+        let (drive, state) = self.prepare_for_login(true)?;
+        match state {
+            AuthState::Ready => self.map_auth_state(&drive, state),
+            AuthState::WaitOtherDeviceConfirmation { link } if !link.is_empty() => {
+                Ok(TgAuthState::WaitQrCode { link })
+            }
+            _ => {
+                let link = drive.request_qr_login().map_err(map_remote_error)?;
+                Ok(TgAuthState::WaitQrCode { link })
+            }
+        }
     }
 
     fn poll_qr_status(&self) -> Result<TgAuthState, TgAuthError> {
@@ -1711,9 +1805,60 @@ mod tests {
 
         // Logout wipes local account data and detaches from Remotes.
         mock.push_response("logOut", json!({ "@type": "ok" }));
+        mock.push_update(json!({
+            "@type": "updateAuthorizationState",
+            "authorization_state": { "@type": "authorizationStateClosed" }
+        }));
         bridge.log_out_and_wipe().unwrap();
         assert!(remotes.telegram().is_none());
         assert!(!acct_dir.exists());
+    }
+
+    #[test]
+    fn request_qr_code_waits_for_tdlib_to_leave_wait_tdlib_parameters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let acct_dir = tmp.path().join("acct_qr_after_logout");
+        let mock = Arc::new(MockTdJson::new());
+        let drive = test_drive(&mock, &acct_dir);
+        let bridge = LiveTgAuthBridge::new(Arc::clone(&drive), None);
+
+        // Simulate `setTdlibParameters` succeeding while the initial `getAuthorizationState`
+        // briefly still reports `WaitTdlibParameters`, followed asynchronously by
+        // `updateAuthorizationState(WaitPhoneNumber)` before `requestQrCodeAuthentication`.
+        mock.set_handler(Arc::new(|req| {
+            let extra = req["@extra"].clone();
+            match req["@type"].as_str().unwrap_or("") {
+                "setTdlibParameters" => vec![json!({ "@type": "ok", "@extra": extra })],
+                "getAuthorizationState" => vec![
+                    json!({
+                        "@type": "authorizationStateWaitTdlibParameters",
+                        "@extra": extra
+                    }),
+                    json!({
+                        "@type": "updateAuthorizationState",
+                        "authorization_state": { "@type": "authorizationStateWaitPhoneNumber" }
+                    }),
+                ],
+                "requestQrCodeAuthentication" => vec![
+                    json!({ "@type": "ok", "@extra": extra }),
+                    json!({
+                        "@type": "updateAuthorizationState",
+                        "authorization_state": {
+                            "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                            "link": "tg://login?token=qr-after-logout"
+                        }
+                    }),
+                ],
+                _ => Vec::new(),
+            }
+        }));
+
+        assert_eq!(
+            bridge.request_qr_code().unwrap(),
+            TgAuthState::WaitQrCode {
+                link: "tg://login?token=qr-after-logout".to_owned(),
+            }
+        );
     }
 
     #[test]
