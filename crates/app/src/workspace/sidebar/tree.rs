@@ -61,12 +61,21 @@ impl From<Option<Icon>> for TreeIcon {
     }
 }
 
-/// Free space shown on a drive row: the text on the right and the used share for the bar.
+/// Space summary shown on a drive row: the text on the right, the usage bar fraction & color,
+/// and the hover tooltip.
 pub(super) struct DriveSpace {
-    free: String,
+    right: String,
     used: f32,
-    /// Free and total bytes, for the row's tooltip.
-    bytes: (u64, u64),
+    fill: gpui::Rgba,
+    tip: DriveSpaceTip,
+}
+
+#[derive(Clone)]
+pub(super) enum DriveSpaceTip {
+    /// Physical or network drive: `(free, total)` formatted via `t!("home.space", ...)`.
+    FreeOfTotal(u64, u64),
+    /// Pre-formatted cloud storage tooltip (used by ARC Drive).
+    Text(String),
 }
 /// Max subfolders listed per folder; past that a tree is not useful.
 const TREE_MAX_CHILDREN: usize = 500;
@@ -378,7 +387,7 @@ impl Sidebar {
             self.place_rename_box(path)
         };
         // A drive: what the number on the right is, as File Explorer's navigation pane tells.
-        let space_tip = space.as_ref().map(|s| s.bytes);
+        let space_tip = space.as_ref().map(|s| s.tip.clone());
         let indent = tree_indent() * depth as f32;
         let key = tree_key(favorite, depth, path);
         if !here
@@ -503,14 +512,18 @@ impl Sidebar {
                         });
                     }),
                 )
-                .when_some(space_tip, |d, (free, total)| {
+                .when_some(space_tip, |d, tip| {
                     d.tooltip(move |_, cx| {
-                        let text = t!(
-                            "home.space",
-                            free = arke_core::format::format_size(free),
-                            total = arke_core::format::format_size(total)
-                        );
-                        cx.new(|_| Tooltip(text.into_owned().into())).into()
+                        let text = match &tip {
+                            DriveSpaceTip::FreeOfTotal(free, total) => t!(
+                                "home.space",
+                                free = arke_core::format::format_size(*free),
+                                total = arke_core::format::format_size(*total)
+                            )
+                            .into_owned(),
+                            DriveSpaceTip::Text(text) => text.clone(),
+                        };
+                        cx.new(|_| Tooltip(text.into())).into()
                     })
                 });
         // Only made while the keyboard is in the sidebar or a screen reader is attached.
@@ -912,29 +925,36 @@ impl Sidebar {
         out: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
-        let tg_entries: [(&str, String, Icon); 3] = [
+        let root_space = crate::tg_bridge::TgRuntime::has_session_or_cache(cx).then(|| {
+            let stats = self.arc_stats.unwrap_or_default();
+            arc_drive_space(stats)
+        });
+        let tg_entries: [(&str, String, Icon, Option<DriveSpace>); 3] = [
             (
                 crate::tg_bridge::TG_DRIVE_ROOT,
                 t!("tg_drive.name").into_owned(),
                 Icon::Cloud,
+                root_space,
             ),
             (
                 crate::tg_bridge::TG_INBOX_PATH,
                 t!("tg_drive.inbox").into_owned(),
                 Icon::Folder,
+                None,
             ),
             (
                 crate::tg_bridge::TG_TRASH_PATH,
                 t!("tg_drive.trash").into_owned(),
                 Icon::Trash,
+                None,
             ),
         ];
-        for (raw, label, icon) in tg_entries {
+        for (raw, label, icon, space) in tg_entries {
             let tg_path = PathBuf::from(raw);
             self.render_tree(
                 &tg_path,
                 label,
-                None,
+                space,
                 TreeIcon::Place(icon),
                 0,
                 None,
@@ -964,11 +984,12 @@ impl Sidebar {
         };
         // Drives get free space on the right and a thin usage bar under the label.
         let space = space.filter(|&(_, total)| total > 0).map(|(free, total)| {
-            let used = 1. - free as f32 / total as f32;
+            let used = (1. - free as f32 / total as f32).clamp(0., 1.);
             DriveSpace {
-                free: arke_core::format::format_size(free),
-                used: used.clamp(0., 1.),
-                bytes: (free, total),
+                right: arke_core::format::format_size(free),
+                used,
+                fill: theme::usage_fill(used),
+                tip: DriveSpaceTip::FreeOfTotal(free, total),
             }
         });
         let label = crate::place_names::place_label(
@@ -1524,7 +1545,7 @@ fn tree_label(label: String, space: Option<DriveSpace>) -> impl IntoElement {
                 .flex_none()
                 .text_size(theme::fs_12())
                 .text_color(theme::text_subtle())
-                .child(space.free),
+                .child(space.right),
         )
         .child(
             div()
@@ -1542,9 +1563,48 @@ fn tree_label(label: String, space: Option<DriveSpace>) -> impl IntoElement {
                         .h_full()
                         .w(relative(space.used))
                         .rounded(theme::R_FULL)
-                        .bg(theme::usage_fill(space.used)),
+                        .bg(space.fill),
                 ),
         )
+}
+
+/// Builds the [`DriveSpace`] bar and tooltip for the primary `ARC Drive` (`tg://drive`) row,
+/// matching `This PC` drives visually while scaling smoothly across unlimited cloud storage.
+fn arc_drive_space(stats: arke_remote::ArcDriveStorageStats) -> DriveSpace {
+    let used_bytes = stats.drive_bytes;
+    let right = arke_core::format::format_size(used_bytes);
+    let tip = if stats.trash_bytes > 0 {
+        format!(
+            "{} used ({} files) · {} in Trash · Unlimited",
+            right,
+            stats.drive_files,
+            arke_core::format::format_size(stats.trash_bytes),
+        )
+    } else if stats.drive_files == 1 {
+        format!("{right} used · 1 file · Unlimited")
+    } else {
+        format!("{right} used · {} files · Unlimited", stats.drive_files)
+    };
+    DriveSpace {
+        right,
+        used: arc_drive_usage_bar(used_bytes),
+        fill: theme::signal(),
+        tip: DriveSpaceTip::Text(tip),
+    }
+}
+
+/// Maps `bytes` stored in ARC Drive onto a smooth logarithmic bar fraction (`0.0` when empty,
+/// `0.06..=0.90` across `1 MiB..=1 TiB`) so unlimited cloud storage shows meaningful visual
+/// progress without ever appearing 100% full.
+fn arc_drive_usage_bar(bytes: u64) -> f32 {
+    if bytes == 0 {
+        return 0.0;
+    }
+    const MIN_LOG2: f64 = 20.0; // 1 MiB
+    const MAX_LOG2: f64 = 40.0; // 1 TiB
+    let log2 = (bytes as f64).log2();
+    let t = ((log2 - MIN_LOG2) / (MAX_LOG2 - MIN_LOG2)).clamp(0.0, 1.0) as f32;
+    0.06 + t * 0.84
 }
 
 /// How the current folder's row looks in the tree: the neutral selection.
@@ -1723,5 +1783,18 @@ mod tests {
             );
         }
         assert_eq!(parse_tree_key("sidebar-home"), None);
+    }
+
+    #[test]
+    fn arc_drive_usage_bar_scales_monotonically_without_hitting_full() {
+        assert_eq!(arc_drive_usage_bar(0), 0.0);
+        let one_kb = arc_drive_usage_bar(1024);
+        let hundred_mb = arc_drive_usage_bar(100 * 1024 * 1024);
+        let ten_gb = arc_drive_usage_bar(10 * 1024 * 1024 * 1024);
+        let two_tb = arc_drive_usage_bar(2 * 1024 * 1024 * 1024 * 1024);
+        assert!(one_kb > 0.0 && one_kb < hundred_mb);
+        assert!(hundred_mb < ten_gb);
+        assert!(ten_gb < two_tb);
+        assert!(two_tb <= 0.901);
     }
 }

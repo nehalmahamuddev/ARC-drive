@@ -623,6 +623,7 @@ impl Workspace {
             this.sync_look(window, cx);
             this.recycle_refresh(cx);
             this.home_refresh(cx);
+            this.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
             // A folder pinned to Quick Access in File Explorer shows up in the favorites (#45).
             let places = this.active_view().read(cx).places.to_vec();
             crate::quick_access::refresh(&this.services.shell, places, cx);

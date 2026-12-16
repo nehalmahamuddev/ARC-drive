@@ -329,6 +329,7 @@ impl Workspace {
             TgAuthEvent::Authenticated { .. } => {
                 TgRuntime::wake_worker(cx);
                 self.reload_all_places(cx);
+                self.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
                 let (view, path) = match slot.after {
                     Some((view, path)) => (view, path),
                     None => (self.active_view().clone(), PathBuf::from(TG_DRIVE_ROOT)),
@@ -336,6 +337,7 @@ impl Workspace {
                 view.update(cx, |v, cx| v.navigate(path, arke_core::NavKind::New, cx));
             }
             TgAuthEvent::ContinueOffline => {
+                self.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
                 let (view, path) = match slot.after {
                     Some((view, path)) => (view, path),
                     None => (self.active_view().clone(), PathBuf::from(TG_DRIVE_ROOT)),
@@ -360,6 +362,7 @@ impl Workspace {
         self.focus_active(window, cx);
         if *event == TgLogoutEvent::LoggedOut {
             self.reload_all_places(cx);
+            self.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
             let local_drives = SettingsStore::global(cx)
                 .read(cx)
                 .settings

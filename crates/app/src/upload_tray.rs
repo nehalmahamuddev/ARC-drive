@@ -21,7 +21,7 @@ use arke_remote::tg::QueueStepOutcome;
 use arke_remote::tg_store::{CollisionPolicy, EnqueueUpload};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Global, MouseButton, SharedString, Task, div, prelude::*,
-    px, relative, rgb, svg,
+    px, relative, svg,
 };
 
 use crate::a11y::A11yExt as _;
@@ -811,7 +811,7 @@ fn done_badge() -> AnyElement {
             svg()
                 .path(Icon::Check.path())
                 .size(theme::scaled_px(12.))
-                .text_color(theme::bg()),
+                .text_color(theme::on_signal()),
         )
         .into_any_element()
 }

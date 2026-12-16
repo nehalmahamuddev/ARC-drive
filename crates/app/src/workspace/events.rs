@@ -160,7 +160,7 @@ impl Workspace {
     }
 
     /// A remote folder changed (servers send no change notifications): every pane showing it
-    /// relists.
+    /// relists, and ARC Drive's storage bar refreshes when a `tg://` path changed.
     pub(crate) fn reload_remote(&self, path: &Path, cx: &mut Context<Self>) {
         let views: Vec<_> = self
             .tabs
@@ -169,6 +169,10 @@ impl Workspace {
             .collect();
         for view in views {
             view.update(cx, |v, cx| v.reload_if_showing(path, cx));
+        }
+        if arke_core::remote::RemoteUrl::from_path(path).is_some_and(|u| u.scheme.is_telegram()) {
+            self.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
+            self.home_refresh(cx);
         }
     }
 
@@ -253,14 +257,21 @@ impl Workspace {
                 path,
                 stepped,
                 kind,
-            } => self.on_navigated(
-                source,
-                (tab_ix, pane_ix),
-                path,
-                (*stepped, *kind),
-                window,
-                cx,
-            ),
+            } => {
+                if arke_core::remote::RemoteUrl::from_path(path)
+                    .is_some_and(|u| u.scheme.is_telegram())
+                {
+                    self.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
+                }
+                self.on_navigated(
+                    source,
+                    (tab_ix, pane_ix),
+                    path,
+                    (*stepped, *kind),
+                    window,
+                    cx,
+                );
+            }
             ExplorerEvent::ToggleSync => self.toggle_sync(tab_ix, cx),
             ExplorerEvent::RenamePlace(path) => self.rename_shown_place(path, window, cx),
             ExplorerEvent::FolderMenu { path, position } => {
@@ -276,7 +287,14 @@ impl Workspace {
                 self.tree_folders_changed(paths, &[], cx);
                 self.relist_gone_folders(paths, cx);
             }
-            ExplorerEvent::FolderRescanned(dir) => self.tree_folder_rescanned(dir, cx),
+            ExplorerEvent::FolderRescanned(dir) => {
+                if arke_core::remote::RemoteUrl::from_path(dir)
+                    .is_some_and(|u| u.scheme.is_telegram())
+                {
+                    self.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
+                }
+                self.tree_folder_rescanned(dir, cx);
+            }
             ExplorerEvent::WindowMenu(position) => self.open_window_menu(*position, window, cx),
             ExplorerEvent::LayoutMenu {
                 item,

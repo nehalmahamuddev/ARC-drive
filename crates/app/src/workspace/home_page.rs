@@ -583,6 +583,9 @@ impl Workspace {
 
     /// Reloads on window activation; recent files may have changed.
     pub(super) fn home_refresh(&self, cx: &mut App) {
+        if self.pages.homes.is_empty() {
+            return;
+        }
         let arc_stats = self
             .services
             .remotes

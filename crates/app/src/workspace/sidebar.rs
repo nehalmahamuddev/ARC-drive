@@ -495,12 +495,17 @@ pub(crate) struct Sidebar {
     pub(super) sections_flip: std::rc::Rc<crate::motion::Flip<(crate::layout::Item, usize)>>,
     /// Whether [`Self::sections_flip`] notes where the rows are (the editor is open).
     pub(super) sections_flip_on: std::cell::Cell<bool>,
+    /// Cached ARC Drive storage stats read on a background thread so drawing the sidebar never
+    /// queries SQLite on the UI thread.
+    pub(super) arc_stats: Option<arke_remote::ArcDriveStorageStats>,
+    arc_stats_loading: std::cell::Cell<bool>,
+    arc_stats_dirty: std::cell::Cell<bool>,
 }
 
 impl Sidebar {
     pub(super) fn new(workspace: gpui::WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        Self {
+        let mut this = Self {
             workspace,
             props: SidebarProps::default(),
             view_watch: None,
@@ -556,7 +561,53 @@ impl Sidebar {
             tabs_glide: crate::motion::Glide::default(),
             sections_flip: std::rc::Rc::default(),
             sections_flip_on: std::cell::Cell::new(false),
+            arc_stats: None,
+            arc_stats_loading: std::cell::Cell::new(false),
+            arc_stats_dirty: std::cell::Cell::new(false),
+        };
+        this.refresh_arc_stats(cx);
+        this
+    }
+
+    /// Asynchronously reloads ARC Drive storage statistics off the UI thread, coalescing rapid
+    /// bursts during multi-file uploads.
+    pub(crate) fn refresh_arc_stats(&mut self, cx: &mut Context<Self>) {
+        if !crate::tg_bridge::TgRuntime::has_session_or_cache(cx) {
+            self.arc_stats_loading.set(false);
+            self.arc_stats_dirty.set(false);
+            if self.arc_stats.take().is_some() {
+                cx.notify();
+            }
+            return;
         }
+        if self.arc_stats_loading.replace(true) {
+            self.arc_stats_dirty.set(true);
+            return;
+        }
+        let Some(drive) = crate::tg_bridge::TgRuntime::drive(cx) else {
+            self.arc_stats_loading.set(false);
+            self.arc_stats_dirty.set(false);
+            return;
+        };
+        let (tx, rx) = flume::bounded(1);
+        crate::explorer::spawn_thread("sidebar-arc-stats", move || {
+            let stats = drive.storage_stats().ok();
+            let _ = tx.send(stats);
+        });
+        cx.spawn(async move |this, cx| {
+            let next = rx.recv_async().await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                this.arc_stats_loading.set(false);
+                if this.arc_stats != next {
+                    this.arc_stats = next;
+                    cx.notify();
+                }
+                if this.arc_stats_dirty.replace(false) {
+                    this.refresh_arc_stats(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The input of the rename in progress, if it is for `path`.
