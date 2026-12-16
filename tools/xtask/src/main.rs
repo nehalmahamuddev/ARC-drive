@@ -1487,11 +1487,16 @@ fn cmd_publish(args: &[String]) -> Result<()> {
     };
     // The notes written with the build, so a prebuilt dist/ publishes what it was built with.
     let notes_path = root().join("dist").join(format!("arke-{version}.md"));
-    let notes = std::fs::read_to_string(&notes_path).unwrap_or_else(|_| {
+    let mut notes = std::fs::read_to_string(&notes_path).unwrap_or_else(|_| {
         let notes = release_notes(&channel, &version);
         let _ = std::fs::write(&notes_path, &notes);
         notes
     });
+    if notes.trim().is_empty() {
+        // GitHub rejects 0-byte release assets (`size must be greater than or equal to 1`).
+        notes = format!("Release v{version}\n");
+        let _ = std::fs::write(&notes_path, &notes);
+    }
     // The README's `latest/download` links: the same files under names without the version. Only
     // a stable release is "latest". Arke itself takes the files with the version in their name;
     // these get a checksum and a signature too, so a download through the links can be verified.
