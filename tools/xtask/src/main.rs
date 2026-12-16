@@ -1275,7 +1275,7 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
         packaged.push(exe.clone());
         // Its symbols, from the same link: only these match this exe's offsets.
         let pdb = dist.join(pdb_name(&version, arch));
-        let built_pdb = built.with_extension("pdb");
+        let built_pdb = built.with_file_name("arc_drive.pdb");
         std::fs::copy(&built_pdb, &pdb)
             .with_context(|| format!("copying {} to {}", built_pdb.display(), pdb.display()))?;
         match iscc() {
