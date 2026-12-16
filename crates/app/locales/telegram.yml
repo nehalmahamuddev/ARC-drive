@@ -418,6 +418,19 @@ tg_auth.browse_offline_btn:
   ko: "오프라인 탐색"
   th: "เรียกดูแบบออฟไลน์"
 
+tg_auth.reset_sign_in:
+  en: "Reset session & sign in again"
+  zh-TW: "重設工作階段並重新登入"
+  zh-CN: "重置会话并重新登录"
+  de: "Sitzung zurücksetzen & erneut anmelden"
+  es: "Restablecer sesión e iniciar sesión de nuevo"
+  pt-BR: "Redefinir sessão e entrar novamente"
+  ja: "セッションをリセットして再サインイン"
+  ru: "Сбросить сессию и войти снова"
+  fr: "Réinitialiser la session et se reconnecter"
+  ko: "세션 재설정 후 다시 로그인"
+  th: "รีเซ็ตเซสชันและลงชื่อเข้าใช้อีกครั้ง"
+
 tg_auth.back_to_phone:
   en: "Change phone number"
   zh-TW: "變更手機號碼"

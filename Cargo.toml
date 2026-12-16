@@ -22,7 +22,7 @@ exclude = ["third_party"]
 [workspace.package]
 # Arke's version. Only the crates that use it take it (`arke-app` and `arke-indexd`): a crate with a
 # version is rebuilt, with everything that depends on it, each time the version changes.
-version = "0.13.4"
+version = "0.13.5"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"

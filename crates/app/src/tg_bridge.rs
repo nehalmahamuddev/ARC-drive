@@ -363,6 +363,38 @@ fn is_invalid_input_error(message: &str) -> bool {
         || upper.contains("PASSWORD_HASH_INVALID")
 }
 
+fn is_tdlib_lock_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("can't lock file") || lower.contains("td.binlog")
+}
+
+/// Initializes TDLib (or refreshes auth state), retrying briefly when `td.binlog` is transiently
+/// locked by an exiting prior instance (e.g. immediately after an auto-update restart).
+fn init_or_refresh_with_lock_retry(drive: &TelegramDrive) -> arke_remote::RemoteResult<AuthState> {
+    const MAX_LOCK_ATTEMPTS: usize = 6;
+    const LOCK_RETRY_DELAY: Duration = Duration::from_millis(350);
+
+    for attempt in 0..MAX_LOCK_ATTEMPTS {
+        let res = if drive.auth_state() == AuthState::WaitTdlibParameters {
+            drive.init_tdlib()
+        } else {
+            drive.refresh_auth_state()
+        };
+        match res {
+            Err(err) if attempt + 1 < MAX_LOCK_ATTEMPTS && is_tdlib_lock_error(&err.to_string()) => {
+                log::info!(
+                    "ARC Drive: TDLib database locked (attempt {}/{}), retrying shortly",
+                    attempt + 1,
+                    MAX_LOCK_ATTEMPTS
+                );
+                std::thread::sleep(LOCK_RETRY_DELAY);
+            }
+            other => return other,
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
 fn sha256_hex_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
@@ -754,11 +786,7 @@ impl TgCoordinator {
         };
 
         let had_marker = has_session_marker(&self.account_dir);
-        let init_result = if drive.auth_state() == AuthState::WaitTdlibParameters {
-            drive.init_tdlib()
-        } else {
-            drive.refresh_auth_state()
-        };
+        let init_result = init_or_refresh_with_lock_retry(&drive);
 
         match init_result {
             Ok(AuthState::Ready) => {
@@ -1101,25 +1129,47 @@ impl LiveTgAuthBridge {
                 });
             }
         };
-        if !drive.is_online() {
+        // Explicit Retry / Refresh from the UI must clear any prior offline fallback flag so
+        // TDLib actually attempts to connect again instead of short-circuiting.
+        if self.coordinator.status_tx.is_some() {
+            drive.set_online(true);
+        } else if !drive.is_online() {
             return Ok(TgAuthState::Offline { reason: None });
         }
-        let state = if drive.auth_state() == AuthState::WaitTdlibParameters {
-            drive.init_tdlib()
-        } else {
-            drive.refresh_auth_state()
-        };
+        let state = init_or_refresh_with_lock_retry(&drive);
         match state {
             Ok(state) => self.map_auth_state(&drive, state),
             Err(RemoteError::Unreachable(reason) | RemoteError::NoSuchHost(reason)) => {
+                let status = self.coordinator.enter_offline_state(Some(reason.clone()), &drive);
+                if matches!(status, TgSessionStatus::Offline { .. }) {
+                    Ok(TgAuthState::Offline {
+                        reason: Some(reason),
+                    })
+                } else {
+                    Ok(TgAuthState::Offline { reason: None })
+                }
+            }
+            Err(err @ (RemoteError::Timeout | RemoteError::Lost)) => {
+                let reason = err.to_string();
+                let _ = self
+                    .coordinator
+                    .enter_offline_state(Some(reason.clone()), &drive);
                 Ok(TgAuthState::Offline {
                     reason: Some(reason),
                 })
             }
-            Err(err @ (RemoteError::Timeout | RemoteError::Lost)) => Ok(TgAuthState::Offline {
-                reason: Some(err.to_string()),
-            }),
-            Err(err) => Err(map_remote_error(err)),
+            Err(err) => {
+                let reason = err.to_string();
+                if is_tdlib_lock_error(&reason) {
+                    let _ = self
+                        .coordinator
+                        .enter_offline_state(Some(reason.clone()), &drive);
+                    return Ok(TgAuthState::Offline {
+                        reason: Some(reason),
+                    });
+                }
+                Err(map_remote_error(err))
+            }
         }
     }
 }
@@ -1803,6 +1853,73 @@ mod tests {
             "expected managed tdlib dir in search config: {:?}",
             cfg.extra_search_dirs
         );
+    }
+
+    #[test]
+    fn retry_after_startup_offline_re_enables_online_and_connects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let acct_dir = tmp.path().join("acct_retry_online");
+        let mock = Arc::new(MockTdJson::new());
+        let drive = test_drive(&mock, &acct_dir);
+        let remotes = crate::remote_shell::test_remotes();
+        let (tx, _rx) = flume::unbounded();
+
+        let coord = Arc::new(TgCoordinator {
+            remotes: Some(Arc::clone(&remotes)),
+            account_dir: acct_dir.clone(),
+            search_config: TdLibSearchConfig::default(),
+            status_tx: Some(tx),
+            provision_lock: Mutex::new(()),
+            inner: Mutex::new(CoordinatorInner {
+                drive: Some(Arc::clone(&drive)),
+                worker: None,
+                status: TgSessionStatus::Checking,
+                init_error: None,
+                last_phone: None,
+                dynamic_factory: false,
+            }),
+        });
+
+        // Simulate verified cache + startup failure (e.g. transient lock or timeout) that put
+        // `drive` into offline cache mode (`drive.set_online(false)`).
+        std::fs::create_dir_all(&acct_dir).unwrap();
+        std::fs::write(acct_dir.join("metadata.db"), b"cached").unwrap();
+        write_session_marker(&acct_dir, "@alice");
+        let offline = coord.enter_offline_state(Some("Can't lock td.binlog".into()), &drive);
+        assert!(matches!(
+            offline,
+            TgSessionStatus::Offline {
+                has_cached_session: true,
+                ..
+            }
+        ));
+        assert!(!drive.is_online());
+
+        // Clicking Retry via LiveTgAuthBridge::auth_state() must re-enable online mode and
+        // complete TDLib initialization instead of short-circuiting on `!drive.is_online()`.
+        mock.push_response("setTdlibParameters", json!({ "@type": "ok" }));
+        mock.push_response(
+            "getAuthorizationState",
+            json!({ "@type": "authorizationStateReady" }),
+        );
+        mock.push_response("getMe", user_json(9, "Alice", "alice_retry", false));
+
+        let bridge = LiveTgAuthBridge::from_coordinator(Arc::clone(&coord));
+        let state = bridge.auth_state().unwrap();
+        assert_eq!(
+            state,
+            TgAuthState::Ready {
+                account_label: "@alice_retry".to_owned(),
+            }
+        );
+        assert!(drive.is_online());
+        assert_eq!(
+            coord.status(),
+            TgSessionStatus::Connected {
+                account_label: "@alice_retry".to_owned(),
+            }
+        );
+        coord.shutdown();
     }
 
     fn doc_message_json(id: i64, chat_id: i64, file_name: &str, size: u64) -> Value {

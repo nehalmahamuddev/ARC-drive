@@ -438,6 +438,19 @@ impl TgAuthView {
         self.run_bridge(cx, "tg-auth-setup-engine", TgAuthBridge::setup_library);
     }
 
+    /// Wipes the local Telegram session/cache and opens a fresh phone/QR sign-in form.
+    pub fn reset_and_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.qr_poll_task = None;
+        self.clear_password(cx);
+        self.run_bridge(cx, "tg-auth-reset", |bridge| {
+            bridge.log_out_and_wipe()?;
+            Ok(TgAuthState::WaitPhoneNumber)
+        });
+    }
+
     /// Requests a fresh QR login URI from the backend.
     pub fn request_qr(&mut self, cx: &mut Context<Self>) {
         self.qr_poll_task = None;
@@ -736,38 +749,56 @@ impl TgAuthView {
             .into_any_element()
     }
 
-    fn render_offline_body(reason: Option<&str>) -> AnyElement {
+    fn render_offline_body(reason: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .p(theme::s_12())
-            .rounded(theme::r_8())
-            .bg(theme::wash())
-            .border_1()
-            .border_color(theme::line())
             .flex()
             .flex_col()
-            .gap(theme::s_6())
+            .gap(theme::s_8())
             .child(
                 div()
+                    .p(theme::s_12())
+                    .rounded(theme::r_8())
+                    .bg(theme::wash())
+                    .border_1()
+                    .border_color(theme::line())
                     .flex()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .font_weight(theme::FW_STRONG)
+                    .flex_col()
+                    .gap(theme::s_6())
                     .child(
-                        svg()
-                            .path(Icon::Info.path())
-                            .size(theme::icon())
-                            .text_color(theme::text_muted()),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s_8())
+                            .font_weight(theme::FW_STRONG)
+                            .child(
+                                svg()
+                                    .path(Icon::Info.path())
+                                    .size(theme::icon())
+                                    .text_color(theme::text_muted()),
+                            )
+                            .child(t!("tg_auth.offline_title").into_owned()),
                     )
-                    .child(t!("tg_auth.offline_title").into_owned()),
+                    .child(
+                        div()
+                            .text_size(theme::fs_12())
+                            .text_color(theme::text_muted())
+                            .child(
+                                reason.map_or_else(
+                                    || t!("tg_auth.offline_desc").into_owned(),
+                                    str::to_owned,
+                                ),
+                            ),
+                    ),
             )
             .child(
-                div()
-                    .text_size(theme::fs_12())
-                    .text_color(theme::text_muted())
-                    .child(
-                        reason
-                            .map_or_else(|| t!("tg_auth.offline_desc").into_owned(), str::to_owned),
-                    ),
+                Link::new(
+                    "tg-auth-reset-session",
+                    t!("tg_auth.reset_sign_in").into_owned(),
+                )
+                .key_stop()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.reset_and_sign_in(cx);
+                })),
             )
             .into_any_element()
     }
@@ -807,7 +838,7 @@ impl TgAuthView {
             TgAuthState::LibraryMissing { reason } => {
                 Self::render_engine_missing_body(reason.as_deref())
             }
-            TgAuthState::Offline { reason } => Self::render_offline_body(reason.as_deref()),
+            TgAuthState::Offline { reason } => Self::render_offline_body(reason.as_deref(), cx),
             TgAuthState::WaitPhoneNumber => div()
                 .flex()
                 .flex_col()

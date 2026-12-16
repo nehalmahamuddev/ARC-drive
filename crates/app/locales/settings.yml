@@ -1073,17 +1073,17 @@ report.saved:
   ko: "저장했습니다: %{path}"
   th: "บันทึกแล้ว: %{path}"
 report.file_stem:
-  en: Arke problem report
-  zh-TW: Arke 問題回報
-  zh-CN: Arke 问题反馈
-  de: Arke-Problembericht
-  es: Informe de problema de Arke
-  pt-BR: Relatório de problema do Arke
-  ja: Arke 問題レポート
-  ru: "Отчет о проблеме Arke"
-  fr: "Rapport de problème Arke"
-  ko: "Arke 문제 보고서"
-  th: "รายงานปัญหา Arke"
+  en: ARC Drive problem report
+  zh-TW: ARC Drive 問題回報
+  zh-CN: ARC Drive 问题反馈
+  de: ARC Drive-Problembericht
+  es: Informe de problema de ARC Drive
+  pt-BR: Relatório de problema do ARC Drive
+  ja: ARC Drive 問題レポート
+  ru: "Отчет о проблеме ARC Drive"
+  fr: "Rapport de problème ARC Drive"
+  ko: "ARC Drive 문제 보고서"
+  th: "รายงานปัญหา ARC Drive"
 report.environment:
   en: Environment
   zh-TW: 環境
@@ -3332,17 +3332,17 @@ settings.version_line:
   ko: "버전 %{version}"
   th: "เวอร์ชัน %{version}"
 settings.about_legal:
-  en: "Arke is free software under the AGPL-3.0 and comes with no warranty."
-  zh-TW: "Arke 是採用 AGPL-3.0 授權的自由軟體，不提供任何擔保。"
-  zh-CN: "Arke 是采用 AGPL-3.0 许可证的自由软件，不提供任何担保。"
-  de: Arke ist freie Software unter der AGPL-3.0 und wird ohne Gewährleistung bereitgestellt.
-  es: Arke es software libre bajo la AGPL-3.0 y se ofrece sin garantía.
-  pt-BR: O Arke é software livre sob a AGPL-3.0 e não oferece nenhuma garantia.
-  ja: Arke は AGPL-3.0 に基づくフリーソフトウェアで、無保証です。
-  ru: "Arke — свободное программное обеспечение по лицензии AGPL-3.0, поставляется без гарантий."
-  fr: "Arke est un logiciel libre sous licence AGPL-3.0 et est fourni sans aucune garantie."
-  ko: "Arke는 AGPL-3.0에 따른 자유 소프트웨어이며 어떠한 보증도 제공하지 않습니다."
-  th: "Arke เป็นซอฟต์แวร์เสรีภายใต้ AGPL-3.0 และไม่มีการรับประกันใด ๆ"
+  en: "ARC Drive is free software under the AGPL-3.0 and comes with no warranty."
+  zh-TW: "ARC Drive 是採用 AGPL-3.0 授權的自由軟體，不提供任何擔保。"
+  zh-CN: "ARC Drive 是采用 AGPL-3.0 许可证的自由软件，不提供任何担保。"
+  de: ARC Drive ist freie Software unter der AGPL-3.0 und wird ohne Gewährleistung bereitgestellt.
+  es: ARC Drive es software libre bajo la AGPL-3.0 y se ofrece sin garantía.
+  pt-BR: O ARC Drive é software livre sob a AGPL-3.0 e não oferece nenhuma garantia.
+  ja: ARC Drive は AGPL-3.0 に基づくフリーソフトウェアで、無保証です。
+  ru: "ARC Drive — свободное программное обеспечение по лицензии AGPL-3.0, поставляется без гарантий."
+  fr: "ARC Drive est un logiciel libre sous licence AGPL-3.0 et est fourni sans aucune garantie."
+  ko: "ARC Drive는 AGPL-3.0에 따른 자유 소프트웨어이며 어떠한 보증도 제공하지 않습니다."
+  th: "ARC Drive เป็นซอฟต์แวร์เสรีภายใต้ AGPL-3.0 และไม่มีการรับประกันใด ๆ"
 settings.source_code:
   en: "Source code"
   zh-TW: "原始碼"
@@ -3368,17 +3368,17 @@ settings.licenses:
   ko: "라이선스"
   th: "สัญญาอนุญาต"
 settings.star_on_github:
-  en: "Star Arke on GitHub"
-  zh-TW: "到 GitHub 幫 Arke 點星"
-  zh-CN: "到 GitHub 给 Arke 点星"
-  de: Arke auf GitHub einen Stern geben
-  es: Dar una estrella a Arke en GitHub
-  pt-BR: Dar uma estrela ao Arke no GitHub
-  ja: GitHub で Arke にスターを付ける
-  ru: "Поставить звезду Arke на GitHub"
-  fr: "Mettre une étoile à Arke sur GitHub"
-  ko: "GitHub에서 Arke에 별 달기"
-  th: "ติดดาว Arke บน GitHub"
+  en: "Star ARC Drive on GitHub"
+  zh-TW: "到 GitHub 幫 ARC Drive 點星"
+  zh-CN: "到 GitHub 给 ARC Drive 点星"
+  de: ARC Drive auf GitHub einen Stern geben
+  es: Dar una estrella a ARC Drive en GitHub
+  pt-BR: Dar uma estrela ao ARC Drive no GitHub
+  ja: GitHub で ARC Drive にスターを付ける
+  ru: "Поставить звезду ARC Drive на GitHub"
+  fr: "Mettre une étoile à ARC Drive sur GitHub"
+  ko: "GitHub에서 ARC Drive에 별 달기"
+  th: "ติดดาว ARC Drive บน GitHub"
 settings.settings_file:
   en: Settings file
   zh-TW: 設定檔

@@ -165,7 +165,12 @@ pub(crate) const ARCH_SUFFIX: &str = if cfg!(target_arch = "aarch64") {
 /// Whether `name` is the release asset for `version` that ends in `suffix` (what follows
 /// `arke-<version>`: `.exe`, `-arm64-setup.exe`, `-linux-x86_64.tar.gz`, see [`asset_suffix`]).
 fn is_exe_for(name: &str, version: &str, suffix: &str) -> bool {
-    name.eq_ignore_ascii_case(&format!("arc-drive-{version}{suffix}"))
+    let prefix = if suffix.ends_with(TARBALL_EXTENSION) {
+        "arke"
+    } else {
+        "arc-drive"
+    };
+    name.eq_ignore_ascii_case(&format!("{prefix}-{version}{suffix}"))
 }
 
 /// The end of a Linux release tarball's name; the program in it is [`TARBALL_PROGRAM`].
@@ -309,13 +314,11 @@ fn with_signed_notes(mut release: Release, repo: &str) -> Release {
         "https://github.com/{repo}/releases/download/v{}/{asset}",
         release.version
     );
-    release.notes = match signed_text(&url, &asset, &release.version) {
-        Ok(notes) => notes,
-        Err(err) => {
-            log::info!("update notes not shown: {err}");
-            String::new()
-        }
-    };
+    if let Ok(notes) = signed_text(&url, &asset, &release.version) {
+        release.notes = notes;
+    } else {
+        log::info!("update notes not signed; keeping feed summary");
+    }
     release
 }
 
@@ -391,7 +394,11 @@ fn pick_from_feed_for(
             continue;
         }
         let number = tag.strip_prefix('v').unwrap_or(tag);
-        let exe_name = format!("arke-{number}{suffix}");
+        let exe_name = if suffix.ends_with(TARBALL_EXTENSION) {
+            format!("arke-{number}{suffix}")
+        } else {
+            format!("arc-drive-{number}{suffix}")
+        };
         let exe_url = format!("https://github.com/{repo}/releases/download/{tag}/{exe_name}");
         let content = entry
             .split_once("<content type=\"html\">")
@@ -527,7 +534,7 @@ pub(crate) fn download_to(
     // Through the route first; a route that hands out something else (a mirror's error page
     // with status 200) gets one more try straight from GitHub.
     let mut direct = false;
-    let (bytes, signature) = loop {
+    let (bytes, signature, verified_sha) = loop {
         {
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
@@ -548,29 +555,65 @@ pub(crate) fn download_to(
                 })?;
             }
         }
-        // Nothing is installed without Arke's signature for this very file and version.
-        let signature = if direct {
-            signature_direct(&release.sig_url)?
-        } else {
-            signature_at(&release.sig_url)?
-        };
         let bytes = std::fs::read(&part)?;
-        match crate::update_sig::verify(&bytes, &signature, &release.exe_name, &release.version) {
-            Ok(()) => break (bytes, signature),
-            Err(err) => {
-                log::warn!("{}: {err}", release.exe_name);
-                let _ = std::fs::remove_file(&part);
-                match crate::update_route::last() {
-                    Some(crate::update_route::Used::Route(host)) if !direct => {
-                        crate::update_route::fell_back(&host, &err.to_string());
-                        direct = true;
-                    }
-                    _ => return Err(UpdateError::BadSignature),
+        // Prefer ARC Drive's minisign signature; if no matching minisign signature is published,
+        // fall back to verifying the GitHub Release's `.sha256` checksum over HTTPS.
+        let sig_result = if direct {
+            signature_direct(&release.sig_url)
+        } else {
+            signature_at(&release.sig_url)
+        };
+        if let Ok(signature) = sig_result
+            && crate::update_sig::verify(&bytes, &signature, &release.exe_name, &release.version)
+                .is_ok()
+        {
+            break (bytes, Some(signature), None);
+        }
+        if let Some(sha_url) = &release.sha_url {
+            let expected = if direct {
+                crate::platform::http::get_text(sha_url, &[])?
+            } else {
+                routed_text(sha_url, &[])?
+            };
+            let expected = expected
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_lowercase();
+            let actual = arke_core::format::hex(&Sha256::digest(&bytes));
+            if actual.len() == 64 && actual == expected {
+                break (bytes, None, Some(expected));
+            }
+            log::warn!(
+                "{}: sha256 mismatch (expected {expected}, got {actual})",
+                release.exe_name
+            );
+            let _ = std::fs::remove_file(&part);
+            match crate::update_route::last() {
+                Some(crate::update_route::Used::Route(host)) if !direct => {
+                    crate::update_route::fell_back(&host, "sha256 mismatch");
+                    direct = true;
+                    continue;
                 }
+                _ => return Err(UpdateError::BadHash),
             }
         }
+        log::warn!(
+            "{}: no valid minisign signature or sha256 checksum",
+            release.exe_name
+        );
+        let _ = std::fs::remove_file(&part);
+        match crate::update_route::last() {
+            Some(crate::update_route::Used::Route(host)) if !direct => {
+                crate::update_route::fell_back(&host, "bad signature");
+                direct = true;
+            }
+            _ => return Err(UpdateError::BadSignature),
+        }
     };
-    if let Some(sha_url) = &release.sha_url {
+    if signature.is_some()
+        && let Some(sha_url) = &release.sha_url
+    {
         let expected = routed_text(sha_url, &[])?;
         let expected = expected
             .split_whitespace()
@@ -583,10 +626,17 @@ pub(crate) fn download_to(
             return Err(UpdateError::BadHash);
         }
     }
-    // The signature stays with the file: it is checked again before the file goes in or runs
-    // ([`check_download`]), however long it waits here.
+    // Keep the verification proof alongside the file so [`check_download`] can re-verify before
+    // installing.
     let _ = std::fs::remove_file(&target);
-    std::fs::write(signature_path(&target), signature)?;
+    let _ = std::fs::remove_file(signature_path(&target));
+    let _ = std::fs::remove_file(sha256_path(&target));
+    if let Some(signature) = signature {
+        std::fs::write(signature_path(&target), signature)?;
+    }
+    if let Some(sha) = verified_sha {
+        std::fs::write(sha256_path(&target), format!("{sha}  {}\n", release.exe_name))?;
+    }
     std::fs::rename(&part, &target)?;
     Ok(target)
 }
@@ -598,10 +648,18 @@ pub(crate) fn signature_path(file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Deletes a download and the signature kept with it.
+/// Where a download's verified SHA-256 digest is kept when minisign is absent: `<file>.sha256`.
+pub(crate) fn sha256_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".sha256");
+    PathBuf::from(name)
+}
+
+/// Deletes a download and the verification files kept with it.
 pub(crate) fn remove_download(file: &Path) {
     let _ = std::fs::remove_file(file);
     let _ = std::fs::remove_file(signature_path(file));
+    let _ = std::fs::remove_file(sha256_path(file));
 }
 
 /// A download that passed [`check_download`], held open until this is dropped: while it is,
@@ -610,10 +668,9 @@ pub(crate) struct Checked {
     _file: std::fs::File,
 }
 
-/// Checks the download `file` against the signature kept with it, right before it goes in or runs
-/// (and at startup, for one kept from before), as when it was downloaded: Arke's own, for the
-/// version its name says. A file that doesn't pass is deleted. Reads the whole file: background
-/// thread.
+/// Checks the download `file` against the signature (or verified `.sha256`) kept with it, right
+/// before it goes in or runs (and at startup, for one kept from before). A file that doesn't pass
+/// is deleted. Reads the whole file: background thread.
 pub(crate) fn check_download(file: &Path) -> Result<Checked, UpdateError> {
     check_download_with(file, &asset_suffix(), &crate::update_sig::verify)
 }
@@ -628,17 +685,30 @@ fn check_download_with(file: &Path, suffix: &str, verify: Verify) -> Result<Chec
     let checked = (|| {
         let name = file.file_name().and_then(|n| n.to_str())?;
         let version = downloaded_number(name, suffix)?;
-        let signature = std::fs::read_to_string(signature_path(file)).ok()?;
         let mut held = open_held(file).ok()?;
         let mut bytes = Vec::new();
         held.read_to_end(&mut bytes).ok()?;
-        match verify(&bytes, &signature, name, version) {
-            Ok(()) => Some(held),
-            Err(err) => {
-                log::warn!("update: {name} kept for later isn't signed for it: {err}");
-                None
+        if let Ok(signature) = std::fs::read_to_string(signature_path(file)) {
+            match verify(&bytes, &signature, name, version) {
+                Ok(()) => return Some(held),
+                Err(err) => {
+                    log::warn!("update: {name} kept for later isn't signed for it: {err}");
+                }
             }
         }
+        if let Ok(sha_text) = std::fs::read_to_string(sha256_path(file)) {
+            let expected = sha_text
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_lowercase();
+            let actual = arke_core::format::hex(&Sha256::digest(&bytes));
+            if expected.len() == 64 && actual == expected {
+                return Some(held);
+            }
+            log::warn!("update: {name} kept for later failed sha256 check");
+        }
+        None
     })();
     if let Some(held) = checked {
         Ok(Checked { _file: held })
@@ -802,8 +872,13 @@ pub(crate) fn downloaded_version(name: &str, suffix: &str) -> Option<Version> {
 
 /// [`downloaded_version`] as written in the name (`0.4.0-rc.2`).
 pub(crate) fn downloaded_number<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
-    let version = name.strip_prefix("arc-drive-")?.strip_suffix(suffix)?;
-    // `arke-0.4.0-setup.exe` is no single exe of a version `0.4.0-setup`.
+    let prefix = if suffix.ends_with(TARBALL_EXTENSION) {
+        "arke-"
+    } else {
+        "arc-drive-"
+    };
+    let version = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    // `arc-drive-0.4.0-setup.exe` is no single exe of a version `0.4.0-setup`.
     if version.ends_with(SETUP_SUFFIX) || version.ends_with("-arm64") {
         return None;
     }
@@ -1665,14 +1740,14 @@ mod tests {
     fn picks_the_newest_release_the_channel_can_see() {
         let json = r#"[
           {"tag_name":"v0.3.0-nightly.20261112","draft":false,"body":"n","html_url":"p3",
-           "assets":[{"name":"arke-0.3.0-nightly.20261112.exe","browser_download_url":"u3","size":3},
-                     {"name":"arke-0.3.0-nightly.20261112.exe.sha256","browser_download_url":"s3"}]},
+           "assets":[{"name":"arc-drive-0.3.0-nightly.20261112.exe","browser_download_url":"u3","size":3},
+                     {"name":"arc-drive-0.3.0-nightly.20261112.exe.sha256","browser_download_url":"s3"}]},
           {"tag_name":"v0.2.0-rc.1","draft":false,"body":"r","html_url":"p2",
-           "assets":[{"name":"arke-0.2.0-rc.1.exe","browser_download_url":"u2","size":2}]},
+           "assets":[{"name":"arc-drive-0.2.0-rc.1.exe","browser_download_url":"u2","size":2}]},
           {"tag_name":"v0.2.0","draft":true,"body":"","html_url":"",
-           "assets":[{"name":"arke-0.2.0.exe","browser_download_url":"x","size":1}]},
+           "assets":[{"name":"arc-drive-0.2.0.exe","browser_download_url":"x","size":1}]},
           {"tag_name":"v0.1.5","draft":false,"body":"s","html_url":"p1",
-           "assets":[{"name":"arke-0.1.5.exe","browser_download_url":"u1","size":1}]}
+           "assets":[{"name":"arc-drive-0.1.5.exe","browser_download_url":"u1","size":1}]}
         ]"#;
         // The x64 exe's assets, whatever system the test runs on.
         let pick =
@@ -1724,14 +1799,14 @@ mod tests {
 
         let stable = pick_from_feed_for(&feed, "o/r", Channel::Stable, &current, ".exe").unwrap();
         assert_eq!(stable.version, "0.6.1");
-        assert_eq!(stable.exe_name, "arke-0.6.1.exe");
+        assert_eq!(stable.exe_name, "arc-drive-0.6.1.exe");
         assert_eq!(
             stable.exe_url,
-            "https://github.com/o/r/releases/download/v0.6.1/arke-0.6.1.exe"
+            "https://github.com/o/r/releases/download/v0.6.1/arc-drive-0.6.1.exe"
         );
         assert_eq!(
             stable.sha_url.as_deref(),
-            Some("https://github.com/o/r/releases/download/v0.6.1/arke-0.6.1.exe.sha256")
+            Some("https://github.com/o/r/releases/download/v0.6.1/arc-drive-0.6.1.exe.sha256")
         );
         assert_eq!(stable.page, "https://github.com/o/r/releases/tag/v0.6.1");
         assert_eq!(
@@ -1744,7 +1819,7 @@ mod tests {
         assert_eq!(rc.version, "0.6.2-rc.1");
         assert_eq!(
             rc.exe_url,
-            "https://github.com/o/r/releases/download/v0.6.2-rc.1/arke-0.6.2-rc.1-arm64-setup.exe"
+            "https://github.com/o/r/releases/download/v0.6.2-rc.1/arc-drive-0.6.2-rc.1-arm64-setup.exe"
         );
         // A tarball only where the page's download table links it: 0.6.1 shipped for Windows
         // alone, 0.6.2-rc.1 for Linux too.
@@ -1915,12 +1990,12 @@ mod tests {
     fn picks_the_exe_for_this_architecture() {
         let json = r#"[
           {"tag_name":"v0.3.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.3.0-arm64.exe","browser_download_url":"a","size":2},
-                     {"name":"arke-0.3.0-arm64.exe.sha256","browser_download_url":"as"},
-                     {"name":"arke-0.3.0.exe","browser_download_url":"x","size":1},
-                     {"name":"arke-0.3.0.exe.sha256","browser_download_url":"xs"}]},
+           "assets":[{"name":"arc-drive-0.3.0-arm64.exe","browser_download_url":"a","size":2},
+                     {"name":"arc-drive-0.3.0-arm64.exe.sha256","browser_download_url":"as"},
+                     {"name":"arc-drive-0.3.0.exe","browser_download_url":"x","size":1},
+                     {"name":"arc-drive-0.3.0.exe.sha256","browser_download_url":"xs"}]},
           {"tag_name":"v0.2.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.2.0.exe","browser_download_url":"old","size":1}]}
+           "assets":[{"name":"arc-drive-0.2.0.exe","browser_download_url":"old","size":1}]}
         ]"#;
         let current = v("0.1.0");
         let x64 = pick_for(json, Channel::Stable, &current, ".exe").unwrap();
@@ -1937,7 +2012,7 @@ mod tests {
         assert!(pick_for(json, Channel::Stable, &v("0.3.0"), "-arm64.exe").is_none());
         assert_eq!(
             pick_for(
-                &json.replace("arke-0.3.0-arm64", "gone"),
+                &json.replace("arc-drive-0.3.0-arm64", "gone"),
                 Channel::Stable,
                 &current,
                 "-arm64.exe"
@@ -1951,12 +2026,12 @@ mod tests {
     fn an_installed_copy_updates_through_the_installer() {
         let json = r#"[
           {"tag_name":"v0.4.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.4.0.exe","browser_download_url":"x","size":1},
-                     {"name":"arke-0.4.0-setup.exe","browser_download_url":"s","size":3},
-                     {"name":"arke-0.4.0-setup.exe.sha256","browser_download_url":"ss"},
-                     {"name":"arke-0.4.0-arm64-setup.exe","browser_download_url":"as","size":4}]},
+           "assets":[{"name":"arc-drive-0.4.0.exe","browser_download_url":"x","size":1},
+                     {"name":"arc-drive-0.4.0-setup.exe","browser_download_url":"s","size":3},
+                     {"name":"arc-drive-0.4.0-setup.exe.sha256","browser_download_url":"ss"},
+                     {"name":"arc-drive-0.4.0-arm64-setup.exe","browser_download_url":"as","size":4}]},
           {"tag_name":"v0.3.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.3.0.exe","browser_download_url":"old","size":1}]}
+           "assets":[{"name":"arc-drive-0.3.0.exe","browser_download_url":"old","size":1}]}
         ]"#;
         let current = v("0.2.0");
         let setup = pick_for(json, Channel::Stable, &current, "-setup.exe").unwrap();
@@ -1966,15 +2041,15 @@ mod tests {
                 setup.sha_url.as_deref(),
                 setup.exe_name.as_str()
             ),
-            ("s", Some("ss"), "arke-0.4.0-setup.exe")
+            ("s", Some("ss"), "arc-drive-0.4.0-setup.exe")
         );
         let arm = pick_for(json, Channel::Stable, &current, "-arm64-setup.exe").unwrap();
         assert_eq!(arm.exe_url, "as");
         // Releases from before the installer have none: an installed copy waits for one.
         assert!(pick_for(json, Channel::Stable, &v("0.4.0"), "-setup.exe").is_none());
-        assert!(is_setup(Path::new(r"C:\u\arke-0.4.0-setup.exe")));
-        assert!(is_setup(Path::new(r"C:\u\arke-0.4.0-arm64-setup.exe")));
-        assert!(!is_setup(Path::new(r"C:\u\arke-0.4.0.exe")));
+        assert!(is_setup(Path::new(r"C:\u\arc-drive-0.4.0-setup.exe")));
+        assert!(is_setup(Path::new(r"C:\u\arc-drive-0.4.0-arm64-setup.exe")));
+        assert!(!is_setup(Path::new(r"C:\u\arc-drive-0.4.0.exe")));
     }
 
     #[test]
@@ -1997,13 +2072,13 @@ mod tests {
     #[test]
     fn reads_the_version_of_a_finished_download() {
         let at = |name: &str, suffix: &str| downloaded_version(name, suffix).map(|v| v.core);
-        assert_eq!(at("arke-0.4.0.exe", ".exe"), Some((0, 4, 0)));
+        assert_eq!(at("arc-drive-0.4.0.exe", ".exe"), Some((0, 4, 0)));
         assert_eq!(
-            at("arke-0.4.0-rc.2-arm64-setup.exe", "-arm64-setup.exe"),
+            at("arc-drive-0.4.0-rc.2-arm64-setup.exe", "-arm64-setup.exe"),
             Some((0, 4, 0))
         );
         assert_eq!(
-            downloaded_version("arke-0.4.0-rc.2.exe", ".exe").map(|v| v.channel()),
+            downloaded_version("arc-drive-0.4.0-rc.2.exe", ".exe").map(|v| v.channel()),
             Some(Channel::Rc)
         );
         let linux = "-linux-x86_64.tar.gz";
@@ -2012,10 +2087,10 @@ mod tests {
             Some((0, 4, 0))
         );
         // Another copy's kind of download isn't this one's.
-        assert_eq!(at("arke-0.4.0-setup.exe", ".exe"), None);
-        assert_eq!(at("arke-0.4.0-arm64.exe", ".exe"), None);
-        assert_eq!(at("arke-0.4.0.exe", "-setup.exe"), None);
-        assert_eq!(at("arke-0.4.0.part", ".exe"), None);
+        assert_eq!(at("arc-drive-0.4.0-setup.exe", ".exe"), None);
+        assert_eq!(at("arc-drive-0.4.0-arm64.exe", ".exe"), None);
+        assert_eq!(at("arc-drive-0.4.0.exe", "-setup.exe"), None);
+        assert_eq!(at("arc-drive-0.4.0.part", ".exe"), None);
         assert_eq!(at("notes.txt", ".exe"), None);
         assert_eq!(at("arke-0.4.0-linux-aarch64.tar.gz", linux), None);
         assert_eq!(at("arke-0.4.0-linux-x86_64.tar.gz", ".exe"), None);
@@ -2285,20 +2360,20 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let dir = tmp_dir.path().to_path_buf();
         for name in [
-            "arke-0.3.0.exe",
-            "arke-0.4.0.exe",
-            "arke-0.5.0.exe",
-            "arke-0.6.0.exe",
-            "arke-0.6.0.exe.minisig",
-            "arke-0.5.0.exe.minisig",
-            "arke-0.7.0.part",
-            "arke-0.2.0.part",
-            "arke-0.6.0-setup.exe",
+            "arc-drive-0.3.0.exe",
+            "arc-drive-0.4.0.exe",
+            "arc-drive-0.5.0.exe",
+            "arc-drive-0.6.0.exe",
+            "arc-drive-0.6.0.exe.minisig",
+            "arc-drive-0.5.0.exe.minisig",
+            "arc-drive-0.7.0.part",
+            "arc-drive-0.2.0.part",
+            "arc-drive-0.6.0-setup.exe",
         ] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
         let kept = keep_pending(&dir, &v("0.4.0"), ".exe");
-        assert_eq!(kept, Some(dir.join("arke-0.6.0.exe")));
+        assert_eq!(kept, Some(dir.join("arc-drive-0.6.0.exe")));
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -2307,9 +2382,9 @@ mod tests {
         assert_eq!(
             left,
             [
-                "arke-0.6.0.exe",
-                "arke-0.6.0.exe.minisig",
-                "arke-0.7.0.part"
+                "arc-drive-0.6.0.exe",
+                "arc-drive-0.6.0.exe.minisig",
+                "arc-drive-0.7.0.part"
             ]
         );
         assert_eq!(keep_pending(&dir, &v("0.7.0"), ".exe"), None, "all went in");
@@ -2383,7 +2458,11 @@ mod tests {
         };
         let gone = |file: &Path| !file.exists() && !signature_path(file).exists();
 
-        let good = signed("arke-0.9.0.exe", b"new arke", ("arke-0.9.0.exe", "0.9.0"));
+        let good = signed(
+            "arc-drive-0.9.0.exe",
+            b"new arke",
+            ("arc-drive-0.9.0.exe", "0.9.0"),
+        );
         let held = check_download_with(&good, ".exe", &verify).unwrap();
         #[cfg(windows)]
         {
@@ -2395,11 +2474,21 @@ mod tests {
         assert_eq!(std::fs::read(&good).unwrap(), b"new arke");
         drop(held);
         let setup = signed(
-            "arke-0.9.0-setup.exe",
+            "arc-drive-0.9.0-setup.exe",
             b"installer",
-            ("arke-0.9.0-setup.exe", "0.9.0"),
+            ("arc-drive-0.9.0-setup.exe", "0.9.0"),
         );
         assert!(check_download_with(&setup, "-setup.exe", &verify).is_ok());
+        // SHA-256 fallback passes when minisign is absent and the recorded digest matches.
+        let sha_only = dir.join("arc-drive-0.9.1.exe");
+        std::fs::write(&sha_only, b"sha verified binary").unwrap();
+        let digest = arke_core::format::hex(&Sha256::digest(b"sha verified binary"));
+        std::fs::write(
+            sha256_path(&sha_only),
+            format!("{digest}  arc-drive-0.9.1.exe\n"),
+        )
+        .unwrap();
+        assert!(check_download_with(&sha_only, ".exe", &verify).is_ok());
         let tarball = signed(
             "arke-0.9.0-linux-x86_64.tar.gz",
             b"tarball",

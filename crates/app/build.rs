@@ -331,7 +331,21 @@ fn main() {
     });
     let channel = env_or("ARKE_CHANNEL", || "dev".into());
     let commit = env_or("ARKE_COMMIT", git_commit);
-    let repo = env_or("ARKE_RELEASES_REPO", String::new);
+    let repo = env_or("ARKE_RELEASES_REPO", || {
+        let release_toml = manifest.join("../../release.toml");
+        println!("cargo:rerun-if-changed={}", release_toml.display());
+        std::fs::read_to_string(&release_toml)
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let line = line.trim();
+                    let rest = line.strip_prefix("repo")?.trim().strip_prefix('=')?.trim();
+                    Some(rest.trim_matches('"').to_owned())
+                })
+            })
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "nehalmahamuddev/ARC-drive".into())
+    });
     println!("cargo:rustc-env=ARKE_VERSION={version}");
     println!("cargo:rustc-env=ARKE_CHANNEL={channel}");
     println!("cargo:rustc-env=ARKE_COMMIT={commit}");
