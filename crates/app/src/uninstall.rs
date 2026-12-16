@@ -150,7 +150,7 @@ impl Machine {
 }
 
 /// The installer's entry in Settings > Apps (`AppId` in `installer/arke.iss`).
-const SETUP_UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{3593FF9D-559F-4CAF-98F5-21A310C846D4}_is1";
+const SETUP_UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E2B8F14-9C3D-4A7E-B1F5-8D4C2A9E6F30}_is1";
 
 /// Other copies of Arke this user has: installed by the installer (for this user or for all
 /// users), by winget or by Scoop, in the usual per-user folder, or running now in this session
@@ -164,20 +164,20 @@ pub(crate) fn other_copies(exe: &Path) -> Vec<PathBuf> {
         .filter_map(|root| {
             crate::platform::windows::read_reg_string(root, SETUP_UNINSTALL_KEY, "InstallLocation")
         })
-        .map(|dir| PathBuf::from(dir).join("arke.exe"))
+        .map(|dir| PathBuf::from(dir).join("arc-drive.exe"))
         .collect();
     if let Some(local) = env("LOCALAPPDATA") {
-        candidates.push(local.join(r"Programs\Arke\arke.exe"));
-        // winget's portable install: Packages\Koimsurai.Arke_<source>\arke.exe
+        candidates.push(local.join(r"Programs\ARC Drive\arc-drive.exe"));
+        // winget's portable install: Packages\nehalmahamuddev.ARCDrive_<source>\arc-drive.exe
         if let Ok(dirs) = std::fs::read_dir(local.join(r"Microsoft\WinGet\Packages")) {
             candidates.extend(
                 dirs.flatten()
                     .filter(|d| {
                         d.file_name()
                             .to_string_lossy()
-                            .starts_with("Koimsurai.Arke_")
+                            .starts_with("nehalmahamuddev.ARCDrive_")
                     })
-                    .map(|d| d.path().join("arke.exe")),
+                    .map(|d| d.path().join("arc-drive.exe")),
             );
         }
     }
@@ -240,7 +240,7 @@ fn running_copies() -> Vec<PathBuf> {
             let stem = path
                 .file_stem()
                 .map_or_default(|n| n.to_string_lossy().to_lowercase());
-            is_exe && stem.starts_with("arke") && stem != "arke-indexd"
+            is_exe && stem.starts_with("arc-drive") && stem != "arc-drive-indexd"
         })
         .collect()
 }
@@ -286,7 +286,7 @@ pub(crate) fn plan(m: &Machine, keep_settings: bool) -> Vec<Step> {
     if let Some(other) = m.others.first() {
         return plan_with_other_copy(m, other);
     }
-    let arke = |base: &PathBuf| base.join("Arke");
+    let arke = |base: &PathBuf| base.join("ARC Drive");
     let mut steps = vec![Step::QuitArke];
     if m.service {
         steps.push(Step::RemoveService);

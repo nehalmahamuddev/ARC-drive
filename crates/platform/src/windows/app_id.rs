@@ -40,10 +40,10 @@ use windows::core::PCWSTR;
 use crate::types::WindowRef;
 
 /// The installed copy's ID (the installer's shortcuts carry it too, `installer/arke.iss`).
-pub const INSTALLED: &str = "Koimsurai.Arke";
+pub const INSTALLED: &str = "nehalmahamuddev.ARCDrive";
 
-/// What a relaunch shows: Arke's name.
-const DISPLAY_NAME: &str = "Arke";
+/// What a relaunch shows: ARC Drive's name.
+const DISPLAY_NAME: &str = "ARC Drive";
 
 /// The window properties Arke sets, the ID first.
 const KEYS: [PROPERTYKEY; 4] = [

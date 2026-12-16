@@ -165,7 +165,7 @@ pub(crate) const ARCH_SUFFIX: &str = if cfg!(target_arch = "aarch64") {
 /// Whether `name` is the release asset for `version` that ends in `suffix` (what follows
 /// `arke-<version>`: `.exe`, `-arm64-setup.exe`, `-linux-x86_64.tar.gz`, see [`asset_suffix`]).
 fn is_exe_for(name: &str, version: &str, suffix: &str) -> bool {
-    name.eq_ignore_ascii_case(&format!("arke-{version}{suffix}"))
+    name.eq_ignore_ascii_case(&format!("arc-drive-{version}{suffix}"))
 }
 
 /// The end of a Linux release tarball's name; the program in it is [`TARBALL_PROGRAM`].
@@ -802,7 +802,7 @@ pub(crate) fn downloaded_version(name: &str, suffix: &str) -> Option<Version> {
 
 /// [`downloaded_version`] as written in the name (`0.4.0-rc.2`).
 pub(crate) fn downloaded_number<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
-    let version = name.strip_prefix("arke-")?.strip_suffix(suffix)?;
+    let version = name.strip_prefix("arc-drive-")?.strip_suffix(suffix)?;
     // `arke-0.4.0-setup.exe` is no single exe of a version `0.4.0-setup`.
     if version.ends_with(SETUP_SUFFIX) || version.ends_with("-arm64") {
         return None;

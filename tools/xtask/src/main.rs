@@ -901,40 +901,43 @@ fn package_linux(version: &str, arch: Arch, program: &Path, dist: &Path) -> Resu
 
 /// Release asset name of the exe for `arch`.
 fn exe_name(version: &str, arch: Arch) -> String {
-    format!("arke-{version}{}.exe", arch.suffix)
+    format!("arc-drive-{version}{}.exe", arch.suffix)
 }
 
 /// Release asset name of the symbols (PDB) of the exe for `arch`: the function names that turn a
-/// crash log's `arke.exe+0x…` offsets into code (#1356). Public symbols only (`strip =
+/// crash log's `arc-drive.exe+0x…` offsets into code (#1356). Public symbols only (`strip =
 /// "debuginfo"`): names, no source lines.
 fn pdb_name(version: &str, arch: Arch) -> String {
-    format!("arke-{version}{}.pdb", arch.suffix)
+    format!("arc-drive-{version}{}.pdb", arch.suffix)
 }
 
 /// Release asset name of the installer for `arch`.
 fn setup_name(version: &str, arch: Arch) -> String {
-    format!("arke-{version}{}-setup.exe", arch.suffix)
+    format!("arc-drive-{version}{}-setup.exe", arch.suffix)
 }
 
 /// The exes and installers of a stable release by the name without a version that the README's
 /// `https://github.com/<repo>/releases/latest/download/<name>` links use: (name with the version,
-/// name without it), `arke-0.12.0-setup.exe` and `arke-setup.exe`, `arke-0.12.0-arm64.exe` and
-/// `arke-arm64.exe`. GitHub's `latest` link needs one name that stays the same from release to
-/// release. The Linux tarballs too (`arke-linux-x86_64.tar.gz`), for install.sh.
+/// name without it), `arc-drive-0.12.0-setup.exe` and `arc-drive-setup.exe`, `arc-drive-0.12.0-arm64.exe` and
+/// `arc-drive-arm64.exe`. GitHub's `latest` link needs one name that stays the same from release to
+/// release. The Linux tarballs too (`arc-drive-linux-x86_64.tar.gz`), for install.sh.
 fn latest_names(version: &str) -> Vec<(String, String)> {
     let windows = ARCHES.iter().flat_map(|arch| {
         [
             (
                 setup_name(version, *arch),
-                format!("arke{}-setup.exe", arch.suffix),
+                format!("arc-drive{}-setup.exe", arch.suffix),
             ),
-            (exe_name(version, *arch), format!("arke{}.exe", arch.suffix)),
+            (
+                exe_name(version, *arch),
+                format!("arc-drive{}.exe", arch.suffix),
+            ),
         ]
     });
     let linux = LINUX_ARCHES.iter().map(|arch| {
         (
             linux_names(version, *arch).swap_remove(0),
-            format!("arke{}.tar.gz", arch.suffix),
+            format!("arc-drive{}.tar.gz", arch.suffix),
         )
     });
     windows.chain(linux).collect()
@@ -1226,7 +1229,7 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
         "-p",
         "arke-app",
         "--bin",
-        "arke",
+        "arc-drive",
     ]);
     // Linux plays Quick Look's videos in a program of its own, which links GStreamer and goes
     // next to `arke` (crates/video-host).
@@ -1257,7 +1260,10 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
         }
         let file_name = exe_name(&version, arch);
         let exe = dist.join(&file_name);
-        let built = target_dir.join(arch.target).join(profile).join("arke.exe");
+        let built = target_dir
+            .join(arch.target)
+            .join(profile)
+            .join("arc-drive.exe");
         std::fs::copy(&built, &exe)
             .with_context(|| format!("copying {} to {}", built.display(), exe.display()))?;
         let (hash, len) = write_sha256(&exe)?;
@@ -1533,7 +1539,7 @@ fn cmd_publish(args: &[String]) -> Result<()> {
             "releases",
             Some(&serde_json::json!({
                 "tag_name": tag,
-                "name": format!("Arke {version}"),
+                "name": format!("ARC Drive {version}"),
                 "body": release_page(&repo, &version, &packaged, &notes),
                 "prerelease": channel != "stable",
                 "draft": true,

@@ -29,10 +29,10 @@ use std::sync::OnceLock;
 
 /// The folder name under each root.
 #[cfg(windows)]
-pub const APP_DIR: &str = "Arke";
+pub const APP_DIR: &str = "ARC Drive";
 /// The folder name under each root.
 #[cfg(not(windows))]
-pub const APP_DIR: &str = "arke";
+pub const APP_DIR: &str = "arc-drive";
 
 /// The roaming root itself (`%APPDATA%`, `$XDG_CONFIG_HOME`), for what lives outside Arke's
 /// folder, like the Start menu shortcuts.

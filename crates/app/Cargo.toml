@@ -15,7 +15,7 @@ path = "src/lib.rs"
 doctest = false
 
 [[bin]]
-name = "arke"
+name = "arc-drive"
 path = "src/main.rs"
 
 [dependencies]

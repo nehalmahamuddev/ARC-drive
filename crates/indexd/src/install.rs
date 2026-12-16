@@ -33,10 +33,10 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitFo
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
 use windows::core::{Owned, PCWSTR, PWSTR};
 
-const DISPLAY_NAME: &str = "Arke Index";
-const DESCRIPTION: &str = "Lets Arke see file changes on NTFS drives instantly, including \
-    changes made while Arke was closed (reads the change journal; never reads file contents). \
-    Installed only when you choose it in Arke; remove it there.";
+const DISPLAY_NAME: &str = "ARC Drive Index";
+const DESCRIPTION: &str = "Lets ARC Drive see file changes on NTFS drives instantly, including \
+    changes made while ARC Drive was closed (reads the change journal; never reads file contents). \
+    Installed only when you choose it in ARC Drive; remove it there.";
 
 /// A service or service control manager handle, closed when dropped.
 struct Handle(Owned<SC_HANDLE>);
@@ -190,7 +190,11 @@ pub(crate) fn install_path() -> Option<PathBuf> {
     let dir = unsafe { raw.to_string() }.ok();
     // SAFETY: raw was allocated by SHGetKnownFolderPath.
     unsafe { CoTaskMemFree(Some(raw.0.cast())) };
-    Some(PathBuf::from(dir?).join("Arke").join("arke-indexd.exe"))
+    Some(
+        PathBuf::from(dir?)
+            .join("ARC Drive")
+            .join("arc-drive-indexd.exe"),
+    )
 }
 
 fn manager(access: u32) -> Result<Handle, InstallError> {

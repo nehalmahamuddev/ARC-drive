@@ -43,7 +43,7 @@ const WIN_E_CLSID: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 /// The shell then calls the running Arke over COM, or COM starts `arke.exe -Embedding`, instead of
 /// the caller starting `arke.exe "%1"` itself, which some programs can't (they block every
 /// program they would start).
-pub const ARKE_CLSID: &str = "{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}";
+pub const ARKE_CLSID: &str = "{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}";
 /// Verbs of the `Folder` class that open a folder.
 const FOLDER_VERBS: [&str; 2] = ["open", "explore"];
 
@@ -220,7 +220,7 @@ fn is_arke_exe(name: &str) -> bool {
     let stem = path
         .file_stem()
         .map_or_default(|s| s.to_string_lossy().to_ascii_lowercase());
-    exe && (stem == "arke" || (stem.starts_with("arke-") && stem != "arke-indexd"))
+    exe && (stem == "arc-drive" || (stem.starts_with("arc-drive-") && stem != "arc-drive-indexd"))
 }
 
 /// The exe path inside `"<exe>"<suffix>`.
@@ -1029,7 +1029,7 @@ mod tests {
     const WIN_E_CMD: &str = r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command";
     const STOCK_DELEGATE: &str = "{11dbb47c-a525-400b-9e80-a54615a090c0}";
     const COM_SERVER: &str =
-        r"Software\Classes\CLSID\{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}\LocalServer32";
+        r"Software\Classes\CLSID\{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}\LocalServer32";
 
     fn exe() -> &'static Path {
         Path::new(EXE)

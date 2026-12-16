@@ -14,12 +14,12 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "Arke contributors"
-      VALUE "FileDescription", "Arke"
+      VALUE "CompanyName", "ARC Drive"
+      VALUE "FileDescription", "ARC Drive"
       VALUE "FileVersion", "@VERSION@"
-      VALUE "InternalName", "arke"
-      VALUE "OriginalFilename", "arke.exe"
-      VALUE "ProductName", "Arke"
+      VALUE "InternalName", "arc-drive"
+      VALUE "OriginalFilename", "arc-drive.exe"
+      VALUE "ProductName", "ARC Drive"
       VALUE "ProductVersion", "@VERSION@"
     END
   END

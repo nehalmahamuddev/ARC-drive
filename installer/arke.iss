@@ -50,18 +50,18 @@
 #endif
 
 [Setup]
-AppId={{3593FF9D-559F-4CAF-98F5-21A310C846D4}
-AppName=Arke
+AppId={{6E2B8F14-9C3D-4A7E-B1F5-8D4C2A9E6F30}
+AppName=ARC Drive
 AppVersion={#AppVersion}
-AppVerName=Arke {#AppVersion}
-AppPublisher=Arke contributors
-AppPublisherURL=https://github.com/Koimsurai/Arke
-AppSupportURL=https://github.com/Koimsurai/Arke/issues
-AppUpdatesURL=https://github.com/Koimsurai/Arke/releases
+AppVerName=ARC Drive {#AppVersion}
+AppPublisher=ARC Drive
+AppPublisherURL=https://github.com/nehalmahamuddev/ARC-drive
+AppSupportURL=https://github.com/nehalmahamuddev/ARC-drive/issues
+AppUpdatesURL=https://github.com/nehalmahamuddev/ARC-drive/releases
 VersionInfoVersion={#Copy(AppVersion, 1, Pos("-", AppVersion + "-") - 1)}
-VersionInfoProductName=Arke
-VersionInfoDescription=Arke setup
-DefaultDirName={autopf}\Arke
+VersionInfoProductName=ARC Drive
+VersionInfoDescription=ARC Drive setup
+DefaultDirName={autopf}\ARC Drive
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
 PrivilegesRequired=lowest
@@ -69,10 +69,10 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed={#ArchAllowed}
 ArchitecturesInstallIn64BitMode={#ArchAllowed}
 MinVersion=10.0.17763
-OutputBaseFilename=arke-{#AppVersion}{#ArchSuffix}-setup
+OutputBaseFilename=arc-drive-{#AppVersion}{#ArchSuffix}-setup
 SetupIconFile=..\crates\app\assets\brand\arke.ico
-UninstallDisplayIcon={app}\arke.exe
-UninstallDisplayName=Arke
+UninstallDisplayIcon={app}\arc-drive.exe
+UninstallDisplayName=ARC Drive
 WizardStyle=modern {#WizardMode}
 WizardSizePercent=100
 WizardImageFile=wizard-100.bmp,wizard-125.bmp,wizard-150.bmp,wizard-175.bmp,wizard-200.bmp
@@ -88,7 +88,7 @@ Compression=lzma2/max
 SolidCompression=yes
 ; Arke is asked to quit first (PrepareToInstall); whatever is left is closed by Windows.
 CloseApplications=force
-CloseApplicationsFilter=arke.exe
+CloseApplicationsFilter=arc-drive.exe
 RestartApplications=no
 
 ; Traditional and Simplified Chinese when this Inno Setup has them (they ship as unofficial
@@ -133,13 +133,13 @@ zhcn.KeepSettings=要保留 Arke 的设置、固定的文件夹和工作区，�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "arke.exe"; Flags: ignoreversion
+Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "arc-drive.exe"; Flags: ignoreversion
 
 [Icons]
 ; The installed copy's AppUserModelID (`crates/platform/src/windows/app_id.rs`): pinned from
-; these, Arke shares the taskbar button of its windows (#589).
-Name: "{autoprograms}\Arke"; Filename: "{app}\arke.exe"; AppUserModelID: "Koimsurai.Arke"
-Name: "{autodesktop}\Arke"; Filename: "{app}\arke.exe"; AppUserModelID: "Koimsurai.Arke"; Tasks: desktopicon
+; these, ARC Drive shares the taskbar button of its windows (#589).
+Name: "{autoprograms}\ARC Drive"; Filename: "{app}\arc-drive.exe"; AppUserModelID: "nehalmahamuddev.ARCDrive"
+Name: "{autodesktop}\ARC Drive"; Filename: "{app}\arc-drive.exe"; AppUserModelID: "nehalmahamuddev.ARCDrive"; Tasks: desktopicon
 
 [Registry]
 ; All users only (#451): "Open folders in Arke" points folders at Arke's COM class from HKCU, but a
@@ -147,20 +147,20 @@ Name: "{autodesktop}\Arke"; Filename: "{app}\arke.exe"; AppUserModelID: "Koimsur
 ; registered". The class in HKLM lets it reach Arke; RunAs "Interactive User" makes COM start
 ; arke.exe as the signed-in user, never as administrator. On its own (the setting off) nothing uses
 ; it. Uninstalling deletes both keys.
-Root: HKLM; Subkey: "Software\Classes\CLSID\{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}"; ValueType: string; ValueName: ""; ValueData: "Arke"; Flags: uninsdeletekey; Check: IsAdminInstallMode
-Root: HKLM; Subkey: "Software\Classes\CLSID\{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}"; ValueType: string; ValueName: "AppID"; ValueData: "{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}"; Check: IsAdminInstallMode
-Root: HKLM; Subkey: "Software\Classes\CLSID\{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}\LocalServer32"; ValueType: string; ValueName: ""; ValueData: """{app}\arke.exe"""; Check: IsAdminInstallMode
-Root: HKLM; Subkey: "Software\Classes\AppID\{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}"; ValueType: string; ValueName: "RunAs"; ValueData: "Interactive User"; Flags: uninsdeletekey; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\CLSID\{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}"; ValueType: string; ValueName: ""; ValueData: "ARC Drive"; Flags: uninsdeletekey; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\CLSID\{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}"; ValueType: string; ValueName: "AppID"; ValueData: "{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}"; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\CLSID\{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}\LocalServer32"; ValueType: string; ValueName: ""; ValueData: """{app}\arc-drive.exe"""; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\AppID\{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}"; ValueType: string; ValueName: "RunAs"; ValueData: "Interactive User"; Flags: uninsdeletekey; Check: IsAdminInstallMode
 
 [Run]
-; Each Arke started here says so (`--from-setup`, and 0 in `--after-update 0`): it starts itself
+; Each ARC Drive started here says so (`--from-setup`, and 0 in `--after-update 0`): it starts itself
 ; again through the desktop shell, or the programs it opens stay tied to Setup (#414).
-Filename: "{app}\arke.exe"; Parameters: "--from-setup"; Description: "{cm:LaunchProgram,Arke}"; Flags: nowait postinstall skipifsilent runasoriginaluser
-; After an update Arke reopens the tabs that were open (`--after-update`; 0: the old process is
+Filename: "{app}\arc-drive.exe"; Parameters: "--from-setup"; Description: "{cm:LaunchProgram,ARC Drive}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; After an update ARC Drive reopens the tabs that were open (`--after-update`; 0: the old process is
 ; already gone, there is nothing to wait for).
-Filename: "{app}\arke.exe"; Parameters: "--after-update 0"; Check: LaunchAfterUpdate; Flags: nowait runasoriginaluser
-; Updated while Arke ran in the background with no window open: back in the background.
-Filename: "{app}\arke.exe"; Parameters: "--from-setup --background"; Check: LaunchInBackground; Flags: nowait runasoriginaluser
+Filename: "{app}\arc-drive.exe"; Parameters: "--after-update 0"; Check: LaunchAfterUpdate; Flags: nowait runasoriginaluser
+; Updated while ARC Drive ran in the background with no window open: back in the background.
+Filename: "{app}\arc-drive.exe"; Parameters: "--from-setup --background"; Check: LaunchInBackground; Flags: nowait runasoriginaluser
 
 [Code]
 var
@@ -196,10 +196,10 @@ var
   Code: Integer;
 begin
   Result := '';
-  if FileExists(ExpandConstant('{app}\arke.exe')) then
+  if FileExists(ExpandConstant('{app}\arc-drive.exe')) then
   begin
-    { Returns once Arke is gone (up to 10 s); whatever is left is closed by Windows. }
-    Exec(ExpandConstant('{app}\arke.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    { Returns once ARC Drive is gone (up to 10 s); whatever is left is closed by Windows. }
+    Exec(ExpandConstant('{app}\arc-drive.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   end;
 end;
 
@@ -221,13 +221,13 @@ begin
     Params := '--uninstall --quiet';
     if KeepSettings then
       Params := Params + ' --keep-settings';
-    Exec(ExpandConstant('{app}\arke.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
-    { Arke has quit, but Windows may hold its exe a moment longer: wait until it can go. }
+    Exec(ExpandConstant('{app}\arc-drive.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
+    { ARC Drive has quit, but Windows may hold its exe a moment longer: wait until it can go. }
     for I := 1 to 30 do
     begin
-      if not FileExists(ExpandConstant('{app}\arke.exe')) then
+      if not FileExists(ExpandConstant('{app}\arc-drive.exe')) then
         Break;
-      if DeleteFile(ExpandConstant('{app}\arke.exe')) then
+      if DeleteFile(ExpandConstant('{app}\arc-drive.exe')) then
         Break;
       Sleep(500);
     end;

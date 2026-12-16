@@ -2,6 +2,12 @@
 
 由 `cargo xtask version` 從 `.changeset/` 的檔案產生；英文版是 [CHANGELOG.md](CHANGELOG.md)。
 
+## 0.13.3 (2026-12-16)
+
+### 變更
+
+- 將應用程式、安裝程式、執行檔 (`arc-drive.exe`)、索引服務 (`ARCDriveIndex`)、AppId、具名管道與資料目錄更名為 **ARC Drive**，避免與舊版 Arke 衝突
+
 ## 0.13.2 (2026-12-16)
 
 ### 新功能
