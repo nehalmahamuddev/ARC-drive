@@ -395,7 +395,6 @@ pub(crate) enum Material {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StartLocation {
     /// User profile folder.
-    #[default]
     Home,
     /// The last folder visited.
     LastFolder,
@@ -403,6 +402,7 @@ pub(crate) enum StartLocation {
     /// window is already open, new windows open Home.
     LastSession,
     /// Home page (recent files, drives, network locations).
+    #[default]
     HomePage,
 }
 
@@ -4520,5 +4520,13 @@ mod tests {
             enabled.visible_tiles(&places),
             vec![PathBuf::from(r"C:\Users\me\Desktop")]
         );
+    }
+
+    #[test]
+    fn start_location_defaults_to_home_page() {
+        assert_eq!(StartLocation::default(), StartLocation::HomePage);
+        assert_eq!(Settings::default().start_location, StartLocation::HomePage);
+        let parsed = parse_settings(b"{}", Path::new("settings.json")).unwrap();
+        assert_eq!(parsed.start_location, StartLocation::HomePage);
     }
 }
