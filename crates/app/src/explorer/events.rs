@@ -518,6 +518,9 @@ impl Explorer {
         }
         self.show_loading = false;
         self.loading_task = None;
+        let tg_needs_login = kind == FailKind::NeedsLogin
+            && arke_core::remote::RemoteUrl::from_path(&path)
+                .is_some_and(|u| u.scheme.is_telegram());
         if self.model.is_none() {
             // Nothing to go back to: the list shows an error page and the path bar keeps
             // this location.
@@ -525,6 +528,10 @@ impl Explorer {
                 path: path.clone(),
                 reason: error,
             });
+        } else if tg_needs_login {
+            // Clicking ARC Drive while signed out opens the dedicated Telegram Sign-In modal
+            // immediately instead of cluttering the screen with a generic server error toast.
+            self.error = None;
         } else if kind == FailKind::Offline {
             // The reason names the server already; with the path in front as well, the toast
             // runs past its four lines and gets cut off.
@@ -535,9 +542,13 @@ impl Explorer {
         }
         self.error_action = match kind {
             FailKind::Offline => Some(ErrorAction::Retry(path.clone())),
+            FailKind::NeedsLogin if tg_needs_login && self.model.is_some() => None,
             FailKind::NeedsLogin => Some(ErrorAction::Login(path.clone())),
             FailKind::Other => None,
         };
+        if tg_needs_login {
+            cx.emit(ExplorerEvent::NetLogin(path.clone()));
+        }
         let offline = kind == FailKind::Offline;
         if offline && let Some(failed) = self.failed.as_mut() {
             failed.reason.push_str(&t!("error.auto_retry"));

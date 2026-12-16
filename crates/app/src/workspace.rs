@@ -333,6 +333,17 @@ impl Render for DraggedTab {
     }
 }
 
+/// Per-window Telegram session tracking state (keeps `Workspace` tidy and avoids extra bool fields).
+struct TgAuthWatch {
+    /// Whether this window has already presented the sign-in modal for the current signed-out
+    /// state (reset when a session connects so future expirations or sign-outs prompt again).
+    prompted: bool,
+    /// True when opened for a benchmark (never pops up Telegram auth dialogs).
+    bench: bool,
+    /// Last [`crate::tg_bridge::TgSessionStore::revision`] processed by this window.
+    rev_seen: u64,
+}
+
 /// What a window does once settings are read ([`Workspace::start_from_settings`]); its tabs aren't
 /// saved in the session before that, so the last session isn't overwritten.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -501,6 +512,11 @@ pub(crate) struct Workspace {
     look_seen: u32,
     /// How this window's start is timed; handed to the pane its first frame shows.
     start_clock: StartClock,
+    /// Observes [`crate::tg_bridge::TgSessionStore`] for startup verification, sign-in, sign-out,
+    /// and remote session revocation events.
+    _tg_session: Option<Subscription>,
+    /// Per-window Telegram auth prompt and revision state.
+    tg_watch: TgAuthWatch,
 }
 
 impl Workspace {
@@ -666,6 +682,14 @@ impl Workspace {
         let this_ws = cx.entity().downgrade();
         let sidebar = cx.new(|cx| sidebar::Sidebar::new(this_ws, cx));
         let sidebar_events = cx.subscribe_in(&sidebar, window, Self::on_sidebar_event);
+        let tg_session_watch = crate::tg_bridge::TgRuntime::session(cx).map(|tg_session| {
+            cx.observe_in(&tg_session, window, |this: &mut Self, _, window, cx| {
+                this.sync_tg_session(window, cx);
+                cx.notify();
+            })
+        });
+        let has_tg_session = tg_session_watch.is_some();
+        let is_bench = bench.is_some();
         let mut this = Self {
             closed: Vec::new(),
             services,
@@ -715,6 +739,12 @@ impl Workspace {
             session: session_save::SessionSave::new(bounds),
             look_seen: theme::look(),
             start_clock: StartClock::for_window(started_at),
+            _tg_session: tg_session_watch,
+            tg_watch: TgAuthWatch {
+                prompted: false,
+                bench: is_bench,
+                rev_seen: 0,
+            },
         };
         let pane = this.make_pane(start_path, bench, started_at, window, cx);
         this.tabs.push(Tab::new(pane));
@@ -728,6 +758,13 @@ impl Workspace {
             cx.defer_in(window, |this, window, cx| {
                 let store = SettingsStore::global(cx);
                 this.start_from_settings(&store, window, cx);
+            });
+        }
+        // Check Telegram session state once after initial mount in case startup verification
+        // already resolved before this window attached its observer.
+        if !is_bench && has_tg_session {
+            cx.defer_in(window, |this, window, cx| {
+                this.sync_tg_session(window, cx);
             });
         }
         // The first switch to another tab is a step back to this one.

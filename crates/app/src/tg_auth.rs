@@ -8,10 +8,11 @@
 pub mod qr;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyBinding, Pixels, SharedString, Subscription, Window, actions, canvas, div, point,
+    KeyBinding, Pixels, SharedString, Subscription, Task, Window, actions, canvas, div, point,
     prelude::*, px, size, svg,
 };
 use rust_i18n::t;
@@ -62,6 +63,14 @@ fn qr_box_size() -> Pixels {
 pub enum TgAuthState {
     /// Initializing TDLib or connecting to Telegram servers.
     Loading,
+    /// Downloading and verifying the TDLib shared library (`tdjson.dll` / `libtdjson.so`).
+    SettingUpEngine,
+    /// TDLib shared library (`tdjson.dll` / `libtdjson.so`) is missing and needs to be installed
+    /// or downloaded before connecting to Telegram.
+    LibraryMissing {
+        /// Optional diagnostic detail explaining why loading or downloading failed.
+        reason: Option<String>,
+    },
     /// Network is unavailable; offline browsing of the local `Metadata Cache` remains possible.
     Offline {
         /// Optional diagnostic detail for the user.
@@ -159,6 +168,17 @@ pub trait TgAuthBridge: Send + Sync + 'static {
     /// Logs out of Telegram and wipes per-account local storage (`Metadata Cache`,
     /// `Content Cache`, `Upload Queue`, and TDLib session).
     fn log_out_and_wipe(&self) -> Result<(), TgAuthError>;
+
+    /// Attempts to locate or download the TDLib shared library (`tdjson.dll` / `libtdjson.so`)
+    /// and re-initialize the Telegram backend.
+    fn setup_library(&self) -> Result<TgAuthState, TgAuthError> {
+        self.auth_state()
+    }
+
+    /// Whether a verified local offline `Metadata Cache` exists so offline browsing can work.
+    fn has_offline_cache(&self) -> bool {
+        false
+    }
 }
 
 /// Active login method tab in [`TgAuthView`].
@@ -185,6 +205,9 @@ pub enum TgAuthEvent {
     ContinueOffline,
 }
 
+/// Automatic polling interval while displaying a QR login code.
+const QR_AUTO_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 /// GPUI view driving Telegram sign-in (Phone OTP, 2FA password, QR code, loading, error, offline).
 pub struct TgAuthView {
     bridge: Arc<dyn TgAuthBridge>,
@@ -196,7 +219,9 @@ pub struct TgAuthView {
     password: Entity<TextInput>,
     qr_matrix: Option<Arc<QrMatrix>>,
     busy: bool,
+    notice: Option<SharedString>,
     error: Option<SharedString>,
+    qr_poll_task: Option<Task<()>>,
     _inputs: Vec<Subscription>,
 }
 
@@ -269,13 +294,24 @@ impl TgAuthView {
             password,
             qr_matrix,
             busy: needs_initial_load,
+            notice: None,
             error: None,
+            qr_poll_task: None,
             _inputs: inputs,
         };
         if needs_initial_load {
             this.refresh_state(cx);
+        } else if matches!(this.state, TgAuthState::WaitQrCode { .. }) {
+            this.schedule_qr_poll(cx);
         }
         this
+    }
+
+    /// Sets an informational banner above the form (e.g. when a previous session expired or was
+    /// signed out on another device).
+    pub fn set_notice(&mut self, notice: Option<SharedString>, cx: &mut Context<Self>) {
+        self.notice = notice;
+        cx.notify();
     }
 
     /// Current authentication state shown by the view.
@@ -343,6 +379,7 @@ impl TgAuthView {
 
     /// Cancels authentication, clears secrets, and emits [`TgAuthEvent::Cancelled`].
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.qr_poll_task = None;
         self.clear_password(cx);
         cx.emit(TgAuthEvent::Cancelled);
         cx.notify();
@@ -353,6 +390,7 @@ impl TgAuthView {
         if self.busy || self.tab == tab {
             return;
         }
+        self.qr_poll_task = None;
         self.tab = tab;
         self.error = None;
         match tab {
@@ -374,6 +412,7 @@ impl TgAuthView {
         if self.busy {
             return;
         }
+        self.qr_poll_task = None;
         self.clear_password(cx);
         self.code.update(cx, |input, cx| input.set_text("", cx));
         self.tab = TgAuthTab::Phone;
@@ -385,11 +424,23 @@ impl TgAuthView {
 
     /// Reloads the authentication state from the backend (used on initial load and offline retry).
     pub fn refresh_state(&mut self, cx: &mut Context<Self>) {
+        self.qr_poll_task = None;
         self.run_bridge(cx, "tg-auth-state", TgAuthBridge::auth_state);
+    }
+
+    /// Downloads/verifies the TDLib runtime library and re-checks the authentication state.
+    pub fn setup_engine(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.qr_poll_task = None;
+        self.state = TgAuthState::SettingUpEngine;
+        self.run_bridge(cx, "tg-auth-setup-engine", TgAuthBridge::setup_library);
     }
 
     /// Requests a fresh QR login URI from the backend.
     pub fn request_qr(&mut self, cx: &mut Context<Self>) {
+        self.qr_poll_task = None;
         self.tab = TgAuthTab::QrCode;
         self.run_bridge(cx, "tg-auth-qr", TgAuthBridge::request_qr_code);
     }
@@ -399,7 +450,21 @@ impl TgAuthView {
         if self.busy {
             return;
         }
+        self.qr_poll_task = None;
         self.run_bridge(cx, "tg-auth-qr-poll", TgAuthBridge::poll_qr_status);
+    }
+
+    /// Schedules an automatic background poll while displaying a QR login code so scanning on a
+    /// mobile device completes sign-in automatically.
+    fn schedule_qr_poll(&mut self, cx: &mut Context<Self>) {
+        self.qr_poll_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(QR_AUTO_POLL_INTERVAL).await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.state, TgAuthState::WaitQrCode { .. }) && !this.busy {
+                    this.poll_qr(cx);
+                }
+            });
+        }));
     }
 
     /// Submits the active form step (Phone -> OTP -> 2FA, or retries from Offline).
@@ -442,8 +507,9 @@ impl TgAuthView {
                 });
             }
             TgAuthState::WaitQrCode { .. } => self.poll_qr(cx),
+            TgAuthState::LibraryMissing { .. } => self.setup_engine(cx),
             TgAuthState::Offline { .. } => self.refresh_state(cx),
-            TgAuthState::Loading | TgAuthState::Ready { .. } => {}
+            TgAuthState::Loading | TgAuthState::SettingUpEngine | TgAuthState::Ready { .. } => {}
         }
     }
 
@@ -489,6 +555,10 @@ impl TgAuthView {
                                 self.error = Some(t!("tg_auth.qr_error").into_owned().into());
                             }
                         }
+                        self.state = next;
+                        self.schedule_qr_poll(cx);
+                        cx.notify();
+                        return;
                     }
                     TgAuthState::WaitPhoneNumber
                     | TgAuthState::WaitCode { .. }
@@ -497,12 +567,16 @@ impl TgAuthView {
                     }
                     TgAuthState::Ready { account_label } => {
                         let account_label = account_label.clone();
+                        self.qr_poll_task = None;
                         self.state = next;
                         cx.emit(TgAuthEvent::Authenticated { account_label });
                         cx.notify();
                         return;
                     }
-                    TgAuthState::Loading | TgAuthState::Offline { .. } => {}
+                    TgAuthState::Loading
+                    | TgAuthState::SettingUpEngine
+                    | TgAuthState::LibraryMissing { .. }
+                    | TgAuthState::Offline { .. } => {}
                 }
                 self.state = next;
             }
@@ -623,6 +697,45 @@ impl TgAuthView {
             .into_any_element()
     }
 
+    fn render_engine_missing_body(reason: Option<&str>) -> AnyElement {
+        div()
+            .p(theme::s_12())
+            .rounded(theme::r_8())
+            .bg(theme::wash())
+            .border_1()
+            .border_color(theme::line())
+            .flex()
+            .flex_col()
+            .gap(theme::s_6())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .font_weight(theme::FW_STRONG)
+                    .child(
+                        svg()
+                            .path(Icon::Info.path())
+                            .size(theme::icon())
+                            .text_color(theme::text_muted()),
+                    )
+                    .child(t!("tg_auth.engine_missing_title").into_owned()),
+            )
+            .child(
+                div()
+                    .text_size(theme::fs_12())
+                    .text_color(theme::text_muted())
+                    .child(t!("tg_auth.engine_missing_desc").into_owned()),
+            )
+            .children(reason.filter(|r| !r.trim().is_empty()).map(|detail| {
+                div()
+                    .text_size(theme::fs_11())
+                    .text_color(theme::text_subtle())
+                    .child(detail.to_owned())
+            }))
+            .into_any_element()
+    }
+
     fn render_offline_body(reason: Option<&str>) -> AnyElement {
         div()
             .p(theme::s_12())
@@ -682,6 +795,18 @@ impl TgAuthView {
                 .text_color(theme::text_muted())
                 .child(t!("tg_auth.loading").into_owned())
                 .into_any_element(),
+            TgAuthState::SettingUpEngine => div()
+                .py(theme::s_24())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(theme::fs_13())
+                .text_color(theme::text_muted())
+                .child(t!("tg_auth.setting_up_engine").into_owned())
+                .into_any_element(),
+            TgAuthState::LibraryMissing { reason } => {
+                Self::render_engine_missing_body(reason.as_deref())
+            }
             TgAuthState::Offline { reason } => Self::render_offline_body(reason.as_deref()),
             TgAuthState::WaitPhoneNumber => div()
                 .flex()
@@ -783,24 +908,47 @@ impl TgAuthView {
                 )
                 .into_any_element(),
             ),
-            TgAuthState::Offline { .. } => Some(
+            TgAuthState::LibraryMissing { .. } => Some(
                 DialogButtons::new(
+                    cancel_btn,
+                    Button::new(
+                        "tg-auth-download-engine",
+                        t!("tg_auth.download_engine_btn").into_owned(),
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.setup_engine(cx);
+                    })),
+                )
+                .into_any_element(),
+            ),
+            TgAuthState::Offline { .. } => {
+                let secondary = if self.bridge.has_offline_cache() {
                     Button::new(
                         "tg-auth-offline-browse",
                         t!("tg_auth.browse_offline_btn").into_owned(),
                     )
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                         cx.emit(TgAuthEvent::ContinueOffline);
-                    })),
-                    Button::new("tg-auth-retry", t!("tg_auth.retry_btn").into_owned())
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.refresh_state(cx);
-                        })),
+                    }))
+                } else {
+                    cancel_btn
+                };
+                Some(
+                    DialogButtons::new(
+                        secondary,
+                        Button::new("tg-auth-retry", t!("tg_auth.retry_btn").into_owned())
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.refresh_state(cx);
+                            })),
+                    )
+                    .into_any_element(),
                 )
-                .into_any_element(),
-            ),
-            TgAuthState::WaitQrCode { .. } | TgAuthState::Loading => Some(
+            }
+            TgAuthState::WaitQrCode { .. }
+            | TgAuthState::Loading
+            | TgAuthState::SettingUpEngine => Some(
                 div()
                     .pt(theme::s_8())
                     .flex()
@@ -852,6 +1000,17 @@ impl Render for TgAuthView {
                             .child(t!("tg_auth.subtitle").into_owned()),
                     ),
             )
+            .children(self.notice.as_ref().map(|msg| {
+                div()
+                    .p(theme::s_8())
+                    .rounded(theme::r_8())
+                    .bg(theme::wash())
+                    .border_1()
+                    .border_color(theme::line())
+                    .text_size(theme::fs_12())
+                    .text_color(theme::text_muted())
+                    .child(msg.clone())
+            }))
             .child(self.render_step_body(window, cx))
             .children(self.error.as_ref().map(|msg| error_line(msg.clone())))
             .children(self.render_footer(cx))

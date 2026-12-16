@@ -1180,14 +1180,53 @@ fn notes_asset(version: &str, lang: &str) -> String {
     }
 }
 
+/// Locates the prebuilt Windows `tdjson.dll` to bundle inside the installer for `arch`.
+///
+/// Checks `TDJSON_DLL` first, then the vendored path `third_party/tdlib/win32-<arch>/tdjson.dll`.
+fn windows_tdjson_dll(arch: Arch) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("TDJSON_DLL").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let dir_name = match arch.name {
+        "x64" => "win32-x64",
+        "arm64" => "win32-arm64",
+        _ => return None,
+    };
+    let vendored = root()
+        .join("third_party")
+        .join("tdlib")
+        .join(dir_name)
+        .join("tdjson.dll");
+    vendored.is_file().then_some(vendored)
+}
+
 /// Builds the installer around `exe` with Inno Setup; returns its path.
 fn build_setup(iscc: &Path, version: &str, arch: Arch, exe: &Path, dist: &Path) -> Result<PathBuf> {
-    let status = Command::new(iscc)
-        .arg("/Q")
+    let tdjson = windows_tdjson_dll(arch);
+    if tdjson.is_none() && arch.name == "x64" && std::env::var_os("ARKE_REQUIRE_SETUP").is_some() {
+        bail!(
+            "tdjson.dll not found for x64 installer (expected third_party/tdlib/win32-x64/tdjson.dll or TDJSON_DLL)"
+        );
+    }
+    let mut cmd = Command::new(iscc);
+    cmd.arg("/Q")
         .arg(format!("/DAppVersion={version}"))
         .arg(format!("/DArch={}", arch.name))
         .arg(format!("/DSourceExe={}", exe.display()))
-        .arg(format!("/O{}", dist.display()))
+        .arg(format!("/O{}", dist.display()));
+    if let Some(dll) = &tdjson {
+        println!("bundling TDLib into installer: {}", dll.display());
+        cmd.arg(format!("/DTdJsonDll={}", dll.display()));
+    } else {
+        println!(
+            "(tdjson.dll not found for {}: installer built without bundled TDLib)",
+            arch.name
+        );
+    }
+    let status = cmd
         .arg(root().join("installer").join("arke.iss"))
         .status()
         .with_context(|| format!("running {}", iscc.display()))?;

@@ -277,7 +277,8 @@ impl Workspace {
     }
 
     /// When local drives are disabled and [`crate::tg_bridge::TgRuntime`] is active, navigates
-    /// startup to `tg://drive` and opens the Telegram sign-in panel if unauthenticated.
+    /// startup to `tg://drive` (authentication prompting is driven reactively by
+    /// [`Workspace::sync_tg_session`]).
     fn start_on_tg_drive(
         &mut self,
         local_drives: bool,
@@ -293,20 +294,7 @@ impl Workspace {
         );
         self.active_view()
             .update(cx, |v, cx| v.navigate(target, NavKind::New, cx));
-        if crate::tg_bridge::TgRuntime::needs_auth_gate(local_drives, cx)
-            && self.dialogs.tg_auth().is_none()
-        {
-            let view = self.active_view().clone();
-            self.open_tg_auth(
-                crate::tg_auth::TgAuthState::Loading,
-                Some((
-                    view,
-                    std::path::PathBuf::from(crate::tg_bridge::TG_DRIVE_ROOT),
-                )),
-                window,
-                cx,
-            );
-        }
+        self.sync_tg_session(window, cx);
     }
 
     /// Where the only window goes once the settings are read: to the place of the window used last

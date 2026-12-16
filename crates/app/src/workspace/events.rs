@@ -47,8 +47,25 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if arke_core::remote::RemoteUrl::from_path(path).is_some_and(|u| u.scheme.is_telegram()) {
+            if self.dialogs.tg_auth().is_some() {
+                return;
+            }
+            let initial = match crate::tg_bridge::TgRuntime::status(cx) {
+                crate::tg_bridge::TgSessionStatus::SignedOut { .. } => {
+                    crate::tg_auth::TgAuthState::WaitPhoneNumber
+                }
+                crate::tg_bridge::TgSessionStatus::LibraryMissing { reason } => {
+                    crate::tg_auth::TgAuthState::LibraryMissing {
+                        reason: Some(reason),
+                    }
+                }
+                crate::tg_bridge::TgSessionStatus::SettingUpEngine => {
+                    crate::tg_auth::TgAuthState::SettingUpEngine
+                }
+                _ => crate::tg_auth::TgAuthState::Loading,
+            };
             self.open_tg_auth(
-                crate::tg_auth::TgAuthState::Loading,
+                initial,
                 Some((view.clone(), path.to_path_buf())),
                 window,
                 cx,

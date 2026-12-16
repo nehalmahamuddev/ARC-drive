@@ -901,14 +901,14 @@ impl Sidebar {
         if rule {
             out.push(section_rule(section_id(SidebarSection::ArcDrive).0));
         }
+        let header_actions = if crate::tg_bridge::TgRuntime::is_connected(cx) {
+            vec![tg_sign_out_button(cx).into_any_element()]
+        } else {
+            vec![tg_sign_in_button(cx).into_any_element()]
+        };
         out.push(
-            self.section_header(
-                SidebarSection::ArcDrive,
-                collapsed,
-                vec![tg_sign_out_button(cx).into_any_element()],
-                cx,
-            )
-            .into_any_element(),
+            self.section_header(SidebarSection::ArcDrive, collapsed, header_actions, cx)
+                .into_any_element(),
         );
         if collapsed {
             return;
@@ -1194,20 +1194,33 @@ fn map_drive_button(cx: &mut Context<Sidebar>) -> impl IntoElement + use<> {
     .tooltip_below(t!("sidebar.add_location"))
 }
 
-/// Button next to the ARC Drive header: opens the ARC Drive logout confirmation dialog.
+/// Button next to the ARC Drive header when signed in: opens the logout confirmation dialog.
 fn tg_sign_out_button(cx: &mut Context<Sidebar>) -> impl IntoElement + use<> {
-    IconButton::new(
-        "tg-sign-out",
-        Icon::Power,
-        t!("tg_drive.sign_out").into_owned(),
-    )
-    .size(IconButtonSize::Compact)
-    .icon_color(theme::text_subtle())
-    .into_div()
-    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-        cx.emit(SidebarEvent::Action(SidebarAction::TgSignOut));
-    }))
-    .tooltip_below(t!("tg_drive.sign_out"))
+    let tooltip = crate::tg_bridge::TgRuntime::account_label(cx).map_or_else(
+        || t!("tg_drive.sign_out").into_owned(),
+        |acct| format!("{} ({acct})", t!("tg_drive.sign_out")),
+    );
+    IconButton::new("tg-sign-out", Icon::Power, tooltip.clone())
+        .size(IconButtonSize::Compact)
+        .icon_color(theme::text_subtle())
+        .into_div()
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+            cx.emit(SidebarEvent::Action(SidebarAction::TgSignOut));
+        }))
+        .tooltip_below(tooltip)
+}
+
+/// Button next to the ARC Drive header when not signed in: opens the Telegram sign-in panel.
+fn tg_sign_in_button(cx: &mut Context<Sidebar>) -> impl IntoElement + use<> {
+    let label = t!("tg_drive.sign_in").into_owned();
+    IconButton::new("tg-sign-in", Icon::Cloud, label.clone())
+        .size(IconButtonSize::Compact)
+        .icon_color(theme::signal())
+        .into_div()
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+            cx.emit(SidebarEvent::Action(SidebarAction::TgSignIn));
+        }))
+        .tooltip_below(label)
 }
 
 /// Placeholder row while a tree node is listing its children.

@@ -134,6 +134,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "arc-drive.exe"; Flags: ignoreversion
+#ifdef TdJsonDll
+Source: "{#TdJsonDll}"; DestDir: "{app}"; DestName: "tdjson.dll"; Flags: ignoreversion
+#endif
 
 [Icons]
 ; The installed copy's AppUserModelID (`crates/platform/src/windows/app_id.rs`): pinned from

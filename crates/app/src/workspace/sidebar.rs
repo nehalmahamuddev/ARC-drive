@@ -505,14 +505,21 @@ pub(crate) struct Sidebar {
 impl Sidebar {
     pub(super) fn new(workspace: gpui::WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
+        let mut stores_watch = crate::redraw::follow(
+            Stores::SETTINGS | Stores::SHELF | Stores::WORKSPACES | Stores::UPDATE,
+            cx,
+        );
+        if let Some(tg_session) = crate::tg_bridge::TgRuntime::session(cx) {
+            stores_watch.push(cx.observe(&tg_session, |this, _, cx| {
+                this.refresh_arc_stats(cx);
+                cx.notify();
+            }));
+        }
         let mut this = Self {
             workspace,
             props: SidebarProps::default(),
             view_watch: None,
-            _stores_watch: crate::redraw::follow(
-                Stores::SETTINGS | Stores::SHELF | Stores::WORKSPACES | Stores::UPDATE,
-                cx,
-            ),
+            _stores_watch: stores_watch,
             tree: Tree::default(),
             peek: super::rail::Peek::default(),
             focus,

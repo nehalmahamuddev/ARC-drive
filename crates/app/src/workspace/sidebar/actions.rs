@@ -293,7 +293,21 @@ impl Workspace {
                 );
             }
             SidebarAction::TgSignIn => {
-                self.open_tg_auth(crate::tg_auth::TgAuthState::Loading, None, window, cx);
+                let initial = match crate::tg_bridge::TgRuntime::status(cx) {
+                    crate::tg_bridge::TgSessionStatus::SignedOut { .. } => {
+                        crate::tg_auth::TgAuthState::WaitPhoneNumber
+                    }
+                    crate::tg_bridge::TgSessionStatus::LibraryMissing { reason } => {
+                        crate::tg_auth::TgAuthState::LibraryMissing {
+                            reason: Some(reason),
+                        }
+                    }
+                    crate::tg_bridge::TgSessionStatus::SettingUpEngine => {
+                        crate::tg_auth::TgAuthState::SettingUpEngine
+                    }
+                    _ => crate::tg_auth::TgAuthState::Loading,
+                };
+                self.open_tg_auth(initial, None, window, cx);
             }
             SidebarAction::TgSignOut => {
                 self.open_tg_logout(window, cx);

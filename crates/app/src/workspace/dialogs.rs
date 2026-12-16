@@ -2,7 +2,7 @@
 //! the password of an archive being extracted (#346), asked for one archive after another when
 //! several want one (#407).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{AppContext as _, Context, Entity, Subscription, Window};
@@ -15,7 +15,7 @@ use crate::motion::Leaving;
 use crate::net_dialog::{NetDialog, NetDialogEvent, NetDialogKind};
 use crate::settings::SettingsStore;
 use crate::tg_auth::{TgAuthEvent, TgAuthState, TgAuthView, TgLogoutDialog, TgLogoutEvent};
-use crate::tg_bridge::{TG_DRIVE_ROOT, TgRuntime};
+use crate::tg_bridge::{TG_DRIVE_ROOT, TgRuntime, TgSessionStatus};
 
 /// The window's dialogs: the network dialog and the archive password dialog while they are open,
 /// and the archives waiting for theirs. Only this module opens and closes them; the window draws
@@ -287,10 +287,29 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_tg_auth_with_notice(initial_state, None, after, window, cx);
+    }
+
+    /// Opens the ARC Drive Telegram sign-in panel with an optional status notice banner (e.g.
+    /// when a previously active session expired or was revoked on another device).
+    pub(crate) fn open_tg_auth_with_notice(
+        &mut self,
+        initial_state: TgAuthState,
+        notice: Option<gpui::SharedString>,
+        after: Option<(Entity<Explorer>, PathBuf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(bridge) = TgRuntime::bridge(cx) else {
             return;
         };
-        let view = cx.new(|cx| TgAuthView::new(bridge, initial_state, window, cx));
+        let view = cx.new(|cx| {
+            let mut v = TgAuthView::new(bridge, initial_state, window, cx);
+            if notice.is_some() {
+                v.set_notice(notice, cx);
+            }
+            v
+        });
         let events = cx.subscribe_in(&view, window, Self::on_tg_auth);
         self.dialogs.tg_auth = Some(TgAuthSlot {
             view,
@@ -298,6 +317,126 @@ impl Workspace {
             _events: events,
         });
         cx.notify();
+    }
+
+    /// Synchronizes this window with the latest [`TgRuntime`] authentication status:
+    /// - While `Checking` or `SettingUpEngine`: stays quiet (no premature login popup flash).
+    /// - On `Connected`: silently auto-connects, closes any loading auth sheet, refreshes ARC
+    ///   Drive stats, and reloads any open `tg://` panes so files appear immediately.
+    /// - On `SignedOut` / `LibraryMissing`: presents the Telegram sign-in modal once per
+    ///   transition (and again if a connected session later expires or is revoked remotely).
+    pub(crate) fn sync_tg_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tg_watch.bench {
+            return;
+        }
+        let Some(session) = TgRuntime::session(cx) else {
+            return;
+        };
+        let (status, rev) = {
+            let read = session.read(cx);
+            (read.status().clone(), read.revision())
+        };
+        let changed = rev != self.tg_watch.rev_seen;
+        self.tg_watch.rev_seen = rev;
+
+        if changed {
+            self.sidebar
+                .update(cx, super::sidebar::Sidebar::refresh_arc_stats);
+        }
+
+        match status {
+            TgSessionStatus::Checking | TgSessionStatus::SettingUpEngine => {}
+            TgSessionStatus::Connected { .. } => {
+                self.tg_watch.prompted = false;
+                let dismiss_loading = self.dialogs.tg_auth.as_ref().is_some_and(|slot| {
+                    matches!(
+                        slot.view.read(cx).state(),
+                        TgAuthState::Loading
+                            | TgAuthState::SettingUpEngine
+                            | TgAuthState::Ready { .. }
+                    )
+                });
+                if dismiss_loading {
+                    let _ = self.dialogs.tg_auth.take();
+                    self.focus_active(window, cx);
+                }
+                if changed {
+                    self.reload_tg_panes(cx);
+                }
+            }
+            TgSessionStatus::SignedOut { expired } => {
+                let notice =
+                    expired.then(|| rust_i18n::t!("tg_auth.session_expired").into_owned().into());
+                self.prompt_tg_auth_once(TgAuthState::WaitPhoneNumber, notice, window, cx);
+            }
+            TgSessionStatus::LibraryMissing { reason } => {
+                self.prompt_tg_auth_once(
+                    TgAuthState::LibraryMissing {
+                        reason: Some(reason),
+                    },
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            TgSessionStatus::Offline {
+                has_cached_session,
+                reason,
+            } => {
+                if has_cached_session {
+                    self.tg_watch.prompted = false;
+                    if changed {
+                        self.reload_tg_panes(cx);
+                    }
+                } else if !SettingsStore::global(cx)
+                    .read(cx)
+                    .settings
+                    .enable_local_drives
+                {
+                    self.prompt_tg_auth_once(TgAuthState::Offline { reason }, None, window, cx);
+                }
+            }
+        }
+    }
+
+    fn prompt_tg_auth_once(
+        &mut self,
+        initial_state: TgAuthState,
+        notice: Option<gpui::SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tg_watch.prompted
+            || self.dialogs.tg_auth().is_some()
+            || self.dialogs.tg_logout().is_some()
+        {
+            return;
+        }
+        self.tg_watch.prompted = true;
+        let view = self.active_view().clone();
+        self.open_tg_auth_with_notice(
+            initial_state,
+            notice,
+            Some((view, PathBuf::from(TG_DRIVE_ROOT))),
+            window,
+            cx,
+        );
+    }
+
+    /// Refreshes any explorer pane currently positioned on (or failed on) a `tg://` URL.
+    fn reload_tg_panes(&self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            for pane in &tab.panes {
+                let target = pane.view.read(cx).display_path().map(Path::to_path_buf);
+                if let Some(path) = target
+                    && arke_core::remote::RemoteUrl::from_path(&path)
+                        .is_some_and(|u| u.scheme.is_telegram())
+                {
+                    pane.view
+                        .update(cx, |v, cx| v.navigate(path, arke_core::NavKind::Refresh, cx));
+                }
+            }
+        }
     }
 
     /// Opens the ARC Drive logout confirmation dialog backed by [`TgRuntime`].
@@ -327,9 +466,11 @@ impl Workspace {
         self.focus_active(window, cx);
         match event {
             TgAuthEvent::Authenticated { .. } => {
+                self.tg_watch.prompted = false;
                 TgRuntime::wake_worker(cx);
                 self.reload_all_places(cx);
-                self.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
+                self.sidebar
+                    .update(cx, super::sidebar::Sidebar::refresh_arc_stats);
                 let (view, path) = match slot.after {
                     Some((view, path)) => (view, path),
                     None => (self.active_view().clone(), PathBuf::from(TG_DRIVE_ROOT)),
@@ -337,7 +478,8 @@ impl Workspace {
                 view.update(cx, |v, cx| v.navigate(path, arke_core::NavKind::New, cx));
             }
             TgAuthEvent::ContinueOffline => {
-                self.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
+                self.sidebar
+                    .update(cx, super::sidebar::Sidebar::refresh_arc_stats);
                 let (view, path) = match slot.after {
                     Some((view, path)) => (view, path),
                     None => (self.active_view().clone(), PathBuf::from(TG_DRIVE_ROOT)),
@@ -361,15 +503,17 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         if *event == TgLogoutEvent::LoggedOut {
+            self.tg_watch.prompted = true;
             self.reload_all_places(cx);
-            self.sidebar.update(cx, |s, cx| s.refresh_arc_stats(cx));
-            let local_drives = SettingsStore::global(cx)
-                .read(cx)
-                .settings
-                .enable_local_drives;
-            if !local_drives {
-                self.open_tg_auth(TgAuthState::WaitPhoneNumber, None, window, cx);
-            }
+            self.sidebar
+                .update(cx, super::sidebar::Sidebar::refresh_arc_stats);
+            let next_state = match TgRuntime::status(cx) {
+                TgSessionStatus::LibraryMissing { reason } => TgAuthState::LibraryMissing {
+                    reason: Some(reason),
+                },
+                _ => TgAuthState::WaitPhoneNumber,
+            };
+            self.open_tg_auth(next_state, None, window, cx);
         }
         cx.notify();
     }

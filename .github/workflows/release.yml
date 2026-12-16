@@ -103,6 +103,22 @@ jobs:
       # The installers (installer/arke.iss) need Inno Setup 6.7.4 or later (#406).
       - name: install Inno Setup
         uses: ./.github/actions/install-inno-setup # zizmor: ignore[self-repository] actionlint does not accept $/ yet; the checkout above is this commit
+      # Prebuilt TDLib shared library (`tdjson.dll`, ADR-0004) bundled into the x64 installer.
+      - name: fetch prebuilt TDLib (x64)
+        if: matrix.arch == 'x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://registry.npmjs.org/@prebuilt-tdlib/win32-x64/-/win32-x64-0.1008072.0.tgz"
+          expected_tgz="02d75e746ccf126f1c942472bd5279b5f9aeae77e6666623131f6afce22024f8"
+          expected_dll="32a08a95422315259654ef8857c2cebc419d8afa3795af105c84dcf778bf2501"
+          mkdir -p third_party/tdlib/win32-x64
+          curl -fsSL "$url" -o /tmp/tdlib-win32-x64.tgz
+          echo "$expected_tgz  /tmp/tdlib-win32-x64.tgz" | sha256sum -c -
+          tar -xzf /tmp/tdlib-win32-x64.tgz -C /tmp package/tdjson.dll
+          mv /tmp/package/tdjson.dll third_party/tdlib/win32-x64/tdjson.dll
+          echo "$expected_dll  third_party/tdlib/win32-x64/tdjson.dll" | sha256sum -c -
+          rm -rf /tmp/tdlib-win32-x64.tgz /tmp/package
       - name: build
         shell: bash
         env:
@@ -191,6 +207,31 @@ jobs:
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_NUMBER: ${{ inputs.number }}
         run: bash .github/release-tag.sh
+      - name: fetch prebuilt TDLib (Linux)
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [ "$ARCH" = "x86_64" ]; then
+            pkg="linux-x64-glibc"
+            out_dir="third_party/tdlib/linux-x64"
+            expected_tgz="78da56a1ce83b61f2a10047ad0ed26fcfba5e623e935b6ef4a3a9e6c0c061051"
+            expected_so="235c6eb447a27ef21ccc62446d8993c54f7a01833fe56ecfc25fb7c795b905fc"
+          else
+            pkg="linux-arm64-glibc"
+            out_dir="third_party/tdlib/linux-arm64"
+            expected_tgz="f33ac093be3f42593aedea4612b82da9ff6458a320612668f95779d04f13f4bb"
+            expected_so="f5ef3715027324c3f9924b79af6e9e55221303b82b0547c92c29852d05a0711f"
+          fi
+          url="https://registry.npmjs.org/@prebuilt-tdlib/${pkg}/-/${pkg}-0.1008072.0.tgz"
+          mkdir -p "$out_dir"
+          curl -fsSL "$url" -o /tmp/tdlib-linux.tgz
+          echo "$expected_tgz  /tmp/tdlib-linux.tgz" | sha256sum -c -
+          tar -xzf /tmp/tdlib-linux.tgz -C /tmp package/libtdjson.so
+          mv /tmp/package/libtdjson.so "$out_dir/libtdjson.so"
+          echo "$expected_so  $out_dir/libtdjson.so" | sha256sum -c -
+          rm -rf /tmp/tdlib-linux.tgz /tmp/package
       - name: build
         shell: bash
         env:

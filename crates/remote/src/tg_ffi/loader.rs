@@ -36,6 +36,11 @@ pub struct TdLibSearchConfig {
     pub configured_path: Option<PathBuf>,
     /// Whether to look in the directory containing the running executable.
     pub search_exe_dir: bool,
+    /// Additional directories (or explicit file paths) searched after the executable directory and
+    /// before falling back to the OS dynamic loader search path (`PATH` / `LD_LIBRARY_PATH`),
+    /// such as the managed per-user runtime directory (`%LOCALAPPDATA%\ARC Drive\tdlib`) or
+    /// standard installation folders.
+    pub extra_search_dirs: Vec<PathBuf>,
     /// Whether to fall back to the OS dynamic loader search path (`PATH` / `LD_LIBRARY_PATH`).
     pub search_system_path: bool,
 }
@@ -45,6 +50,7 @@ impl Default for TdLibSearchConfig {
         Self {
             configured_path: None,
             search_exe_dir: true,
+            extra_search_dirs: Vec::new(),
             search_system_path: true,
         }
     }
@@ -57,8 +63,17 @@ impl TdLibSearchConfig {
         Self {
             configured_path,
             search_exe_dir: true,
+            extra_search_dirs: Vec::new(),
             search_system_path: true,
         }
+    }
+
+    /// Attaches additional fallback directories (such as a managed app runtime folder or standard
+    /// installation directory) searched after the executable directory and before system `PATH`.
+    #[must_use]
+    pub fn with_extra_search_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.extra_search_dirs = dirs;
+        self
     }
 
     /// Creates a config that searches only the given explicit path (useful for deterministic tests
@@ -67,6 +82,7 @@ impl TdLibSearchConfig {
         Self {
             configured_path: Some(path.into()),
             search_exe_dir: false,
+            extra_search_dirs: Vec::new(),
             search_system_path: false,
         }
     }
@@ -77,7 +93,8 @@ impl TdLibSearchConfig {
     /// 1. Explicit `configured_path` (if set; if it is an existing directory, joins
     ///    [`TDJSON_LIB_NAME`]).
     /// 2. Executable directory + [`TDJSON_LIB_NAME`] (if `search_exe_dir` is `true`).
-    /// 3. Bare [`TDJSON_LIB_NAME`] for OS `PATH` resolution (if `search_system_path` is `true`).
+    /// 3. Each directory in `extra_search_dirs` + [`TDJSON_LIB_NAME`].
+    /// 4. Bare [`TDJSON_LIB_NAME`] for OS `PATH` resolution (if `search_system_path` is `true`).
     pub fn candidate_paths(&self, exe_dir: Option<&Path>) -> Vec<PathBuf> {
         let mut candidates = Vec::new();
 
@@ -94,6 +111,18 @@ impl TdLibSearchConfig {
             && let Some(dir) = exe_dir
         {
             push_unique(&mut candidates, dir.join(TDJSON_LIB_NAME));
+        }
+
+        for dir in &self.extra_search_dirs {
+            let path = if dir
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(TDJSON_LIB_NAME))
+            {
+                dir.clone()
+            } else {
+                dir.join(TDJSON_LIB_NAME)
+            };
+            push_unique(&mut candidates, path);
         }
 
         if self.search_system_path {
@@ -402,5 +431,30 @@ mod tests {
     fn empty_candidates_returns_library_not_found() {
         let err = DynamicTdJson::load_from_candidates(&[]).unwrap_err();
         assert!(matches!(err, TdError::LibraryNotFound { .. }));
+    }
+
+    #[test]
+    fn extra_search_dirs_run_after_exe_dir_and_before_system_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe_dir = temp.path().join("exe");
+        let managed = temp.path().join("managed");
+        let install = temp.path().join("install");
+
+        let config = TdLibSearchConfig::default().with_extra_search_dirs(vec![
+            managed.clone(),
+            exe_dir.clone(), // duplicate of exe_dir must be deduplicated
+            install.clone(),
+        ]);
+        let paths = config.candidate_paths(Some(&exe_dir));
+
+        assert_eq!(
+            paths,
+            vec![
+                exe_dir.join(TDJSON_LIB_NAME),
+                managed.join(TDJSON_LIB_NAME),
+                install.join(TDJSON_LIB_NAME),
+                PathBuf::from(TDJSON_LIB_NAME),
+            ]
+        );
     }
 }

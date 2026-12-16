@@ -522,8 +522,14 @@ impl Workspace {
             }
             if arke_core::remote::RemoteUrl::from_path(path).is_some_and(|u| u.scheme.is_telegram())
             {
-                items.push(row(t!("tg_drive.sign_out"), SidebarAction::TgSignOut));
-                items.push(row(t!("tg_drive.sign_in"), SidebarAction::TgSignIn));
+                if crate::tg_bridge::TgRuntime::is_connected(cx) {
+                    items.push(row(t!("tg_drive.sign_out"), SidebarAction::TgSignOut));
+                } else {
+                    items.push(row(t!("tg_drive.sign_in"), SidebarAction::TgSignIn));
+                    if crate::tg_bridge::TgRuntime::has_local_account_data(cx) {
+                        items.push(row(t!("tg_drive.sign_out"), SidebarAction::TgSignOut));
+                    }
+                }
             }
             if settings.remote_places.iter().any(|p| p.url == path) {
                 // Only offered once plain http was allowed for it, so the choice stays visible

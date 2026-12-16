@@ -314,19 +314,7 @@ pub(crate) fn open_explorer_window(
         focus: true,
         on_folder: false,
     };
-    let is_bench = bench.is_some();
     let handle = open_workspace_window(cx, services, start, bench, started_at, received)?;
-    if crate::tg_bridge::TgRuntime::needs_auth_gate(local_drives, cx) && !is_bench {
-        let _ = handle.update(cx, |workspace, window, cx| {
-            let view = workspace.active_view().clone();
-            workspace.open_tg_auth(
-                crate::tg_auth::TgAuthState::Loading,
-                Some((view, PathBuf::from(crate::tg_bridge::TG_DRIVE_ROOT))),
-                window,
-                cx,
-            );
-        });
-    }
     // The pinned tabs in front of the last folder (#1107); a start on Home gets them as it
     // switches there (`restore.rs`).
     if let Some(pinned) = pinned.filter(|_| !start_default) {

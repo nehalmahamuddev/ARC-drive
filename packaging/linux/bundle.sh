@@ -54,6 +54,16 @@ video_host="$(dirname "$program")/arke-video-host"
     exit 1
 }
 install -Dm755 "$video_host" "$app/bin/arke-video-host"
+# Bundle prebuilt TDLib (`libtdjson.so`) beside the binary when present so ARC Drive works out of
+# the box without a first-run download.
+tdjson_dir="linux-x64"
+if [ "$arch" = "aarch64" ]; then tdjson_dir="linux-arm64"; fi
+for candidate in "$(dirname "$program")/libtdjson.so" "$root/third_party/tdlib/$tdjson_dir/libtdjson.so"; do
+    if [ -f "$candidate" ]; then
+        install -Dm644 "$candidate" "$app/bin/libtdjson.so"
+        break
+    fi
+done
 "$app/bin/arke" --desktop-entry >"$work/entry.desktop"
 install -Dm644 "$work/entry.desktop" "$app/share/applications/$app_id.desktop"
 # The polkit action for "Continue as administrator" (`arke --admin-helper` as root), for the
