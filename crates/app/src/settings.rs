@@ -39,6 +39,35 @@ pub(crate) const MIN_ARC_DRIVE_CACHE_MAX_GB: u64 = 1;
 pub(crate) const MAX_ARC_DRIVE_CACHE_MAX_GB: u64 = 1024;
 /// Preset ARC Drive `Content Cache` budgets offered in Settings (GiB).
 pub(crate) const ARC_DRIVE_CACHE_PRESETS_GB: [u64; 6] = [2, 5, 10, 20, 50, 100];
+/// Drive letter options offered in Settings (`None` = Auto, followed by `A`–`Z` excluding `C`).
+pub(crate) const ARC_DRIVE_LETTER_OPTIONS: [Option<char>; 26] = [
+    None,
+    Some('A'),
+    Some('B'),
+    Some('D'),
+    Some('E'),
+    Some('F'),
+    Some('G'),
+    Some('H'),
+    Some('I'),
+    Some('J'),
+    Some('K'),
+    Some('L'),
+    Some('M'),
+    Some('N'),
+    Some('O'),
+    Some('P'),
+    Some('Q'),
+    Some('R'),
+    Some('S'),
+    Some('T'),
+    Some('U'),
+    Some('V'),
+    Some('W'),
+    Some('X'),
+    Some('Y'),
+    Some('Z'),
+];
 
 /// Where a pin ended up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -969,6 +998,9 @@ pub(crate) struct Settings {
     pub(crate) enable_local_drives: bool,
     /// Maximum disk budget for the ARC Drive `Content Cache` in GiB (default: 10 GiB).
     pub(crate) arc_drive_cache_max_gb: u64,
+    /// Preferred Windows virtual drive letter (`A`–`Z`, excluding `C`), or `None` to auto-select
+    /// the first free drive letter (`A:\` or next available).
+    pub(crate) arc_drive_letter: Option<char>,
     /// Network locations added to global search by the user. One index each; the last index is used when offline.
     pub(crate) search_network: Vec<PathBuf>,
     /// Also add network drives and recently opened shares to global search automatically.
@@ -1316,6 +1348,7 @@ impl Default for Settings {
             home_recent_files: true,
             enable_local_drives: true,
             arc_drive_cache_max_gb: DEFAULT_ARC_DRIVE_CACHE_MAX_GB,
+            arc_drive_letter: None,
             net_places: Vec::new(),
             net_places_removed: Vec::new(),
             remote_places: Vec::new(),
@@ -1592,6 +1625,14 @@ impl Settings {
         self.arc_drive_cache_max_gb
             .clamp(MIN_ARC_DRIVE_CACHE_MAX_GB, MAX_ARC_DRIVE_CACHE_MAX_GB)
             .saturating_mul(1024 * 1024 * 1024)
+    }
+
+    /// Configured preferred ARC Drive virtual drive letter, normalized to uppercase `A`–`Z`
+    /// excluding system drive `C`, or `None` for automatic free-letter selection.
+    pub(crate) fn arc_drive_letter_normalized(&self) -> Option<char> {
+        self.arc_drive_letter
+            .map(|ch| ch.to_ascii_uppercase())
+            .filter(|ch| ch.is_ascii_uppercase() && *ch != 'C')
     }
 
     /// Tiles currently visible in the sidebar (hides local quick-access folders when
@@ -4572,5 +4613,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(zero.arc_drive_cache_max_bytes(), 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn arc_drive_letter_defaults_to_auto_and_normalizes_valid_letters() {
+        let default = Settings::default();
+        assert_eq!(default.arc_drive_letter, None);
+        assert_eq!(default.arc_drive_letter_normalized(), None);
+
+        let parsed = parse_settings(
+            br#"{"arc_drive_letter": "g"}"#,
+            Path::new("settings.json"),
+        )
+        .unwrap();
+        assert_eq!(parsed.arc_drive_letter_normalized(), Some('G'));
+
+        let bytes = serde_json::to_vec(&parsed).unwrap();
+        let reloaded = parse_settings(&bytes, Path::new("settings.json")).unwrap();
+        assert_eq!(reloaded.arc_drive_letter_normalized(), Some('G'));
+
+        // System drive C: and non-letter values fall back safely to Auto (None).
+        let system_c = parse_settings(
+            br#"{"arc_drive_letter": "C"}"#,
+            Path::new("settings.json"),
+        )
+        .unwrap();
+        assert_eq!(system_c.arc_drive_letter_normalized(), None);
+
+        let invalid = parse_settings(
+            br#"{"arc_drive_letter": "9"}"#,
+            Path::new("settings.json"),
+        )
+        .unwrap();
+        assert_eq!(invalid.arc_drive_letter_normalized(), None);
     }
 }

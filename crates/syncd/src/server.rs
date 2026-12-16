@@ -168,6 +168,12 @@ impl IpcServer {
                         &ack_or_error(self.daemon.free_up_space(&drive_path)),
                     )?;
                 }
+                Request::SetDriveLetter { letter } => {
+                    write_reply(stream, &ack_or_error(self.daemon.set_drive_letter(letter)))?;
+                }
+                Request::UnmountDrive => {
+                    write_reply(stream, &ack_or_error(self.daemon.unmount_drive()))?;
+                }
                 Request::Shutdown => {
                     write_reply(stream, &Reply::Ack)?;
                     self.daemon.shutdown(SHUTDOWN_FLUSH_TIMEOUT);
@@ -790,6 +796,120 @@ mod tests {
         server.stop();
         daemon.shutdown(Duration::from_secs(1));
         let _ = handle.join();
+        Ok(())
+    }
+
+    #[test]
+    fn ipc_mounts_remounts_and_unmounts_virtual_drive_and_updates_status() -> io::Result<()> {
+        use crate::mount::{
+            DriveLetter, DriveProbe, MountError, MountManager, MountedVolume, VolumeMounter,
+        };
+        use crate::vfs::{ReadOnlyVfs, VfsBackend, VfsError, VfsNodeInfo, VfsVolumeInfo};
+
+        struct MiniVfs;
+        impl VfsBackend for MiniVfs {
+            fn stat(&self, drive_path: &str) -> Result<VfsNodeInfo, VfsError> {
+                Ok(VfsNodeInfo::directory(drive_path, drive_path, 0, 0))
+            }
+            fn list_dir(&self, _drive_path: &str) -> Result<Vec<VfsNodeInfo>, VfsError> {
+                Ok(Vec::new())
+            }
+            fn hydrate(&self, drive_path: &str) -> Result<std::path::PathBuf, VfsError> {
+                Err(VfsError::NotFound(drive_path.to_owned()))
+            }
+            fn volume_info(&self) -> Result<VfsVolumeInfo, VfsError> {
+                Ok(VfsVolumeInfo {
+                    total_bytes: 1024,
+                    free_bytes: 1024,
+                    label: "ARC Drive".to_owned(),
+                })
+            }
+        }
+
+        struct MiniProbe(Arc<std::sync::atomic::AtomicU32>);
+        impl DriveProbe for MiniProbe {
+            fn in_use_mask(&self) -> u32 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        struct MiniVol {
+            letter: DriveLetter,
+            mask: Arc<std::sync::atomic::AtomicU32>,
+            unmounts: Arc<AtomicUsize>,
+        }
+        impl MountedVolume for MiniVol {
+            fn drive_letter(&self) -> DriveLetter {
+                self.letter
+            }
+            fn unmount(self: Box<Self>) -> Result<(), MountError> {
+                self.mask.fetch_and(!self.letter.bit(), Ordering::SeqCst);
+                self.unmounts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct MiniMounter {
+            mask: Arc<std::sync::atomic::AtomicU32>,
+            unmounts: Arc<AtomicUsize>,
+        }
+        impl VolumeMounter for MiniMounter {
+            fn mount(
+                &self,
+                letter: DriveLetter,
+                _vfs: Arc<ReadOnlyVfs>,
+            ) -> Result<Box<dyn MountedVolume>, MountError> {
+                self.mask.fetch_or(letter.bit(), Ordering::SeqCst);
+                Ok(Box::new(MiniVol {
+                    letter,
+                    mask: Arc::clone(&self.mask),
+                    unmounts: Arc::clone(&self.unmounts),
+                }))
+            }
+        }
+
+        let ep = unique_endpoint("mount_ipc")?;
+        let backend = TestBackend::new(0);
+        let mask = Arc::new(std::sync::atomic::AtomicU32::new(
+            DriveLetter::new('C').unwrap().bit(),
+        ));
+        let unmounts = Arc::new(AtomicUsize::new(0));
+        let mgr = MountManager::new(
+            ReadOnlyVfs::new(Arc::new(MiniVfs)),
+            Arc::new(MiniMounter {
+                mask: Arc::clone(&mask),
+                unmounts: Arc::clone(&unmounts),
+            }),
+            Arc::new(MiniProbe(Arc::clone(&mask))),
+        );
+
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        daemon.attach_mount_manager(Arc::clone(&mgr));
+
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+
+        let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+        assert_eq!(client.status()?.mounted_drive, None);
+
+        // Auto-select free drive letter (A:\).
+        client.set_drive_letter(None)?;
+        assert_eq!(client.status()?.mounted_drive.as_deref(), Some(r"A:\"));
+
+        // Change drive letter in Settings -> cleanly unmounts A:\ and remounts G:\.
+        client.set_drive_letter(Some('G'))?;
+        assert_eq!(client.status()?.mounted_drive.as_deref(), Some(r"G:\"));
+        assert_eq!(unmounts.load(Ordering::SeqCst), 1);
+
+        // Graceful daemon shutdown cleanly unmounts G:\ without data loss.
+        client.shutdown()?;
+        drop(client);
+        let _ = handle.join();
+        assert_eq!(unmounts.load(Ordering::SeqCst), 2);
+        assert_eq!(mgr.mounted_drive_letter(), None);
         Ok(())
     }
 }

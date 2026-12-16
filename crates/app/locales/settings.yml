@@ -3330,6 +3330,42 @@ settings.arc_drive_cache_gb_value:
   fr: "%{n} Gio"
   ko: "%{n} GiB"
   th: "%{n} GiB"
+settings.arc_drive_letter:
+  en: ARC Drive letter
+  zh-TW: ARC Drive 磁碟機代號
+  zh-CN: ARC Drive 驱动器号
+  de: ARC Drive-Laufwerksbuchstabe
+  es: Letra de unidad de ARC Drive
+  pt-BR: Letra da unidade do ARC Drive
+  ja: ARC Drive のドライブ文字
+  ru: Буква диска ARC Drive
+  fr: Lettre de lecteur ARC Drive
+  ko: ARC Drive 드라이브 문자
+  th: อักษรไดรฟ์ ARC Drive
+settings.arc_drive_letter_desc:
+  en: "Windows drive letter where ARC Drive mounts as a virtual drive"
+  zh-TW: "ARC Drive 掛載為虛擬磁碟機所使用的 Windows 磁碟機代號"
+  zh-CN: "ARC Drive 挂载为虚拟驱动器所使用的 Windows 驱动器号"
+  de: "Windows-Laufwerksbuchstabe, unter dem ARC Drive als virtuelles Laufwerk eingebunden wird"
+  es: "Letra de unidad de Windows donde se monta ARC Drive como unidad virtual"
+  pt-BR: "Letra de unidade do Windows onde o ARC Drive é montado como unidade virtual"
+  ja: "ARC Drive を仮想ドライブとしてマウントする Windows ドライブ文字"
+  ru: "Буква диска Windows, под которой ARC Drive подключается как виртуальный диск"
+  fr: "Lettre de lecteur Windows sous laquelle ARC Drive est monté comme lecteur virtuel"
+  ko: "ARC Drive가 가상 드라이브로 마운트되는 Windows 드라이브 문자"
+  th: "อักษรไดรฟ์ Windows ที่ใช้เมานต์ ARC Drive เป็นไดรฟ์เสมือน"
+settings.arc_drive_letter_auto:
+  en: Auto
+  zh-TW: 自動
+  zh-CN: 自动
+  de: Automatisch
+  es: Automático
+  pt-BR: Automático
+  ja: 自動
+  ru: Авто
+  fr: Automatique
+  ko: 자동
+  th: อัตโนมัติ
 settings.about_tagline:
   en: Personal desktop cloud drive powered by Telegram
   zh-TW: 由 Telegram 驅動的個人桌面雲端硬碟

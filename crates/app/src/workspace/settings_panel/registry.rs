@@ -1026,6 +1026,16 @@ pub(super) static ROWS: &[Row] = &[
         tabs_sidebar::format_cache_budget_gb(s.arc_drive_cache_max_gb)
     })),
     Row::new(
+        (P::SidebarHome, G::Sidebar, 19),
+        "arc-drive-letter",
+        "settings.arc_drive_letter",
+        tabs_sidebar::arc_drive_letter,
+    )
+    .words(&["arc drive", "virtual drive", "mount", "drive letter", "winfsp"])
+    .holds(plain!(arc_drive_letter, |s| {
+        tabs_sidebar::format_drive_letter(s.arc_drive_letter_normalized())
+    })),
+    Row::new(
         (P::SidebarHome, G::Sidebar, 20),
         "sidebar-follow",
         "settings.sidebar_follow",

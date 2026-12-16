@@ -59,6 +59,8 @@ pub struct DaemonStatus {
     pub paused: bool,
     /// Number of durable jobs currently waiting in the SQLite `Upload Queue`.
     pub pending_uploads: u64,
+    /// Mounted Windows virtual drive root (e.g. `"A:\\"`), or `None` when unmounted.
+    pub mounted_drive: Option<String>,
     /// Most recent transient or terminal sync error, if any.
     pub last_error: Option<String>,
 }
@@ -104,6 +106,13 @@ pub enum Request {
         /// Canonical ARC Drive path (e.g. `"/Docs/spec.pdf"`).
         drive_path: String,
     },
+    /// Mount or remount the ARC Drive virtual volume on `letter` (or auto-select free letter when `None`).
+    SetDriveLetter {
+        /// Preferred uppercase ASCII letter (`A`–`Z`), or `None` for automatic selection.
+        letter: Option<char>,
+    },
+    /// Cleanly unmount the active ARC Drive virtual volume without deleting cloud data.
+    UnmountDrive,
     /// Request a graceful daemon shutdown (flushes pending `Manifest` changes before exiting).
     Shutdown,
 }
@@ -220,6 +229,9 @@ mod tests {
             Request::FreeUpSpace {
                 drive_path: "/Docs/spec.pdf".to_owned(),
             },
+            Request::SetDriveLetter { letter: Some('G') },
+            Request::SetDriveLetter { letter: None },
+            Request::UnmountDrive,
             Request::Shutdown,
         ];
         for req in requests {
@@ -235,6 +247,7 @@ mod tests {
             },
             paused: true,
             pending_uploads: 7,
+            mounted_drive: Some(r"A:\".to_owned()),
             last_error: Some("transient timeout".to_owned()),
         };
 

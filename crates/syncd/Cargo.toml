@@ -14,6 +14,11 @@ path = "src/lib.rs"
 name = "arke-syncd"
 path = "src/main.rs"
 
+[features]
+default = []
+# Enables native Windows virtual drive mounting via WinFsp (requires WinFsp SDK + LLVM/libclang + MSVC).
+winfsp = ["dep:winfsp"]
+
 [dependencies]
 arke-core.workspace = true
 arke-platform.workspace = true
@@ -25,6 +30,9 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winfsp = { version = "0.12", optional = true, features = ["delayload"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true

@@ -18,8 +18,10 @@ use arke_syncd::client::{DEFAULT_CONNECT_TIMEOUT, SyncClient, default_endpoint};
 use arke_syncd::daemon::{
     DEFAULT_SYNC_TICK, IdleBackend, LiveTelegramBackend, SyncBackend, SyncDaemon,
 };
+use arke_syncd::mount::{MountManager, SystemDriveProbe, UnavailableWinFspMounter, VolumeMounter};
 use arke_syncd::proto::ConnectionState;
 use arke_syncd::server::IpcServer;
+use arke_syncd::vfs::{ReadOnlyVfs, TelegramVfsBackend};
 
 const SESSION_MARKER_FILE: &str = ".session_verified";
 
@@ -94,7 +96,20 @@ fn tdlib_search_config() -> TdLibSearchConfig {
     }
 }
 
-fn build_backend(account_dir: PathBuf) -> Arc<dyn SyncBackend> {
+fn default_mounter() -> Arc<dyn VolumeMounter> {
+    #[cfg(all(windows, feature = "winfsp"))]
+    {
+        Arc::new(arke_syncd::vfs::winfsp_host::WinFspMounter)
+    }
+    #[cfg(not(all(windows, feature = "winfsp")))]
+    {
+        Arc::new(UnavailableWinFspMounter::new(
+            "build arke-syncd with --features winfsp and install WinFsp to mount a Windows drive letter",
+        ))
+    }
+}
+
+fn build_backend(account_dir: PathBuf) -> (Arc<dyn SyncBackend>, Option<Arc<MountManager>>) {
     let has_cached_session = account_dir.join(SESSION_MARKER_FILE).is_file()
         && account_dir.join("metadata.db").is_file();
     let cfg = TelegramDriveConfig::new(account_dir);
@@ -106,7 +121,12 @@ fn build_backend(account_dir: PathBuf) -> Arc<dyn SyncBackend> {
             if let Err(err) = drive.init_tdlib() {
                 log::warn!("arke-syncd TDLib init did not reach ready state yet: {err}");
             }
-            Arc::new(LiveTelegramBackend::new(drive, has_cached_session))
+            let vfs = ReadOnlyVfs::new(Arc::new(TelegramVfsBackend::new(Arc::clone(&drive))));
+            let mount = MountManager::new(vfs, default_mounter(), Arc::new(SystemDriveProbe));
+            (
+                Arc::new(LiveTelegramBackend::new(drive, has_cached_session)),
+                Some(mount),
+            )
         }
         Err(err) => {
             log::info!("arke-syncd starting in idle/offline mode (TDLib unavailable: {err})");
@@ -117,7 +137,7 @@ fn build_backend(account_dir: PathBuf) -> Arc<dyn SyncBackend> {
             } else {
                 ConnectionState::SignedOut { expired: false }
             };
-            Arc::new(IdleBackend::new(state))
+            (Arc::new(IdleBackend::new(state)), None)
         }
     }
 }
@@ -137,8 +157,14 @@ fn run_daemon(args: &[String]) -> ExitCode {
         }
     };
 
-    let backend = build_backend(account_dir);
+    let (backend, mount_mgr) = build_backend(account_dir);
     let daemon = SyncDaemon::start(backend, DEFAULT_SYNC_TICK);
+    if let Some(mgr) = mount_mgr {
+        daemon.attach_mount_manager(mgr);
+        if let Err(err) = daemon.set_drive_letter(None) {
+            log::info!("arke-syncd startup virtual drive auto-mount skipped: {err}");
+        }
+    }
     let server = IpcServer::new(Arc::clone(&daemon), &endpoint);
     log::info!("arke-syncd listening on {endpoint}");
 

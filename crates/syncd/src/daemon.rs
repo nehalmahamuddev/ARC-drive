@@ -12,6 +12,7 @@ use arke_remote::tg_ffi::AuthState;
 use parking_lot::Mutex;
 use thiserror::Error;
 
+use crate::mount::{DriveLetter, MountManager};
 use crate::proto::{ConnectionState, DaemonEvent, DaemonStatus};
 
 /// Default interval between background `Upload Queue` / `Manifest` sync ticks.
@@ -358,6 +359,7 @@ struct DaemonInner {
 /// Owns the single-account background sync loop and broadcasts live status updates to IPC clients.
 pub struct SyncDaemon {
     backend: Arc<dyn SyncBackend>,
+    mount: Mutex<Option<Arc<MountManager>>>,
     paused: AtomicBool,
     shutting_down: AtomicBool,
     inner: Mutex<DaemonInner>,
@@ -387,11 +389,13 @@ impl SyncDaemon {
             connection: backend.connection_state(),
             paused: initially_paused,
             pending_uploads: backend.pending_uploads(),
+            mounted_drive: None,
             last_error: None,
         };
         let (cmd_tx, cmd_rx) = flume::unbounded();
         let daemon = Arc::new(Self {
             backend,
+            mount: Mutex::new(None),
             paused: AtomicBool::new(initially_paused),
             shutting_down: AtomicBool::new(false),
             inner: Mutex::new(DaemonInner {
@@ -454,6 +458,40 @@ impl SyncDaemon {
     /// Evicts `drive_path` from the `Content Cache` (`Free up space`), rejecting dirty items.
     pub fn free_up_space(&self, drive_path: &str) -> Result<(), SyncError> {
         self.backend.free_up_space(drive_path)
+    }
+
+    /// Attaches a virtual drive [`MountManager`] to this daemon and refreshes status.
+    pub fn attach_mount_manager(&self, manager: Arc<MountManager>) {
+        *self.mount.lock() = Some(manager);
+        self.refresh_status(ErrorUpdate::Keep);
+    }
+
+    /// Mounts or cleanly remounts the virtual drive on `letter` (or auto-selects when `None`).
+    pub fn set_drive_letter(&self, letter: Option<char>) -> Result<(), SyncError> {
+        let parsed = letter
+            .map(DriveLetter::new)
+            .transpose()
+            .map_err(|err| SyncError::Backend(err.to_string()))?;
+        let manager =
+            self.mount.lock().clone().ok_or_else(|| {
+                SyncError::Backend("virtual drive mounter not configured".to_owned())
+            })?;
+        manager
+            .remount(parsed)
+            .map_err(|err| SyncError::Backend(err.to_string()))?;
+        self.refresh_status(ErrorUpdate::Keep);
+        Ok(())
+    }
+
+    /// Cleanly unmounts the virtual drive without touching cloud data or `Trash`.
+    pub fn unmount_drive(&self) -> Result<(), SyncError> {
+        let manager = self.mount.lock().clone();
+        if let Some(mgr) = manager {
+            mgr.unmount()
+                .map_err(|err| SyncError::Backend(err.to_string()))?;
+        }
+        self.refresh_status(ErrorUpdate::Keep);
+        Ok(())
     }
 
     /// Subscribes to live [`DaemonEvent`] transitions. Disconnected receivers are pruned
@@ -541,6 +579,11 @@ impl SyncDaemon {
     }
 
     fn finish_shutdown(&self) {
+        if let Some(mgr) = self.mount.lock().clone()
+            && let Err(err) = mgr.unmount()
+        {
+            log::warn!("arke-syncd virtual drive unmount on shutdown failed: {err}");
+        }
         if let Err(err) = self.backend.flush_manifest() {
             log::warn!("arke-syncd manifest flush on shutdown failed: {err}");
         }
@@ -551,6 +594,12 @@ impl SyncDaemon {
         let connection = self.backend.connection_state();
         let pending_uploads = self.backend.pending_uploads();
         let paused = self.paused.load(Ordering::SeqCst);
+        let mounted_drive = self
+            .mount
+            .lock()
+            .as_ref()
+            .and_then(|mgr| mgr.mounted_drive_letter())
+            .map(DriveLetter::root_path);
 
         let changed = {
             let mut guard = self.inner.lock();
@@ -563,6 +612,7 @@ impl SyncDaemon {
                 connection,
                 paused,
                 pending_uploads,
+                mounted_drive,
                 last_error,
             };
             if guard.status == next {

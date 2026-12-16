@@ -13,7 +13,9 @@ use rust_i18n::t;
 use super::rows::{card, choice, switch};
 use super::{Page, SettingsPanel};
 use crate::assets::Icon;
-use crate::settings::{ARC_DRIVE_CACHE_PRESETS_GB, LastTabAction, NewTabAction, TabLayout};
+use crate::settings::{
+    ARC_DRIVE_CACHE_PRESETS_GB, ARC_DRIVE_LETTER_OPTIONS, LastTabAction, NewTabAction, TabLayout,
+};
 
 /// Side or top.
 pub(super) fn tab_layout_options() -> [(TabLayout, Cow<'static, str>); 2] {
@@ -161,6 +163,30 @@ pub(super) fn arc_drive_cache_max_gb(p: &Page<'_>, _: &mut Context<SettingsPanel
             &ARC_DRIVE_CACHE_PRESETS_GB.map(|gb| (gb, format_cache_budget_gb(gb))),
             p.s.arc_drive_cache_max_gb,
             |st, gb: u64| st.arc_drive_cache_max_gb = gb,
+            p.ui,
+        ),
+    )
+}
+
+/// Formats an ARC Drive virtual drive letter choice (`Auto` or `A:\`..`Z:\`).
+pub(super) fn format_drive_letter(letter: Option<char>) -> Cow<'static, str> {
+    match letter {
+        Some(ch) => Cow::Owned(format!("{ch}:\\")),
+        None => t!("settings.arc_drive_letter_auto"),
+    }
+}
+
+/// Preferred Windows drive letter for the mounted ARC Drive virtual volume (`Auto` by default).
+pub(super) fn arc_drive_letter(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Drive,
+        t!("settings.arc_drive_letter"),
+        Some(t!("settings.arc_drive_letter_desc")),
+        choice(
+            "arc-drive-letter",
+            &ARC_DRIVE_LETTER_OPTIONS.map(|opt| (opt, format_drive_letter(opt))),
+            p.s.arc_drive_letter_normalized(),
+            |st, letter: Option<char>| st.arc_drive_letter = letter,
             p.ui,
         ),
     )

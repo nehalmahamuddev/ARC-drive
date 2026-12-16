@@ -1556,29 +1556,35 @@ impl TgRuntime {
             Arc::new(LiveTgAuthBridge::from_coordinator(Arc::clone(&coordinator)));
 
         let settings_sub = crate::settings::SettingsStore::try_global(cx).map(|settings_entity| {
-            let mut last_budget_bytes = settings_entity
-                .read(cx)
-                .settings
-                .arc_drive_cache_max_bytes();
-            // Push the persisted Settings budget at startup so `arke-syncd` converges even if the
-            // user changed it while the daemon was stopped.
+            let initial = &settings_entity.read(cx).settings;
+            let mut last_budget_bytes = initial.arc_drive_cache_max_bytes();
+            let mut last_drive_letter = initial.arc_drive_letter_normalized();
+            // Push persisted Settings at startup so `arke-syncd` converges even if changed offline.
             syncd.set_cache_budget(last_budget_bytes);
+            syncd.set_drive_letter(last_drive_letter);
             let coordinator_for_budget = Arc::clone(&coordinator);
             cx.observe(&settings_entity, move |entity, cx| {
-                let next_bytes = entity.read(cx).settings.arc_drive_cache_max_bytes();
-                if next_bytes == last_budget_bytes {
-                    return;
+                let s = &entity.read(cx).settings;
+                let next_bytes = s.arc_drive_cache_max_bytes();
+                let next_letter = s.arc_drive_letter_normalized();
+                if next_bytes != last_budget_bytes {
+                    last_budget_bytes = next_bytes;
+                    if let Some(rt) = cx.try_global::<Self>() {
+                        rt.syncd.set_cache_budget(next_bytes);
+                    }
+                    if let Some(drive) = coordinator_for_budget.drive() {
+                        crate::explorer::spawn_thread("tg-cache-budget", move || {
+                            if let Err(err) = drive.set_content_cache_max_bytes(next_bytes) {
+                                log::warn!("failed to apply ARC Drive cache budget: {err}");
+                            }
+                        });
+                    }
                 }
-                last_budget_bytes = next_bytes;
-                if let Some(rt) = cx.try_global::<Self>() {
-                    rt.syncd.set_cache_budget(next_bytes);
-                }
-                if let Some(drive) = coordinator_for_budget.drive() {
-                    crate::explorer::spawn_thread("tg-cache-budget", move || {
-                        if let Err(err) = drive.set_content_cache_max_bytes(next_bytes) {
-                            log::warn!("failed to apply ARC Drive cache budget: {err}");
-                        }
-                    });
+                if next_letter != last_drive_letter {
+                    last_drive_letter = next_letter;
+                    if let Some(rt) = cx.try_global::<Self>() {
+                        rt.syncd.set_drive_letter(next_letter);
+                    }
                 }
             })
         });

@@ -195,6 +195,16 @@ impl SyncClient {
         })
     }
 
+    /// Mounts or cleanly remounts the ARC Drive virtual volume on `letter` (or auto-selects when `None`).
+    pub fn set_drive_letter(&mut self, letter: Option<char>) -> io::Result<()> {
+        self.send_ack(Request::SetDriveLetter { letter })
+    }
+
+    /// Cleanly unmounts the ARC Drive virtual volume without touching cloud data.
+    pub fn unmount_drive(&mut self) -> io::Result<()> {
+        self.send_ack(Request::UnmountDrive)
+    }
+
     /// Requests a graceful shutdown of `arke-syncd`.
     pub fn shutdown(&mut self) -> io::Result<()> {
         self.send_ack(Request::Shutdown)

@@ -122,12 +122,30 @@ impl SyncDaemonBridge {
 
     /// Sends an updated `Content Cache` byte budget to `arke-syncd` off the UI thread.
     pub(crate) fn set_cache_budget(&self, max_bytes: u64) {
+        self.send_ipc("syncd-ipc-cache-budget", "set_cache_budget", move |c| {
+            c.set_cache_budget(max_bytes)
+        });
+    }
+
+    /// Requests `arke-syncd` to mount or cleanly remount ARC Drive on `letter` (`None` = auto).
+    pub(crate) fn set_drive_letter(&self, letter: Option<char>) {
+        self.send_ipc("syncd-ipc-drive-letter", "set_drive_letter", move |c| {
+            c.set_drive_letter(letter)
+        });
+    }
+
+    fn send_ipc(
+        &self,
+        thread_name: &'static str,
+        op_name: &'static str,
+        call: impl FnOnce(&mut SyncClient) -> std::io::Result<()> + Send + 'static,
+    ) {
         let endpoint = self.endpoint.clone();
-        crate::explorer::spawn_thread("syncd-ipc-cache-budget", move || {
+        crate::explorer::spawn_thread(thread_name, move || {
             if let Err(err) = SyncClient::connect(&endpoint, DEFAULT_CONNECT_TIMEOUT)
-                .and_then(|mut client| client.set_cache_budget(max_bytes))
+                .and_then(|mut client| call(&mut client))
             {
-                log::debug!("arke-syncd set_cache_budget skipped: {err}");
+                log::warn!("arke-syncd {op_name} failed: {err}");
             }
         });
     }
