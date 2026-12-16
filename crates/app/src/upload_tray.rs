@@ -36,9 +36,9 @@ const TICK_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum completed/cancelled/failed rows retained before older finished rows drop.
 const MAX_ITEMS: usize = 64;
 
-/// Google Drive-style success green that reads cleanly on both dark and light surfaces.
+/// Success badge color using the theme's signal token.
 fn success_green() -> gpui::Rgba {
-    rgb(0x34a853)
+    theme::signal()
 }
 
 /// Global channel from background upload threads into GPUI's foreground [`UploadTrayStore`].
@@ -811,7 +811,7 @@ fn done_badge() -> AnyElement {
             svg()
                 .path(Icon::Check.path())
                 .size(theme::scaled_px(12.))
-                .text_color(rgb(0xffffff)),
+                .text_color(theme::bg()),
         )
         .into_any_element()
 }

@@ -277,6 +277,9 @@ const STAYS_LOCAL: &[&str] = &[
     // The layout editor's choices of the pane bar's states: one stop of its own keyboard walk
     // each (the editor takes every key), lit by its cursor, not focusable controls.
     "workspace/edit_layout.rs chip",
+    // ARC Drive card action bar and upload tray row icon buttons: custom inline layouts.
+    "home.rs place_card_bar",
+    "upload_tray.rs icon_action_btn",
     // A pane bar button as the layout editor draws it, a picture to drag (its handle is the
     // editor's), never pressed.
     "workspace/edit_layout.rs bar_button",

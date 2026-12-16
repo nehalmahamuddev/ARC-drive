@@ -2,6 +2,13 @@
 
 由 `cargo xtask version` 根据 `.changeset/` 中的文件生成；英文版是 [CHANGELOG.md](CHANGELOG.md)。
 
+## 0.13.2 (2026-12-16)
+
+### 新特性
+
+- 新增 ARC Drive（Telegram Drive）运行时、登录验证、上传托盘、FTS5 搜索、实时编辑监听与冲突映射
+- 为 `nehalmahamuddev/ARC-drive` 配置 GitHub Releases CI/CD 与更新签名
+
 ## 0.13.1 (2026-12-15)
 
 ### 修复
