@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use arke_syncd::client::{SubscriptionMessage, SyncClient, default_endpoint};
+use arke_syncd::client::{
+    DEFAULT_CONNECT_TIMEOUT, SubscriptionMessage, SyncClient, default_endpoint,
+};
 use arke_syncd::proto::{DaemonEvent, DaemonStatus};
 use gpui::{App, AppContext as _, Context, Entity};
 use parking_lot::Mutex;
@@ -64,6 +66,7 @@ enum BridgeUpdate {
 
 /// Non-blocking IPC handle owned by [`crate::tg_bridge::TgRuntime`].
 pub(crate) struct SyncDaemonBridge {
+    endpoint: String,
     _store: Entity<SyncDaemonStore>,
     detached: Arc<AtomicBool>,
 }
@@ -104,15 +107,29 @@ impl SyncDaemonBridge {
         })
         .detach();
 
+        let worker_endpoint = endpoint.clone();
         let worker_detached = Arc::clone(&detached);
         crate::explorer::spawn_thread("syncd-ipc-sub", move || {
-            run_subscription_loop(&endpoint, &worker_detached, &latest, &tx);
+            run_subscription_loop(&worker_endpoint, &worker_detached, &latest, &tx);
         });
 
         Self {
+            endpoint,
             _store: store,
             detached,
         }
+    }
+
+    /// Sends an updated `Content Cache` byte budget to `arke-syncd` off the UI thread.
+    pub(crate) fn set_cache_budget(&self, max_bytes: u64) {
+        let endpoint = self.endpoint.clone();
+        crate::explorer::spawn_thread("syncd-ipc-cache-budget", move || {
+            if let Err(err) = SyncClient::connect(&endpoint, DEFAULT_CONNECT_TIMEOUT)
+                .and_then(|mut client| client.set_cache_budget(max_bytes))
+            {
+                log::debug!("arke-syncd set_cache_budget skipped: {err}");
+            }
+        });
     }
 
     /// Detaches `arke.exe` cleanly on window/app exit without stopping `arke-syncd`.

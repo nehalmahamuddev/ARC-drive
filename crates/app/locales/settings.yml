@@ -3294,6 +3294,42 @@ settings.enable_local_drives_desc:
   fr: "Afficher Ce PC, les disques locaux et les dossiers d'accès rapide dans Accueil et la barre latérale"
   ko: "홈과 사이드바에 내 PC, 로컬 디스크 및 빠른 실행 폴더 표시"
   th: "แสดงพีซีเครื่องนี้ ดิสก์ในเครื่อง และโฟลเดอร์การเข้าถึงด่วนในหน้าแรกและแถบด้านข้าง"
+settings.arc_drive_cache_max_gb:
+  en: ARC Drive cache limit
+  zh-TW: ARC Drive 快取上限
+  zh-CN: ARC Drive 缓存上限
+  de: ARC Drive Cache-Limit
+  es: Límite de caché de ARC Drive
+  pt-BR: Limite de cache do ARC Drive
+  ja: ARC Drive キャッシュ上限
+  ru: Лимит кэша ARC Drive
+  fr: Limite du cache ARC Drive
+  ko: ARC Drive 캐시 한도
+  th: ขีดจำกัดแคช ARC Drive
+settings.arc_drive_cache_max_gb_desc:
+  en: "Maximum local disk space for cached cloud files (pinned files stay cached)"
+  zh-TW: "快取雲端檔案可用的本機磁碟空間上限（已釘選檔案不會被自動清除）"
+  zh-CN: "缓存云端文件可用的本地磁盘空间上限（已固定文件不会被自动清除）"
+  de: "Maximaler lokaler Speicherplatz für zwischengespeicherte Cloud-Dateien (angepinnte Dateien bleiben erhalten)"
+  es: "Espacio máximo en disco local para archivos en la nube en caché (los archivos fijados permanecen en caché)"
+  pt-BR: "Espaço máximo em disco local para arquivos na nuvem em cache (arquivos fixados permanecem em cache)"
+  ja: "クラウド ファイルのキャッシュに使用する最大ローカル容量（ピン留めしたファイルは保持されます）"
+  ru: "Максимум места на диске для кэша облачных файлов (закреплённые файлы не удаляются)"
+  fr: "Espace disque local maximal pour les fichiers cloud en cache (les fichiers épinglés restent en cache)"
+  ko: "캐시된 클라우드 파일의 최대 로컬 디스크 용량(고정된 파일은 유지됩니다)"
+  th: "พื้นที่ดิสก์ในเครื่องสูงสุดสำหรับไฟล์คลาวด์ที่แคชไว้ (ไฟล์ที่ปักหมุดจะยังคงอยู่ในแคช)"
+settings.arc_drive_cache_gb_value:
+  en: "%{n} GiB"
+  zh-TW: "%{n} GiB"
+  zh-CN: "%{n} GiB"
+  de: "%{n} GiB"
+  es: "%{n} GiB"
+  pt-BR: "%{n} GiB"
+  ja: "%{n} GiB"
+  ru: "%{n} ГиБ"
+  fr: "%{n} Gio"
+  ko: "%{n} GiB"
+  th: "%{n} GiB"
 settings.about_tagline:
   en: Personal desktop cloud drive powered by Telegram
   zh-TW: 由 Telegram 驅動的個人桌面雲端硬碟

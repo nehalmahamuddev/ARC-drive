@@ -1016,6 +1016,16 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["local", "drives", "disks", "this pc"])
     .holds(on_off!(enable_local_drives)),
     Row::new(
+        (P::SidebarHome, G::Sidebar, 18),
+        "arc-drive-cache-max-gb",
+        "settings.arc_drive_cache_max_gb",
+        tabs_sidebar::arc_drive_cache_max_gb,
+    )
+    .words(&["arc drive", "cache", "storage", "offline", "limit"])
+    .holds(plain!(arc_drive_cache_max_gb, |s| {
+        tabs_sidebar::format_cache_budget_gb(s.arc_drive_cache_max_gb)
+    })),
+    Row::new(
         (P::SidebarHome, G::Sidebar, 20),
         "sidebar-follow",
         "settings.sidebar_follow",

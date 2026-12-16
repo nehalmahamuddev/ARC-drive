@@ -31,6 +31,14 @@ pub(crate) const RESTORED_WINDOWS_MAX: usize = 20;
 pub(crate) const RECENT_MAX: usize = 50;
 /// Max favorite tiles; further pins go to the list below.
 pub(crate) const FAVORITES_MAX: usize = 12;
+/// Default ARC Drive `Content Cache` disk budget in GiB (10 GiB).
+pub(crate) const DEFAULT_ARC_DRIVE_CACHE_MAX_GB: u64 = 10;
+/// Minimum allowed ARC Drive `Content Cache` disk budget in GiB.
+pub(crate) const MIN_ARC_DRIVE_CACHE_MAX_GB: u64 = 1;
+/// Maximum allowed ARC Drive `Content Cache` disk budget in GiB.
+pub(crate) const MAX_ARC_DRIVE_CACHE_MAX_GB: u64 = 1024;
+/// Preset ARC Drive `Content Cache` budgets offered in Settings (GiB).
+pub(crate) const ARC_DRIVE_CACHE_PRESETS_GB: [u64; 6] = [2, 5, 10, 20, 50, 100];
 
 /// Where a pin ended up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -959,6 +967,8 @@ pub(crate) struct Settings {
     /// Show local disks, quick-access local folders, and local drives in Home and the sidebar.
     /// Off by default in ARC Drive v1 (Telegram cloud-first); turning it on restores local browsing.
     pub(crate) enable_local_drives: bool,
+    /// Maximum disk budget for the ARC Drive `Content Cache` in GiB (default: 10 GiB).
+    pub(crate) arc_drive_cache_max_gb: u64,
     /// Network locations added to global search by the user. One index each; the last index is used when offline.
     pub(crate) search_network: Vec<PathBuf>,
     /// Also add network drives and recently opened shares to global search automatically.
@@ -1305,6 +1315,7 @@ impl Default for Settings {
             remember_commands: true,
             home_recent_files: true,
             enable_local_drives: true,
+            arc_drive_cache_max_gb: DEFAULT_ARC_DRIVE_CACHE_MAX_GB,
             net_places: Vec::new(),
             net_places_removed: Vec::new(),
             remote_places: Vec::new(),
@@ -1574,6 +1585,13 @@ impl Settings {
     /// paths (`tg://`, `sftp://`, `https://`, etc.) remain visible.
     pub(crate) fn path_visible_in_shell(&self, path: &Path) -> bool {
         self.enable_local_drives || arke_core::remote::is_remote(path)
+    }
+
+    /// Configured ARC Drive `Content Cache` disk budget in bytes, clamped to safe bounds.
+    pub(crate) fn arc_drive_cache_max_bytes(&self) -> u64 {
+        self.arc_drive_cache_max_gb
+            .clamp(MIN_ARC_DRIVE_CACHE_MAX_GB, MAX_ARC_DRIVE_CACHE_MAX_GB)
+            .saturating_mul(1024 * 1024 * 1024)
     }
 
     /// Tiles currently visible in the sidebar (hides local quick-access folders when
@@ -4528,5 +4546,31 @@ mod tests {
         assert_eq!(Settings::default().start_location, StartLocation::HomePage);
         let parsed = parse_settings(b"{}", Path::new("settings.json")).unwrap();
         assert_eq!(parsed.start_location, StartLocation::HomePage);
+    }
+
+    #[test]
+    fn arc_drive_cache_max_gb_defaults_to_10_and_persists_round_trip() {
+        let default = Settings::default();
+        assert_eq!(default.arc_drive_cache_max_gb, 10);
+        assert_eq!(default.arc_drive_cache_max_bytes(), 10 * 1024 * 1024 * 1024);
+
+        let parsed = parse_settings(
+            br#"{"arc_drive_cache_max_gb": 25}"#,
+            Path::new("settings.json"),
+        )
+        .unwrap();
+        assert_eq!(parsed.arc_drive_cache_max_gb, 25);
+        assert_eq!(parsed.arc_drive_cache_max_bytes(), 25 * 1024 * 1024 * 1024);
+
+        let bytes = serde_json::to_vec(&parsed).unwrap();
+        let reloaded = parse_settings(&bytes, Path::new("settings.json")).unwrap();
+        assert_eq!(reloaded.arc_drive_cache_max_gb, 25);
+
+        let zero = parse_settings(
+            br#"{"arc_drive_cache_max_gb": 0}"#,
+            Path::new("settings.json"),
+        )
+        .unwrap();
+        assert_eq!(zero.arc_drive_cache_max_bytes(), 1024 * 1024 * 1024);
     }
 }

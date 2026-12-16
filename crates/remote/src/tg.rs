@@ -37,6 +37,19 @@ pub const DEFAULT_TG_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
 /// Canonical virtual Trash folder path inside `tg://drive`.
 pub const TRASH_PATH: &str = "/.trash";
 
+/// Default retention window for soft-deleted items in virtual `Trash` (30 days in milliseconds).
+pub const TRASH_RETENTION_MS: i64 = 30 * 86_400_000;
+
+/// Outcome of an automated or manual 30-day `Trash` retention sweep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashPurgeReport {
+    /// Number of expired `Trash` entries removed from `Metadata Cache` and `Manifest`.
+    pub purged_entries: usize,
+    /// `telegram_message_id`s deleted from the `Drive Channel` after their `File Reference`
+    /// count across active folders and `Trash` reached zero.
+    pub deleted_message_ids: Vec<i64>,
+}
+
 /// Canonical virtual Inbox folder path inside `tg://drive` for unmanaged channel files.
 pub const INBOX_PATH: &str = crate::tg_store::INBOX_PATH;
 

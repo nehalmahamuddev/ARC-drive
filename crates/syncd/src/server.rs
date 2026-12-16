@@ -150,6 +150,24 @@ impl IpcServer {
                     self.daemon.resume();
                     write_reply(stream, &Reply::Ack)?;
                 }
+                Request::SetCacheBudget { max_bytes } => {
+                    write_reply(
+                        stream,
+                        &ack_or_error(self.daemon.set_cache_budget(max_bytes)),
+                    )?;
+                }
+                Request::PinToDevice { drive_path } => {
+                    write_reply(
+                        stream,
+                        &ack_or_error(self.daemon.pin_to_device(&drive_path)),
+                    )?;
+                }
+                Request::FreeUpSpace { drive_path } => {
+                    write_reply(
+                        stream,
+                        &ack_or_error(self.daemon.free_up_space(&drive_path)),
+                    )?;
+                }
                 Request::Shutdown => {
                     write_reply(stream, &Reply::Ack)?;
                     self.daemon.shutdown(SHUTDOWN_FLUSH_TIMEOUT);
@@ -191,6 +209,13 @@ impl IpcServer {
                 Err(flume::RecvTimeoutError::Disconnected) => return Ok(()),
             }
         }
+    }
+}
+
+fn ack_or_error(res: Result<(), crate::daemon::SyncError>) -> Reply {
+    match res {
+        Ok(()) => Reply::Ack,
+        Err(err) => Reply::Error(err.to_string()),
     }
 }
 
@@ -504,6 +529,9 @@ mod tests {
     struct TestBackend {
         pending: AtomicU64,
         flushes: AtomicUsize,
+        budget: AtomicU64,
+        pinned_paths: parking_lot::Mutex<Vec<String>>,
+        freed_paths: parking_lot::Mutex<Vec<String>>,
     }
 
     impl TestBackend {
@@ -511,6 +539,9 @@ mod tests {
             Arc::new(Self {
                 pending: AtomicU64::new(pending),
                 flushes: AtomicUsize::new(0),
+                budget: AtomicU64::new(0),
+                pinned_paths: parking_lot::Mutex::new(Vec::new()),
+                freed_paths: parking_lot::Mutex::new(Vec::new()),
             })
         }
     }
@@ -532,6 +563,21 @@ mod tests {
 
         fn flush_manifest(&self) -> Result<(), SyncError> {
             self.flushes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn set_cache_budget(&self, max_bytes: u64) -> Result<(), SyncError> {
+            self.budget.store(max_bytes, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn pin_to_device(&self, drive_path: &str) -> Result<(), SyncError> {
+            self.pinned_paths.lock().push(drive_path.to_owned());
+            Ok(())
+        }
+
+        fn free_up_space(&self, drive_path: &str) -> Result<(), SyncError> {
+            self.freed_paths.lock().push(drive_path.to_owned());
             Ok(())
         }
     }
@@ -715,6 +761,35 @@ mod tests {
         drop(first);
         // Once released, acquiring succeeds again.
         let _third = crate::sec::InstanceGuard::acquire(&name)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ipc_forwards_cache_budget_pin_and_free_up_space_commands() -> io::Result<()> {
+        let ep = unique_endpoint("cache_cmds")?;
+        let backend = TestBackend::new(0);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+
+        let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+        client.set_cache_budget(5 * 1024 * 1024 * 1024)?;
+        client.pin_to_device("/Docs/spec.pdf")?;
+        client.free_up_space("/Docs/spec.pdf")?;
+
+        assert_eq!(
+            backend.budget.load(Ordering::SeqCst),
+            5 * 1024 * 1024 * 1024
+        );
+        assert_eq!(backend.pinned_paths.lock().as_slice(), &["/Docs/spec.pdf"]);
+        assert_eq!(backend.freed_paths.lock().as_slice(), &["/Docs/spec.pdf"]);
+
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
         Ok(())
     }
 }

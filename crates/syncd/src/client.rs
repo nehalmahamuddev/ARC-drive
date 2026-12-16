@@ -176,6 +176,25 @@ impl SyncClient {
         self.send_ack(Request::Resume)
     }
 
+    /// Updates and persists the ARC Drive `Content Cache` maximum disk budget in bytes.
+    pub fn set_cache_budget(&mut self, max_bytes: u64) -> io::Result<()> {
+        self.send_ack(Request::SetCacheBudget { max_bytes })
+    }
+
+    /// Downloads and pins `drive_path` in the `Content Cache` (`Pin to device`).
+    pub fn pin_to_device(&mut self, drive_path: impl Into<String>) -> io::Result<()> {
+        self.send_ack(Request::PinToDevice {
+            drive_path: drive_path.into(),
+        })
+    }
+
+    /// Evicts `drive_path` from the local `Content Cache` (`Free up space`).
+    pub fn free_up_space(&mut self, drive_path: impl Into<String>) -> io::Result<()> {
+        self.send_ack(Request::FreeUpSpace {
+            drive_path: drive_path.into(),
+        })
+    }
+
     /// Requests a graceful shutdown of `arke-syncd`.
     pub fn shutdown(&mut self) -> io::Result<()> {
         self.send_ack(Request::Shutdown)

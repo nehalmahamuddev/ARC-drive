@@ -17,6 +17,9 @@ use crate::proto::{ConnectionState, DaemonEvent, DaemonStatus};
 /// Default interval between background `Upload Queue` / `Manifest` sync ticks.
 pub const DEFAULT_SYNC_TICK: Duration = Duration::from_secs(5);
 
+/// Default interval between automated 30-day `Trash` retention purges (24 hours).
+pub const TRASH_SWEEP_INTERVAL: Duration = Duration::from_hours(24);
+
 /// Interval between remote `Drive Channel` `Manifest` pull syncs when idle and unpaused.
 const REMOTE_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -50,6 +53,19 @@ pub enum TickOutcome {
     Progressed,
 }
 
+/// Outcome of one automated 30-day `Trash` retention sweep attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrashSweepOutcome {
+    /// The sweep ran against the `Metadata Cache` and `Drive Channel` and purged `purged` rows.
+    Completed {
+        /// Number of expired `Trash` entries removed.
+        purged: usize,
+    },
+    /// Deferred because the session is offline, not yet `Ready`, or running foreground uploads;
+    /// the daemon retries on the next tick instead of waiting 24 hours.
+    Deferred,
+}
+
 /// Backend seam driven by [`SyncDaemon`] (implemented by [`LiveTelegramBackend`] in production
 /// and mock backends in tests).
 pub trait SyncBackend: Send + Sync + 'static {
@@ -65,6 +81,26 @@ pub trait SyncBackend: Send + Sync + 'static {
 
     /// Flushes any pending `Manifest` mutations immediately during graceful shutdown.
     fn flush_manifest(&self) -> Result<(), SyncError>;
+
+    /// Purges virtual `Trash` entries older than 30 days (honoring `File Reference` counts).
+    fn purge_expired_trash(&self) -> Result<TrashSweepOutcome, SyncError> {
+        Ok(TrashSweepOutcome::Completed { purged: 0 })
+    }
+
+    /// Updates and persists the `Content Cache` maximum disk budget in bytes.
+    fn set_cache_budget(&self, _max_bytes: u64) -> Result<(), SyncError> {
+        Ok(())
+    }
+
+    /// Downloads and pins `drive_path` in the `Content Cache` (`Pin to device`).
+    fn pin_to_device(&self, _drive_path: &str) -> Result<(), SyncError> {
+        Ok(())
+    }
+
+    /// Evicts `drive_path` from the `Content Cache` (`Free up space`), rejecting dirty items.
+    fn free_up_space(&self, _drive_path: &str) -> Result<(), SyncError> {
+        Ok(())
+    }
 }
 
 /// Production [`SyncBackend`] backed by a live [`TelegramDrive`] instance.
@@ -218,6 +254,43 @@ impl SyncBackend for LiveTelegramBackend {
         }
         Ok(())
     }
+
+    fn purge_expired_trash(&self) -> Result<TrashSweepOutcome, SyncError> {
+        if !self.drive.is_online()
+            || self.drive.auth_state() != AuthState::Ready
+            || self.drive.has_foreground_uploads()
+        {
+            return Ok(TrashSweepOutcome::Deferred);
+        }
+        let report = self
+            .drive
+            .purge_expired_trash()
+            .map_err(|err| SyncError::Backend(err.to_string()))?;
+        Ok(TrashSweepOutcome::Completed {
+            purged: report.purged_entries,
+        })
+    }
+
+    fn set_cache_budget(&self, max_bytes: u64) -> Result<(), SyncError> {
+        self.drive
+            .set_content_cache_max_bytes(max_bytes)
+            .map(|_| ())
+            .map_err(|err| SyncError::Backend(err.to_string()))
+    }
+
+    fn pin_to_device(&self, drive_path: &str) -> Result<(), SyncError> {
+        self.drive
+            .pin_to_device(drive_path)
+            .map(|_| ())
+            .map_err(|err| SyncError::Backend(err.to_string()))
+    }
+
+    fn free_up_space(&self, drive_path: &str) -> Result<(), SyncError> {
+        self.drive
+            .free_up_space(drive_path)
+            .map(|_| ())
+            .map_err(|err| SyncError::Backend(err.to_string()))
+    }
 }
 
 /// Passive backend used when no Telegram session is currently signed in or TDLib is unavailable.
@@ -248,6 +321,22 @@ impl SyncBackend for IdleBackend {
     fn flush_manifest(&self) -> Result<(), SyncError> {
         Ok(())
     }
+
+    fn purge_expired_trash(&self) -> Result<TrashSweepOutcome, SyncError> {
+        Ok(TrashSweepOutcome::Deferred)
+    }
+
+    fn set_cache_budget(&self, _max_bytes: u64) -> Result<(), SyncError> {
+        Err(SyncError::Backend("ARC Drive is not signed in".to_owned()))
+    }
+
+    fn pin_to_device(&self, _drive_path: &str) -> Result<(), SyncError> {
+        Err(SyncError::Backend("ARC Drive is not signed in".to_owned()))
+    }
+
+    fn free_up_space(&self, _drive_path: &str) -> Result<(), SyncError> {
+        Err(SyncError::Backend("ARC Drive is not signed in".to_owned()))
+    }
 }
 
 enum LoopCmd {
@@ -276,19 +365,22 @@ pub struct SyncDaemon {
 }
 
 impl SyncDaemon {
-    /// Starts the background sync daemon in active (unpaused) mode.
+    /// Starts the background sync daemon in active (unpaused) mode with the 24-hour `Trash`
+    /// retention sweep interval.
     pub fn start(backend: Arc<dyn SyncBackend>, tick: Duration) -> Arc<Self> {
-        Self::start_with_pause(backend, tick, false)
+        Self::start_with_intervals(backend, tick, TRASH_SWEEP_INTERVAL, false)
     }
 
     /// Starts the background sync daemon initially paused.
     pub fn start_paused(backend: Arc<dyn SyncBackend>, tick: Duration) -> Arc<Self> {
-        Self::start_with_pause(backend, tick, true)
+        Self::start_with_intervals(backend, tick, TRASH_SWEEP_INTERVAL, true)
     }
 
-    fn start_with_pause(
+    /// Starts the background sync daemon with explicit sync tick and `Trash` sweep intervals.
+    pub fn start_with_intervals(
         backend: Arc<dyn SyncBackend>,
         tick: Duration,
+        trash_sweep_interval: Duration,
         initially_paused: bool,
     ) -> Arc<Self> {
         let initial = DaemonStatus {
@@ -311,7 +403,7 @@ impl SyncDaemon {
 
         let worker = Arc::clone(&daemon);
         arke_platform::spawn_thread("arke-syncd-loop", move || {
-            worker.run_loop(tick, &cmd_rx);
+            worker.run_loop(tick, trash_sweep_interval, &cmd_rx);
         });
         daemon
     }
@@ -349,6 +441,21 @@ impl SyncDaemon {
         let _ = self.cmd_tx.send(LoopCmd::Wake);
     }
 
+    /// Updates and persists the `Content Cache` maximum disk budget in bytes.
+    pub fn set_cache_budget(&self, max_bytes: u64) -> Result<(), SyncError> {
+        self.backend.set_cache_budget(max_bytes)
+    }
+
+    /// Downloads and pins `drive_path` in the `Content Cache` (`Pin to device`).
+    pub fn pin_to_device(&self, drive_path: &str) -> Result<(), SyncError> {
+        self.backend.pin_to_device(drive_path)
+    }
+
+    /// Evicts `drive_path` from the `Content Cache` (`Free up space`), rejecting dirty items.
+    pub fn free_up_space(&self, drive_path: &str) -> Result<(), SyncError> {
+        self.backend.free_up_space(drive_path)
+    }
+
     /// Subscribes to live [`DaemonEvent`] transitions. Disconnected receivers are pruned
     /// automatically on subsequent broadcasts.
     pub fn subscribe(&self) -> flume::Receiver<DaemonEvent> {
@@ -369,7 +476,19 @@ impl SyncDaemon {
         }
     }
 
-    fn run_loop(&self, tick: Duration, cmd_rx: &flume::Receiver<LoopCmd>) {
+    fn run_loop(
+        &self,
+        tick: Duration,
+        trash_sweep_interval: Duration,
+        cmd_rx: &flume::Receiver<LoopCmd>,
+    ) {
+        let mut last_trash_sweep: Option<Instant> = None;
+
+        // Sweep before the first tick wait so expired Trash doesn't linger after long offline gaps.
+        if !self.shutting_down.load(Ordering::SeqCst) && !self.paused.load(Ordering::SeqCst) {
+            self.run_trash_sweep(&mut last_trash_sweep);
+        }
+
         loop {
             match cmd_rx.recv_timeout(tick) {
                 Ok(LoopCmd::Wake) | Err(flume::RecvTimeoutError::Timeout) => {
@@ -380,6 +499,11 @@ impl SyncDaemon {
                     if self.paused.load(Ordering::SeqCst) {
                         self.refresh_status(ErrorUpdate::Keep);
                         continue;
+                    }
+                    let due_for_sweep =
+                        last_trash_sweep.is_none_or(|prev| prev.elapsed() >= trash_sweep_interval);
+                    if due_for_sweep {
+                        self.run_trash_sweep(&mut last_trash_sweep);
                     }
                     match self.backend.tick_sync(&self.paused) {
                         Ok(_) => self.refresh_status(ErrorUpdate::Clear),
@@ -395,6 +519,23 @@ impl SyncDaemon {
                     self.finish_shutdown();
                     return;
                 }
+            }
+        }
+    }
+
+    fn run_trash_sweep(&self, last_trash_sweep: &mut Option<Instant>) {
+        match self.backend.purge_expired_trash() {
+            Ok(TrashSweepOutcome::Completed { purged }) => {
+                *last_trash_sweep = Some(Instant::now());
+                if purged > 0 {
+                    log::info!("arke-syncd purged {purged} expired Trash entries");
+                }
+            }
+            Ok(TrashSweepOutcome::Deferred) => {
+                // Leave `last_trash_sweep` untouched so startup/overdue sweeps run once ready.
+            }
+            Err(err) => {
+                log::warn!("arke-syncd 30-day Trash retention sweep failed: {err}");
             }
         }
     }
@@ -463,6 +604,8 @@ mod tests {
         pending: AtomicU64,
         ticks: AtomicUsize,
         flushes: AtomicUsize,
+        trash_sweeps: AtomicUsize,
+        defer_sweeps: AtomicBool,
         fail_next: AtomicBool,
     }
 
@@ -475,6 +618,8 @@ mod tests {
                 pending: AtomicU64::new(pending),
                 ticks: AtomicUsize::new(0),
                 flushes: AtomicUsize::new(0),
+                trash_sweeps: AtomicUsize::new(0),
+                defer_sweeps: AtomicBool::new(false),
                 fail_next: AtomicBool::new(false),
             })
         }
@@ -499,9 +644,7 @@ mod tests {
             }
             let prev = self
                 .pending
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                    (v > 0).then_some(v - 1)
-                });
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
             if prev.is_ok() {
                 Ok(TickOutcome::Progressed)
             } else {
@@ -512,6 +655,14 @@ mod tests {
         fn flush_manifest(&self) -> Result<(), SyncError> {
             self.flushes.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        fn purge_expired_trash(&self) -> Result<TrashSweepOutcome, SyncError> {
+            if self.defer_sweeps.load(Ordering::SeqCst) {
+                return Ok(TrashSweepOutcome::Deferred);
+            }
+            self.trash_sweeps.fetch_add(1, Ordering::SeqCst);
+            Ok(TrashSweepOutcome::Completed { purged: 0 })
         }
     }
 
@@ -629,5 +780,61 @@ mod tests {
             }
         }
         assert!(saw_shutdown, "subscribers must receive ShuttingDown event");
+    }
+
+    #[test]
+    fn trash_retention_sweep_runs_on_startup_and_periodically_unless_paused() {
+        let backend = MockBackend::connected(0);
+        let daemon = SyncDaemon::start_with_intervals(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(15),
+            Duration::from_millis(50),
+            false,
+        );
+
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                backend.trash_sweeps.load(Ordering::SeqCst) >= 2
+            }),
+            "daemon must run Trash sweep on startup and again after interval"
+        );
+
+        daemon.pause();
+        std::thread::sleep(Duration::from_millis(30));
+        let paused_count = backend.trash_sweeps.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            backend.trash_sweeps.load(Ordering::SeqCst),
+            paused_count,
+            "paused daemon must not run periodic Trash sweeps"
+        );
+
+        daemon.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn deferred_startup_trash_sweep_retries_immediately_once_ready() {
+        let backend = MockBackend::connected(0);
+        backend.defer_sweeps.store(true, Ordering::SeqCst);
+        let daemon = SyncDaemon::start_with_intervals(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(15),
+            TRASH_SWEEP_INTERVAL,
+            false,
+        );
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(backend.trash_sweeps.load(Ordering::SeqCst), 0);
+
+        // Once session becomes ready, startup sweep must run on the next tick (not wait 24h).
+        backend.defer_sweeps.store(false, Ordering::SeqCst);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                backend.trash_sweeps.load(Ordering::SeqCst) == 1
+            }),
+            "deferred startup Trash sweep must run as soon as session is ready"
+        );
+
+        daemon.shutdown(Duration::from_secs(1));
     }
 }

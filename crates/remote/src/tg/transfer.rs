@@ -210,7 +210,79 @@ impl TelegramDrive {
         Ok(None)
     }
 
-    /// Ensures `drive_path` is present in the bounded 2 GiB LRU Content Cache (serving cache hits
+    /// Ensures `drive_path` is downloaded into the Content Cache and pins it (`Pin to device`) so
+    /// automatic LRU eviction never removes it.
+    pub fn pin_to_device(&self, drive_path: &str) -> RemoteResult<PathBuf> {
+        let canonical = normalize_non_root_path(drive_path)?;
+        let node = self.require_file_node(&canonical)?;
+        let path = self.ensure_file_cached(&node, now_epoch_ms())?;
+        if let Some(cache_key) = cache_key_for_node(&node) {
+            self.with_store(|store| {
+                let _ = store
+                    .content_cache()
+                    .set_pinned(&cache_key, CacheEntryKind::File, true)?;
+                Ok(())
+            })?;
+        }
+        Ok(path)
+    }
+
+    /// Returns `true` when `drive_path` is currently cached locally and pinned (`Pin to device`).
+    pub fn is_pinned(&self, drive_path: &str) -> RemoteResult<bool> {
+        let canonical = normalize_non_root_path(drive_path)?;
+        let node = self.require_file_node(&canonical)?;
+        let Some(cache_key) = cache_key_for_node(&node) else {
+            return Ok(false);
+        };
+        self.with_store(|store| {
+            Ok(store
+                .content_cache()
+                .is_pinned(&cache_key, CacheEntryKind::File)?)
+        })
+    }
+
+    /// Evicts `drive_path`'s local cached bytes (`Free up space`) while keeping its `Metadata
+    /// Cache` entry intact. Refuses to evict when unfinished edits for `drive_path` are pending in
+    /// the durable `Upload Queue` or when local cached bytes differ from the synced SHA-256 hash
+    /// (for example during the 2–3s live-edit debounce window).
+    pub fn free_up_space(&self, drive_path: &str) -> RemoteResult<bool> {
+        let canonical = normalize_non_root_path(drive_path)?;
+        let node = self.require_file_node(&canonical)?;
+        self.with_store(|store| {
+            if store.upload_queue().has_pending_for_path(&canonical)? {
+                return Err(RemoteError::Server(format!(
+                    "cannot free up space for '{canonical}': unsynced changes are still pending in the Upload Queue"
+                )));
+            }
+            let Some(cache_key) = cache_key_for_node(&node) else {
+                return Ok(false);
+            };
+            if let Some(expected_sha) = node.sha256.as_deref()
+                && let Some(cached_path) =
+                    store
+                        .content_cache()
+                        .get(&cache_key, CacheEntryKind::File, now_epoch_ms())?
+            {
+                let disk_sha = crate::tg_store::hash_file(&cached_path)?;
+                if disk_sha != expected_sha {
+                    return Err(RemoteError::Server(format!(
+                        "cannot free up space for '{canonical}': local cached file has unsynced edits"
+                    )));
+                }
+            }
+            Ok(store
+                .content_cache()
+                .free_up_space(&cache_key, CacheEntryKind::File)?)
+        })
+    }
+
+    /// Updates and persists the per-account Content Cache disk budget in bytes, evicting unpinned
+    /// LRU entries immediately if total usage exceeds `max_bytes`.
+    pub fn set_content_cache_max_bytes(&self, max_bytes: u64) -> RemoteResult<Vec<PathBuf>> {
+        self.with_store(|store| Ok(store.content_cache().set_max_bytes(max_bytes)?))
+    }
+
+    /// Ensures `drive_path` is present in the bounded LRU Content Cache (serving cache hits
     /// offline and downloading from Telegram on cache miss) and returns its writable disk path.
     pub fn fetch_to_cache(&self, drive_path: &str, max: u64) -> RemoteResult<PathBuf> {
         let canonical = normalize_non_root_path(drive_path)?;
@@ -393,6 +465,39 @@ impl TelegramDrive {
         self.delete_unreferenced_messages(channel.chat_id, &unreferenced)?;
         let _ = self.maybe_flush_manifest_at(now_ms)?;
         Ok(unreferenced)
+    }
+
+    /// Purges virtual `Trash` entries older than 30 days ([`crate::tg::TRASH_RETENTION_MS`]),
+    /// deleting messages from the `Drive Channel` only when their active+Trash `File Reference`
+    /// count reaches zero.
+    pub fn purge_expired_trash(&self) -> RemoteResult<crate::tg::TrashPurgeReport> {
+        self.purge_expired_trash_at(now_epoch_ms(), crate::tg::TRASH_RETENTION_MS)
+    }
+
+    /// Deterministic timestamp and retention-window variant of [`Self::purge_expired_trash`].
+    pub fn purge_expired_trash_at(
+        &self,
+        now_ms: i64,
+        retention_ms: i64,
+    ) -> RemoteResult<crate::tg::TrashPurgeReport> {
+        self.require_ready()?;
+        let channel = self.ensure_drive_channel()?;
+        let cutoff_ms = now_ms.saturating_sub(retention_ms);
+        let summary = self
+            .with_store(|store| Ok(store.metadata().purge_expired_trash(cutoff_ms, now_ms)?))?;
+        self.delete_unreferenced_messages(channel.chat_id, &summary.unreferenced_message_ids)?;
+        if summary.purged_entries > 0 {
+            let _ = self.maybe_flush_manifest_at(now_ms)?;
+        }
+        Ok(crate::tg::TrashPurgeReport {
+            purged_entries: summary.purged_entries,
+            deleted_message_ids: summary.unreferenced_message_ids,
+        })
+    }
+
+    /// Returns the Unix epoch ms of the most recent automated `Trash` retention sweep (`0` if never run).
+    pub fn last_trash_purge_at(&self) -> RemoteResult<i64> {
+        self.with_store(|store| Ok(store.metadata().last_trash_purge_at()?))
     }
 
     /// Permanently deletes an active file or folder subtree without placing it in Trash, invoking

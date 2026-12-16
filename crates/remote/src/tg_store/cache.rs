@@ -14,8 +14,8 @@ use super::dedup::hash_bytes;
 use super::error::{StoreError, StoreResult};
 use super::schema::{with_conn, with_tx};
 
-/// Default maximum disk budget for the per-account Content Cache (2 GiB per ADR-0002).
-pub const DEFAULT_CONTENT_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default maximum disk budget for the per-account Content Cache (10 GiB).
+pub const DEFAULT_CONTENT_CACHE_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Category of an item held in the Content Cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +48,8 @@ impl CacheEntryKind {
 pub struct ContentCacheStats {
     /// Sum of tracked cached entry sizes in bytes.
     pub total_bytes: u64,
+    /// Sum of bytes held by entries pinned via `Pin to device` (exempt from LRU eviction).
+    pub pinned_bytes: u64,
     /// Number of tracked entries.
     pub entry_count: u64,
     /// Configured maximum cache budget in bytes.
@@ -81,10 +83,22 @@ impl ContentCache {
     ) -> StoreResult<Self> {
         fs::create_dir_all(cache_dir.join(CacheEntryKind::File.subdir()))?;
         fs::create_dir_all(cache_dir.join(CacheEntryKind::Thumbnail.subdir()))?;
+        let effective_max = if max_bytes == DEFAULT_CONTENT_CACHE_MAX_BYTES {
+            let persisted: Option<i64> = with_conn(&conn, |c| {
+                Ok(c.query_row(
+                    "SELECT content_cache_max_bytes FROM sync_meta WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })?;
+            persisted.map_or(max_bytes, |v| v.max(0).cast_unsigned())
+        } else {
+            max_bytes
+        };
         Ok(Self {
             conn,
             cache_dir,
-            max_bytes: Arc::new(AtomicU64::new(max_bytes)),
+            max_bytes: Arc::new(AtomicU64::new(effective_max)),
         })
     }
 
@@ -98,12 +112,56 @@ impl ContentCache {
         self.max_bytes.load(Ordering::Relaxed)
     }
 
-    /// Updates the maximum byte limit and immediately evicts least-recently-used entries until
-    /// total usage is within `new_max_bytes`.
+    /// Updates and persists the maximum byte limit, immediately evicting unpinned
+    /// least-recently-used entries until total usage is within `new_max_bytes`.
     pub fn set_max_bytes(&self, new_max_bytes: u64) -> StoreResult<Vec<PathBuf>> {
         self.max_bytes.store(new_max_bytes, Ordering::Relaxed);
-        let evicted_rel = with_tx(&self.conn, |tx| evict_lru_tx(tx, new_max_bytes, None))?;
+        let evicted_rel = with_tx(&self.conn, |tx| {
+            tx.execute(
+                "UPDATE sync_meta SET content_cache_max_bytes = ?1 WHERE id = 1",
+                [new_max_bytes.cast_signed()],
+            )?;
+            evict_lru_tx(tx, new_max_bytes, None)
+        })?;
         Ok(self.remove_disk_files(&evicted_rel))
+    }
+
+    /// Marks or clears `Pin to device` on a cached entry so automatic LRU eviction never removes
+    /// pinned items. Returns `true` if a matching cached entry existed.
+    pub fn set_pinned(
+        &self,
+        cache_key: &str,
+        kind: CacheEntryKind,
+        pinned: bool,
+    ) -> StoreResult<bool> {
+        let updated = with_tx(&self.conn, |tx| {
+            let rows = tx.execute(
+                "UPDATE content_cache SET pinned = ?1 WHERE cache_key = ?2 AND kind = ?3",
+                params![i32::from(pinned), cache_key, kind.as_str()],
+            )?;
+            Ok(rows > 0)
+        })?;
+        Ok(updated)
+    }
+
+    /// Returns `true` when `(cache_key, kind)` is currently cached and pinned to this device.
+    pub fn is_pinned(&self, cache_key: &str, kind: CacheEntryKind) -> StoreResult<bool> {
+        let pinned: Option<i64> = with_conn(&self.conn, |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT pinned FROM content_cache WHERE cache_key = ?1 AND kind = ?2",
+                    params![cache_key, kind.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        Ok(pinned.is_some_and(|v| v != 0))
+    }
+
+    /// Explicitly evicts a cached item's local bytes (`Free up space`), clearing any pin state
+    /// while leaving the `Metadata Cache` untouched.
+    pub fn free_up_space(&self, cache_key: &str, kind: CacheEntryKind) -> StoreResult<bool> {
+        self.remove(cache_key, kind)
     }
 
     /// Stores `data` bytes into the Content Cache under `(cache_key, kind)`, updates LRU tracking,
@@ -235,17 +293,22 @@ impl ContentCache {
         Ok(())
     }
 
-    /// Returns aggregate byte usage, entry count, and configured budget.
+    /// Returns aggregate byte usage, pinned bytes, entry count, and configured budget.
     pub fn stats(&self) -> StoreResult<ContentCacheStats> {
-        let (total_bytes, entry_count): (i64, i64) = with_conn(&self.conn, |conn| {
-            Ok(conn.query_row(
-                "SELECT COALESCE(SUM(size_bytes), 0), COUNT(*) FROM content_cache",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?)
-        })?;
+        let (total_bytes, pinned_bytes, entry_count): (i64, i64, i64) =
+            with_conn(&self.conn, |conn| {
+                Ok(conn.query_row(
+                    "SELECT COALESCE(SUM(size_bytes), 0),
+                            COALESCE(SUM(CASE WHEN pinned != 0 THEN size_bytes ELSE 0 END), 0),
+                            COUNT(*)
+                     FROM content_cache",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })?;
         Ok(ContentCacheStats {
             total_bytes: total_bytes.cast_unsigned(),
+            pinned_bytes: pinned_bytes.cast_unsigned(),
             entry_count: entry_count.cast_unsigned(),
             max_bytes: self.max_bytes(),
         })
@@ -381,6 +444,7 @@ fn evict_lru_tx(
         let mut stmt = tx.prepare(
             "SELECT cache_key, kind, rel_path, size_bytes
              FROM content_cache
+             WHERE pinned = 0
              ORDER BY last_accessed_at ASC, access_seq ASC",
         )?;
         let rows = stmt.query_map([], |row| {

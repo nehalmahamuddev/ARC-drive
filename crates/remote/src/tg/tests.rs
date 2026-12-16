@@ -1469,3 +1469,215 @@ fn foreground_upload_guard_and_throttled_manifest_flood_wait_cooldown_never_stal
     let flushed = drive.maybe_flush_manifest_at(140_000).unwrap().unwrap();
     assert_eq!(flushed.message_id, 6002);
 }
+
+#[test]
+fn pin_to_device_downloads_and_free_up_space_rejects_dirty_uploads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTdJson::new());
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_pin_free"));
+
+    // Setup Drive Channel with one file (/Docs/report.txt -> msg 801).
+    let remote_file = tmp.path().join("td_remote_report.txt");
+    std::fs::write(&remote_file, b"important cloud report").unwrap();
+    let hash = crate::tg_store::hash_bytes(b"important cloud report");
+
+    mock.push_response("getChats", json!({ "@type": "chats", "chat_ids": [] }));
+    mock.push_response(
+        "createNewSupergroupChat",
+        channel_chat_json(-100888, 888, "ARC Drive"),
+    );
+    drive.ensure_drive_channel().unwrap();
+
+    drive
+        .with_store(|store| {
+            store.metadata().upsert_file(
+                crate::tg_store::FileReference::new(
+                    "/Docs/report.txt",
+                    22,
+                    1_000,
+                    Some(hash.clone()),
+                    801,
+                    "rem_801",
+                    Some("text/plain".to_owned()),
+                )?,
+                1_000,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Pin to device downloads into Content Cache and marks pinned.
+    mock.push_response(
+        "getMessage",
+        doc_message_json(801, -100888, 10, 801, "rem_801", "report.txt", 22, ""),
+    );
+    mock.push_response(
+        "downloadFile",
+        json!({
+            "@type": "file",
+            "id": 801,
+            "size": 22,
+            "local": {
+                "path": remote_file.to_string_lossy(),
+                "is_downloading_completed": true,
+                "downloaded_size": 22
+            },
+            "remote": { "id": "rem_801", "is_uploading_completed": true }
+        }),
+    );
+
+    let cached_path = drive.pin_to_device("/Docs/report.txt").unwrap();
+    assert!(cached_path.is_file());
+    assert!(drive.is_pinned("/Docs/report.txt").unwrap());
+
+    // Enqueue a pending live-edit upload for the same path -> Free up space MUST refuse.
+    let job = drive
+        .enqueue_live_edit(cached_path.clone(), "/Docs/report.txt")
+        .unwrap();
+    let err = drive.free_up_space("/Docs/report.txt").unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("unsynced")
+            || err.to_string().to_ascii_lowercase().contains("pending"),
+        "expected unsynced upload guard error, got: {err}"
+    );
+    assert!(cached_path.is_file(), "dirty cached file must not be removed");
+
+    // Once the pending upload is cleared, editing cached bytes locally (during debounce before
+    // enqueue) must STILL cause Free up space to refuse eviction so un-enqueued edits aren't lost.
+    assert!(drive.cancel_upload_job(job.id).unwrap());
+    std::fs::write(&cached_path, b"unsaved local edit during debounce").unwrap();
+    let dirty_err = drive.free_up_space("/Docs/report.txt").unwrap_err();
+    assert!(
+        dirty_err.to_string().to_ascii_lowercase().contains("unsynced"),
+        "expected unsynced local-edit guard error, got: {dirty_err}"
+    );
+    assert!(cached_path.is_file(), "locally edited cache file must not be evicted");
+
+    // Restoring synced bytes allows Free up space to remove disk bytes while keeping Metadata Cache intact.
+    std::fs::write(&cached_path, b"important cloud report").unwrap();
+    assert!(drive.free_up_space("/Docs/report.txt").unwrap());
+    assert!(!cached_path.is_file());
+    assert!(!drive.is_pinned("/Docs/report.txt").unwrap());
+    assert!(
+        drive.stat_node("/Docs/report.txt").unwrap().is_some(),
+        "Metadata Cache entry must remain intact after Free up space"
+    );
+}
+
+#[test]
+fn purge_expired_trash_removes_entries_older_than_30_days_and_honors_file_references() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTdJson::new());
+    let drive = signed_in_drive(&mock, &tmp.path().join("acct_trash_retention"));
+
+    mock.push_response("getChats", json!({ "@type": "chats", "chat_ids": [] }));
+    mock.push_response(
+        "createNewSupergroupChat",
+        channel_chat_json(-100999, 999, "ARC Drive"),
+    );
+    drive.ensure_drive_channel().unwrap();
+
+    let day_ms: i64 = 86_400_000;
+    let h_unique = "a".repeat(64);
+    let h_shared = "b".repeat(64);
+    let h_recent = "c".repeat(64);
+
+    drive
+        .with_store(|store| {
+            store.metadata().upsert_file(
+                crate::tg_store::FileReference::new(
+                    "/Docs/old_unique.txt",
+                    10,
+                    1_000,
+                    Some(h_unique),
+                    901,
+                    "rem_901",
+                    None,
+                )?,
+                1_000,
+            )?;
+            store.metadata().upsert_file(
+                crate::tg_store::FileReference::new(
+                    "/Docs/old_shared.txt",
+                    10,
+                    1_000,
+                    Some(h_shared.clone()),
+                    902,
+                    "rem_902",
+                    None,
+                )?,
+                1_000,
+            )?;
+            store.metadata().upsert_file(
+                crate::tg_store::FileReference::new(
+                    "/Docs/active_copy.txt",
+                    10,
+                    1_000,
+                    Some(h_shared),
+                    902,
+                    "rem_902",
+                    None,
+                )?,
+                1_000,
+            )?;
+            store.metadata().upsert_file(
+                crate::tg_store::FileReference::new(
+                    "/Docs/recent.txt",
+                    10,
+                    1_000,
+                    Some(h_recent),
+                    903,
+                    "rem_903",
+                    None,
+                )?,
+                1_000,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Soft-delete two files at day 0, and one file at day 20 (which triggers a Manifest flush).
+    drive.move_to_trash_at("/Docs/old_unique.txt", 1_000).unwrap();
+    drive.move_to_trash_at("/Docs/old_shared.txt", 1_000).unwrap();
+    mock.push_response(
+        "getChatPinnedMessage",
+        json!({ "@type": "error", "code": 404, "message": "Not found" }),
+    );
+    mock.push_response("sendMessage", text_message_json(9099, -100999, 200, "{}"));
+    mock.push_response("pinChatMessage", json!({ "@type": "ok" }));
+    drive
+        .move_to_trash_at("/Docs/recent.txt", 20 * day_ms)
+        .unwrap();
+
+    // At day 31, only entries deleted <= day 1 expire (>30 days old); Manifest flushes too.
+    mock.push_response("deleteMessages", json!({ "@type": "ok" }));
+    mock.push_response(
+        "getChatPinnedMessage",
+        json!({ "@type": "error", "code": 404, "message": "Not found" }),
+    );
+    mock.push_response("sendMessage", text_message_json(9100, -100999, 310, "{}"));
+    mock.push_response("pinChatMessage", json!({ "@type": "ok" }));
+    let report = drive
+        .purge_expired_trash_at(31 * day_ms, crate::tg::TRASH_RETENTION_MS)
+        .unwrap();
+
+    assert_eq!(report.purged_entries, 2);
+    assert_eq!(
+        report.deleted_message_ids,
+        vec![901],
+        "only unreferenced message 901 should be deleted; 902 is still referenced by active_copy.txt"
+    );
+
+    let remaining = drive.list_trash().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].original_path, "/Docs/recent.txt");
+
+    // Verify TDLib deleteMessages was called ONLY for [901].
+    let delete_reqs: Vec<_> = mock
+        .sent_requests()
+        .into_iter()
+        .filter(|(_, req)| req.get("@type").and_then(Value::as_str) == Some("deleteMessages"))
+        .collect();
+    assert_eq!(delete_reqs.len(), 1);
+    assert_eq!(delete_reqs[0].1["message_ids"], json!([901]));
+}

@@ -97,7 +97,7 @@ settings! {
     plain:
         pinned favorites quick_access_seen recycle_pinned recent one_tab_per_folder preview_pane
         external_preview external_preview_switch global_search search_skip_build_dirs
-        search_history remember_folders remember_commands home_recent_files enable_local_drives search_network
+        search_history remember_folders remember_commands home_recent_files enable_local_drives arc_drive_cache_max_gb search_network
         search_network_auto search_network_excluded
         search_skipped_drives search_excluded net_places net_places_removed remote_places
         insecure_http dav_redirects place_names favorite_names favorite_files hidden_places sidebar_collapsed

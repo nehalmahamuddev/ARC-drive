@@ -418,6 +418,21 @@ impl UploadQueue {
         })
     }
 
+    /// Returns `true` if any unfinished `Upload Queue` job (queued, uploading, or retryable)
+    /// targets `target_drive_path`.
+    pub fn has_pending_for_path(&self, target_drive_path: &str) -> StoreResult<bool> {
+        let canonical = normalize_non_root_path(target_drive_path)?;
+        let count: i64 = with_conn(&self.conn, |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM upload_queue
+                 WHERE target_drive_path = ?1 AND state != ?2",
+                params![canonical, UploadState::Done.as_str()],
+                |row| row.get(0),
+            )?)
+        })?;
+        Ok(count > 0)
+    }
+
     /// Retrieves a single job by ID.
     pub fn get(&self, job_id: i64) -> StoreResult<Option<UploadJob>> {
         with_conn(&self.conn, |conn| query_job(conn, job_id))

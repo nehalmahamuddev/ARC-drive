@@ -13,7 +13,7 @@ use rust_i18n::t;
 use super::rows::{card, choice, switch};
 use super::{Page, SettingsPanel};
 use crate::assets::Icon;
-use crate::settings::{LastTabAction, NewTabAction, TabLayout};
+use crate::settings::{ARC_DRIVE_CACHE_PRESETS_GB, LastTabAction, NewTabAction, TabLayout};
 
 /// Side or top.
 pub(super) fn tab_layout_options() -> [(TabLayout, Cow<'static, str>); 2] {
@@ -142,6 +142,27 @@ pub(super) fn enable_local_drives(p: &Page<'_>, _: &mut Context<SettingsPanel>) 
         switch("enable-local-drives", p.s.enable_local_drives, |st| {
             st.enable_local_drives = !st.enable_local_drives;
         }),
+    )
+}
+
+/// Formats an ARC Drive `Content Cache` budget preset using the localized GiB template.
+pub(super) fn format_cache_budget_gb(gb: u64) -> Cow<'static, str> {
+    t!("settings.arc_drive_cache_gb_value", n = gb)
+}
+
+/// Maximum local disk budget for the ARC Drive `Content Cache` (default 10 GiB).
+pub(super) fn arc_drive_cache_max_gb(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Drive,
+        t!("settings.arc_drive_cache_max_gb"),
+        Some(t!("settings.arc_drive_cache_max_gb_desc")),
+        choice(
+            "arc-drive-cache-max-gb",
+            &ARC_DRIVE_CACHE_PRESETS_GB.map(|gb| (gb, format_cache_budget_gb(gb))),
+            p.s.arc_drive_cache_max_gb,
+            |st, gb: u64| st.arc_drive_cache_max_gb = gb,
+            p.ui,
+        ),
     )
 }
 

@@ -124,6 +124,16 @@ impl SearchQuery {
     }
 }
 
+/// Outcome of purging expired virtual Trash entries older than the retention window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashPurgeSummary {
+    /// Number of expired `Trash` rows removed from the `Metadata Cache` / `Manifest`.
+    pub purged_entries: usize,
+    /// Sorted, deduplicated `telegram_message_id`s whose active+Trash `File Reference` count
+    /// reached zero and are safe to delete from the `Drive Channel`.
+    pub unreferenced_message_ids: Vec<i64>,
+}
+
 /// Handle to the SQLite Metadata Cache, FTS5 search index, virtual Trash, and dedup/ref-count
 /// engine backed by a shared per-account connection.
 #[derive(Clone)]
@@ -796,32 +806,37 @@ impl MetadataStore {
     /// `telegram_message_id`s whose reference count across active files and Trash reached zero.
     pub fn empty_trash(&self, now_ms: i64) -> StoreResult<Vec<i64>> {
         with_tx(&self.conn, |tx| {
-            let candidates: BTreeSet<i64> = {
-                let mut stmt = tx.prepare(
-                    "SELECT DISTINCT telegram_message_id
-                     FROM trash_entries
-                     WHERE telegram_message_id IS NOT NULL",
-                )?;
-                let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-                let mut set = BTreeSet::new();
-                for r in rows {
-                    set.insert(r?);
-                }
-                set
-            };
+            let summary = purge_trash_rows_tx(tx, None, now_ms)?;
+            Ok(summary.unreferenced_message_ids)
+        })
+    }
 
-            let deleted_rows = tx.execute("DELETE FROM trash_entries", [])?;
-            if deleted_rows > 0 {
-                mark_dirty_tx(tx, now_ms)?;
-            }
+    /// Permanently removes virtual `Trash` entries with `deleted_at <= cutoff_ms`, records
+    /// `last_trash_purge_at = now_ms`, and returns only `telegram_message_id`s whose active+Trash
+    /// `File Reference` count reached zero (ADR-0005).
+    pub fn purge_expired_trash(
+        &self,
+        cutoff_ms: i64,
+        now_ms: i64,
+    ) -> StoreResult<TrashPurgeSummary> {
+        with_tx(&self.conn, |tx| {
+            let summary = purge_trash_rows_tx(tx, Some(cutoff_ms), now_ms)?;
+            tx.execute(
+                "UPDATE sync_meta SET last_trash_purge_at = ?1 WHERE id = 1",
+                [now_ms],
+            )?;
+            Ok(summary)
+        })
+    }
 
-            let mut unreferenced = Vec::new();
-            for msg_id in candidates {
-                if count_message_refs_tx(tx, msg_id)? == 0 {
-                    unreferenced.push(msg_id);
-                }
-            }
-            Ok(unreferenced)
+    /// Returns the Unix epoch ms of the most recent automated `Trash` retention sweep (`0` if never run).
+    pub fn last_trash_purge_at(&self) -> StoreResult<i64> {
+        with_conn(&self.conn, |conn| {
+            Ok(conn.query_row(
+                "SELECT last_trash_purge_at FROM sync_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )?)
         })
     }
 
@@ -1247,6 +1262,60 @@ fn escape_like(input: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn purge_trash_rows_tx(
+    tx: &Transaction<'_>,
+    cutoff_ms: Option<i64>,
+    now_ms: i64,
+) -> StoreResult<TrashPurgeSummary> {
+    let candidates: BTreeSet<i64> = match cutoff_ms {
+        Some(cutoff) => {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT telegram_message_id
+                 FROM trash_entries
+                 WHERE deleted_at <= ?1 AND telegram_message_id IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([cutoff], |r| r.get::<_, i64>(0))?;
+            let mut set = BTreeSet::new();
+            for r in rows {
+                set.insert(r?);
+            }
+            set
+        }
+        None => {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT telegram_message_id
+                 FROM trash_entries
+                 WHERE telegram_message_id IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+            let mut set = BTreeSet::new();
+            for r in rows {
+                set.insert(r?);
+            }
+            set
+        }
+    };
+
+    let purged_entries = match cutoff_ms {
+        Some(cutoff) => tx.execute("DELETE FROM trash_entries WHERE deleted_at <= ?1", [cutoff])?,
+        None => tx.execute("DELETE FROM trash_entries", [])?,
+    };
+    if purged_entries > 0 {
+        mark_dirty_tx(tx, now_ms)?;
+    }
+
+    let mut unreferenced_message_ids = Vec::new();
+    for msg_id in candidates {
+        if count_message_refs_tx(tx, msg_id)? == 0 {
+            unreferenced_message_ids.push(msg_id);
+        }
+    }
+    Ok(TrashPurgeSummary {
+        purged_entries,
+        unreferenced_message_ids,
+    })
 }
 
 fn count_message_refs_tx(tx: &Transaction<'_>, telegram_message_id: i64) -> StoreResult<u64> {

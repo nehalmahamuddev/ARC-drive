@@ -89,6 +89,21 @@ pub enum Request {
     Pause,
     /// Globally resume background `Upload Queue` draining and remote sync ticks.
     Resume,
+    /// Update and persist the ARC Drive `Content Cache` maximum disk budget in bytes.
+    SetCacheBudget {
+        /// New maximum disk budget in bytes.
+        max_bytes: u64,
+    },
+    /// Download and pin `drive_path` in the `Content Cache` (`Pin to device`).
+    PinToDevice {
+        /// Canonical ARC Drive path (e.g. `"/Docs/spec.pdf"`).
+        drive_path: String,
+    },
+    /// Evict `drive_path` from the local `Content Cache` (`Free up space`).
+    FreeUpSpace {
+        /// Canonical ARC Drive path (e.g. `"/Docs/spec.pdf"`).
+        drive_path: String,
+    },
     /// Request a graceful daemon shutdown (flushes pending `Manifest` changes before exiting).
     Shutdown,
 }
@@ -196,6 +211,15 @@ mod tests {
             Request::Subscribe,
             Request::Pause,
             Request::Resume,
+            Request::SetCacheBudget {
+                max_bytes: 10 * 1024 * 1024 * 1024,
+            },
+            Request::PinToDevice {
+                drive_path: "/Docs/spec.pdf".to_owned(),
+            },
+            Request::FreeUpSpace {
+                drive_path: "/Docs/spec.pdf".to_owned(),
+            },
             Request::Shutdown,
         ];
         for req in requests {

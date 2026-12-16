@@ -8,7 +8,7 @@ use rusqlite::{Connection, Transaction};
 use super::error::StoreResult;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub(super) const SCHEMA_VERSION: i32 = 1;
+pub(super) const SCHEMA_VERSION: i32 = 2;
 
 const MIGRATION_V1: &str = r"
 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -113,6 +113,12 @@ CREATE INDEX IF NOT EXISTS idx_content_cache_lru
     ON content_cache(last_accessed_at ASC, access_seq ASC);
 ";
 
+const MIGRATION_V2: &str = r"
+ALTER TABLE content_cache ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_meta ADD COLUMN content_cache_max_bytes INTEGER;
+ALTER TABLE sync_meta ADD COLUMN last_trash_purge_at INTEGER NOT NULL DEFAULT 0;
+";
+
 /// Opens a file-backed SQLite database, creating parent directories if needed, and runs migrations.
 pub(crate) fn open_file(path: &Path) -> StoreResult<Connection> {
     if let Some(parent) = path.parent() {
@@ -169,6 +175,12 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> StoreResult<()>
     if current < 1 {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(MIGRATION_V1)?;
+        tx.pragma_update(None, "user_version", 1i32)?;
+        tx.commit()?;
+    }
+    if current < 2 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_V2)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }

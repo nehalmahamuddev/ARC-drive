@@ -1529,6 +1529,7 @@ pub(crate) struct TgRuntime {
     bridge: Arc<dyn TgAuthBridge>,
     session: Entity<TgSessionStore>,
     syncd: SyncDaemonBridge,
+    _settings_sub: Option<gpui::Subscription>,
 }
 
 impl Global for TgRuntime {}
@@ -1554,11 +1555,40 @@ impl TgRuntime {
         let bridge: Arc<dyn TgAuthBridge> =
             Arc::new(LiveTgAuthBridge::from_coordinator(Arc::clone(&coordinator)));
 
+        let settings_sub = crate::settings::SettingsStore::try_global(cx).map(|settings_entity| {
+            let mut last_budget_bytes = settings_entity
+                .read(cx)
+                .settings
+                .arc_drive_cache_max_bytes();
+            // Push the persisted Settings budget at startup so `arke-syncd` converges even if the
+            // user changed it while the daemon was stopped.
+            syncd.set_cache_budget(last_budget_bytes);
+            let coordinator_for_budget = Arc::clone(&coordinator);
+            cx.observe(&settings_entity, move |entity, cx| {
+                let next_bytes = entity.read(cx).settings.arc_drive_cache_max_bytes();
+                if next_bytes == last_budget_bytes {
+                    return;
+                }
+                last_budget_bytes = next_bytes;
+                if let Some(rt) = cx.try_global::<Self>() {
+                    rt.syncd.set_cache_budget(next_bytes);
+                }
+                if let Some(drive) = coordinator_for_budget.drive() {
+                    crate::explorer::spawn_thread("tg-cache-budget", move || {
+                        if let Err(err) = drive.set_content_cache_max_bytes(next_bytes) {
+                            log::warn!("failed to apply ARC Drive cache budget: {err}");
+                        }
+                    });
+                }
+            })
+        });
+
         cx.set_global(Self {
             coordinator: Arc::clone(&coordinator),
             bridge,
             session: session.clone(),
             syncd,
+            _settings_sub: settings_sub,
         });
 
         // Forward background status transitions to the reactive GPUI entity so all open
