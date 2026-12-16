@@ -122,7 +122,7 @@ jobs:
         shell: bash
         run: |
           budget=$(grep -E '^[0-9]+$' .github/perf/exe-size-budget | head -n 1)
-          for exe in dist/arke-*.exe; do
+          for exe in dist/arc-drive-*.exe; do
             case "$exe" in *-setup.exe) continue ;; esac
             size=$(stat -c %s "$exe")
             echo "$exe: $size bytes, budget $budget"
