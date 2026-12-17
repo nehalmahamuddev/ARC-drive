@@ -14,9 +14,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::GetSecurityDescriptorLength;
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA,
-    FILE_DELETE_CHILD, FILE_FLAGS_AND_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
 };
 use winfsp::U16CStr;
 use winfsp::filesystem::{
@@ -165,11 +164,11 @@ impl FileSystemContext for ArcDriveWinFspContext {
         &self,
         file_name: &U16CStr,
         _create_options: u32,
-        granted_access: FILE_ACCESS_RIGHTS,
+        granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
         let path = file_name.to_string_lossy();
-        let intent = if (granted_access.0 & WRITE_RIGHTS_MASK) != 0 {
+        let intent = if (granted_access & WRITE_RIGHTS_MASK) != 0 {
             AccessIntent::Write
         } else {
             AccessIntent::ReadData
@@ -188,8 +187,8 @@ impl FileSystemContext for ArcDriveWinFspContext {
         &self,
         file_name: &U16CStr,
         create_options: u32,
-        _granted_access: FILE_ACCESS_RIGHTS,
-        _file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        _granted_access: u32,
+        _file_attributes: u32,
         _security_descriptor: Option<&[c_void]>,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
@@ -217,7 +216,7 @@ impl FileSystemContext for ArcDriveWinFspContext {
     fn overwrite(
         &self,
         context: &Self::FileContext,
-        _file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        _file_attributes: u32,
         _replace_file_attributes: bool,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
@@ -379,7 +378,7 @@ impl FileSystemContext for ArcDriveWinFspContext {
                 .list_directory(&context.inner.info().path)
                 .map_err(map_vfs_error)?;
             for entry in &entries {
-                let mut info = DirInfo::new();
+                let mut info = DirInfo::<255>::new();
                 info.set_name(&entry.name)?;
                 fill_file_info(entry, info.file_info_mut());
                 lock.write(&mut info)?;
