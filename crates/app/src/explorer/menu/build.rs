@@ -136,6 +136,22 @@ impl Explorer {
         )
     }
 
+    /// Returns `Some(false)` when all `targets` belong to an ARC Drive connected local folder or
+    /// the mounted virtual drive so context menus offer Smart Sync (`Pin to device` / `Free up space`).
+    pub(super) fn arc_drive_cloud_state(
+        &self,
+        targets: &[(PathBuf, bool)],
+        cx: &gpui::App,
+    ) -> Option<bool> {
+        if self.search.mode || targets.is_empty() {
+            return None;
+        }
+        targets
+            .iter()
+            .all(|(p, _)| crate::tg_bridge::TgRuntime::is_arc_drive_smart_sync_target(p, cx))
+            .then_some(false)
+    }
+
     pub(in crate::explorer) fn menu_targets(&self) -> Vec<(PathBuf, bool)> {
         if self.search.mode {
             return self.selected_hit_items();
@@ -288,7 +304,9 @@ impl Explorer {
             )
         };
         let apps = open_with_list(&SettingsStore::global(cx).read(cx).settings);
-        let cloud = self.cloud_state(&targets);
+        let cloud = self
+            .arc_drive_cloud_state(&targets, cx)
+            .or_else(|| self.cloud_state(&targets));
         // A single folder can be added to or removed from whole-PC search (network: add, local:
         // exclude).
         let net_search = match targets.as_slice() {

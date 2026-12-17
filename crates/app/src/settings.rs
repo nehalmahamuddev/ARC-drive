@@ -81,6 +81,9 @@ pub(crate) struct ArcDriveSyncFolder {
     /// Whether two-way synchronization is currently active for this folder.
     #[serde(default = "default_true")]
     pub(crate) enabled: bool,
+    /// Whether this local folder has been transitioned to on-demand Smart Sync via the virtual drive.
+    #[serde(default)]
+    pub(crate) smart_synced: bool,
 }
 
 const fn default_true() -> bool {
@@ -1722,6 +1725,7 @@ impl Settings {
             local_path,
             remote_path: stored_remote,
             enabled: true,
+            smart_synced: false,
         });
         true
     }
@@ -1784,6 +1788,7 @@ impl Settings {
                     local_path: folder.local_path.display().to_string(),
                     remote_path,
                     enabled: folder.enabled,
+                    smart_synced: folder.smart_synced,
                 })
             })
             .collect()

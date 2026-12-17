@@ -238,6 +238,17 @@ pub(super) fn arc_drive_sync_folders(p: &Page<'_>, cx: &mut Context<SettingsPane
             .into_any_element(),
     )];
 
+    let smart_synced_keys: std::collections::HashSet<String> =
+        crate::tg_bridge::TgRuntime::syncd_store(cx)
+            .and_then(|store| store.read(cx).status().cloned())
+            .map(|st| {
+                st.smart_synced_folders
+                    .iter()
+                    .map(|path| arke_syncd::ignore::normalize_local_path_key(path))
+                    .collect()
+            })
+            .unwrap_or_default();
+
     if p.s.arc_drive_sync_folders.is_empty() {
         rows.push(sub_row_with(
             t!("settings.arc_drive_sync_empty"),
@@ -246,71 +257,117 @@ pub(super) fn arc_drive_sync_folders(p: &Page<'_>, cx: &mut Context<SettingsPane
         ));
     } else {
         for (ix, folder) in p.s.arc_drive_sync_folders.iter().enumerate() {
-            let local_for_toggle = folder.local_path.clone();
-            let local_for_remove = folder.local_path.clone();
-            let resolved_remote = arke_syncd::ignore::resolve_remote_folder_path(
-                &folder.local_path,
-                folder.remote_path.as_deref(),
-                &pc_name,
-            )
-            .unwrap_or_else(|_| {
-                arke_syncd::ignore::default_remote_folder_path(&folder.local_path, &pc_name)
-            });
-            let local_for_edit = folder.local_path.display().to_string();
-            let remote_for_edit = folder.remote_path.clone().unwrap_or_default();
-            let edit_btn = crate::components::Button::new(
-                ("arc-drive-sync-edit", ix),
-                t!("settings.arc_drive_sync_edit").into_owned(),
-            )
-            .in_row()
-            .key_stop()
-            .into_div()
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.sync_local_input
-                    .update(cx, |input, cx| input.set_text(local_for_edit.clone(), cx));
-                this.sync_remote_input
-                    .update(cx, |input, cx| input.set_text(remote_for_edit.clone(), cx));
-                let handle = this.sync_remote_input.focus_handle(cx);
-                window.focus(&handle, cx);
-            }));
-            let remove_btn = crate::components::Button::new(
-                ("arc-drive-sync-remove", ix),
-                t!("settings.arc_drive_sync_remove").into_owned(),
-            )
-            .in_row()
-            .key_stop()
-            .into_div()
-            .on_click(move |_: &ClickEvent, _, cx: &mut App| {
-                let target = local_for_remove.clone();
-                set(cx, move |st| st.remove_arc_drive_sync_folder(&target));
-            });
-            let toggle =
-                crate::components::Switch::new(("arc-drive-sync-toggle", ix), folder.enabled)
-                    .key_stop()
-                    .on_toggle(move |_, _, cx| {
-                        let target = local_for_toggle.clone();
-                        set(cx, move |st| st.toggle_arc_drive_sync_folder(&target));
-                    })
-                    .into_any_element();
-            rows.push(row(
-                Icon::Folder,
-                SharedString::from(folder.local_path.display().to_string()),
-                Some(row_desc(Cow::Owned(resolved_remote))),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .child(toggle)
-                    .child(edit_btn)
-                    .child(remove_btn)
-                    .into_any_element(),
-            ));
+            let key = arke_syncd::ignore::normalize_local_path_key(
+                &folder.local_path.display().to_string(),
+            );
+            let is_smart = folder.smart_synced || smart_synced_keys.contains(&key);
+            rows.push(sync_folder_row(ix, folder, is_smart, &pc_name, cx));
         }
     }
 
     rows.extend(arc_drive_guard_rows(cx));
 
     div().flex().flex_col().children(rows).into_any_element()
+}
+
+fn sync_folder_row(
+    ix: usize,
+    folder: &crate::settings::ArcDriveSyncFolder,
+    is_smart: bool,
+    pc_name: &str,
+    cx: &mut Context<SettingsPanel>,
+) -> AnyElement {
+    let local_for_toggle = folder.local_path.clone();
+    let local_for_remove = folder.local_path.clone();
+    let local_display = folder.local_path.display().to_string();
+    let resolved_remote = arke_syncd::ignore::resolve_remote_folder_path(
+        &folder.local_path,
+        folder.remote_path.as_deref(),
+        pc_name,
+    )
+    .unwrap_or_else(|_| {
+        arke_syncd::ignore::default_remote_folder_path(&folder.local_path, pc_name)
+    });
+    let desc_text = if is_smart {
+        format!(
+            "{resolved_remote} · {}",
+            t!("settings.arc_drive_smart_synced_badge")
+        )
+    } else {
+        resolved_remote
+    };
+    let local_for_free = local_display.clone();
+    let free_btn = crate::components::Button::new(
+        ("arc-drive-sync-free", ix),
+        t!("settings.arc_drive_free_up_space").into_owned(),
+    )
+    .in_row()
+    .key_stop()
+    .into_div()
+    .on_click(move |_: &ClickEvent, _, cx: &mut App| {
+        crate::tg_bridge::TgRuntime::free_up_space(local_for_free.clone(), cx);
+    });
+    let local_for_pin = local_display.clone();
+    let pin_btn = crate::components::Button::new(
+        ("arc-drive-sync-pin", ix),
+        t!("settings.arc_drive_pin_to_device").into_owned(),
+    )
+    .in_row()
+    .key_stop()
+    .into_div()
+    .on_click(move |_: &ClickEvent, _, cx: &mut App| {
+        crate::tg_bridge::TgRuntime::pin_to_device(local_for_pin.clone(), cx);
+    });
+    let local_for_edit = local_display.clone();
+    let remote_for_edit = folder.remote_path.clone().unwrap_or_default();
+    let edit_btn = crate::components::Button::new(
+        ("arc-drive-sync-edit", ix),
+        t!("settings.arc_drive_sync_edit").into_owned(),
+    )
+    .in_row()
+    .key_stop()
+    .into_div()
+    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+        this.sync_local_input
+            .update(cx, |input, cx| input.set_text(local_for_edit.clone(), cx));
+        this.sync_remote_input
+            .update(cx, |input, cx| input.set_text(remote_for_edit.clone(), cx));
+        let handle = this.sync_remote_input.focus_handle(cx);
+        window.focus(&handle, cx);
+    }));
+    let remove_btn = crate::components::Button::new(
+        ("arc-drive-sync-remove", ix),
+        t!("settings.arc_drive_sync_remove").into_owned(),
+    )
+    .in_row()
+    .key_stop()
+    .into_div()
+    .on_click(move |_: &ClickEvent, _, cx: &mut App| {
+        let target = local_for_remove.clone();
+        set(cx, move |st| st.remove_arc_drive_sync_folder(&target));
+    });
+    let toggle = crate::components::Switch::new(("arc-drive-sync-toggle", ix), folder.enabled)
+        .key_stop()
+        .on_toggle(move |_, _, cx| {
+            let target = local_for_toggle.clone();
+            set(cx, move |st| st.toggle_arc_drive_sync_folder(&target));
+        })
+        .into_any_element();
+    row(
+        Icon::Folder,
+        SharedString::from(local_display),
+        Some(row_desc(Cow::Owned(desc_text))),
+        div()
+            .flex()
+            .items_center()
+            .gap(theme::s_8())
+            .child(toggle)
+            .child(free_btn)
+            .child(pin_btn)
+            .child(edit_btn)
+            .child(remove_btn)
+            .into_any_element(),
+    )
 }
 
 /// Live safety-guard alerts (mass-delete confirmation prompts with Approve / Reject & restore)
@@ -368,6 +425,19 @@ fn arc_drive_guard_rows(cx: &App) -> Vec<AnyElement> {
             Some(row_desc(Cow::Owned(paused.message.clone()))),
             div().into_any_element(),
         ));
+    }
+
+    if let Some(last_err) = status.last_error.as_deref().filter(|s| !s.is_empty()) {
+        let already_shown = status.pending_alerts.iter().any(|a| a.message == last_err)
+            || status.paused_roots.iter().any(|p| p.message == last_err);
+        if !already_shown {
+            rows.push(row(
+                Icon::Cloud,
+                SharedString::from(t!("settings.arc_drive_sync_notice").into_owned()),
+                Some(row_desc(Cow::Owned(last_err.to_owned()))),
+                div().into_any_element(),
+            ));
+        }
     }
     rows
 }

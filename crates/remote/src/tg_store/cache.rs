@@ -83,6 +83,17 @@ impl ContentCache {
     ) -> StoreResult<Self> {
         fs::create_dir_all(cache_dir.join(CacheEntryKind::File.subdir()))?;
         fs::create_dir_all(cache_dir.join(CacheEntryKind::Thumbnail.subdir()))?;
+        with_conn(&conn, |c| {
+            c.execute_batch(
+                "CREATE TABLE IF NOT EXISTS content_cache_pins (
+                    drive_path TEXT PRIMARY KEY,
+                    cache_key  TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_content_cache_pins_key
+                    ON content_cache_pins(cache_key);",
+            )?;
+            Ok(())
+        })?;
         let effective_max = if max_bytes == DEFAULT_CONTENT_CACHE_MAX_BYTES {
             let persisted: Option<i64> = with_conn(&conn, |c| {
                 Ok(c.query_row(
@@ -162,6 +173,115 @@ impl ContentCache {
     /// while leaving the `Metadata Cache` untouched.
     pub fn free_up_space(&self, cache_key: &str, kind: CacheEntryKind) -> StoreResult<bool> {
         self.remove(cache_key, kind)
+    }
+
+    /// Pins `drive_path` to `(cache_key, kind)` so deduplicated copies track per-path pins and
+    /// freeing one unpinned copy cannot evict another pinned copy sharing `cache_key`.
+    pub fn pin_path(
+        &self,
+        drive_path: &str,
+        cache_key: &str,
+        kind: CacheEntryKind,
+    ) -> StoreResult<bool> {
+        with_tx(&self.conn, |tx| {
+            let rows = tx.execute(
+                "UPDATE content_cache SET pinned = 1 WHERE cache_key = ?1 AND kind = ?2",
+                params![cache_key, kind.as_str()],
+            )?;
+            if rows > 0 {
+                tx.execute(
+                    "INSERT INTO content_cache_pins(drive_path, cache_key)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(drive_path) DO UPDATE SET cache_key = excluded.cache_key",
+                    params![drive_path, cache_key],
+                )?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    /// Returns `true` when `drive_path` is currently cached and pinned (`Pin to device`).
+    pub fn is_path_pinned(
+        &self,
+        drive_path: &str,
+        cache_key: &str,
+        kind: CacheEntryKind,
+    ) -> StoreResult<bool> {
+        with_conn(&self.conn, |conn| {
+            let entry_pinned: Option<i64> = conn
+                .query_row(
+                    "SELECT pinned FROM content_cache WHERE cache_key = ?1 AND kind = ?2",
+                    params![cache_key, kind.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if !entry_pinned.is_some_and(|v| v != 0) {
+                return Ok(false);
+            }
+            let tracked_total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM content_cache_pins WHERE cache_key = ?1",
+                params![cache_key],
+                |row| row.get(0),
+            )?;
+            if tracked_total == 0 {
+                // Entry was pinned via legacy `set_pinned` without per-path tracking.
+                return Ok(true);
+            }
+            let matched: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM content_cache_pins
+                 WHERE drive_path = ?1 AND cache_key = ?2",
+                params![drive_path, cache_key],
+                |row| row.get(0),
+            )?;
+            Ok(matched > 0)
+        })
+    }
+
+    /// Unpins `drive_path` and evicts `(cache_key, kind)` from disk ONLY when no other active path
+    /// still pins `cache_key` (protecting deduplicated pinned copies).
+    pub fn free_up_space_for_path(
+        &self,
+        drive_path: &str,
+        cache_key: &str,
+        kind: CacheEntryKind,
+    ) -> StoreResult<bool> {
+        let rel_to_delete: Option<String> = with_tx(&self.conn, |tx| {
+            let _ = tx.execute(
+                "DELETE FROM content_cache_pins WHERE drive_path = ?1",
+                params![drive_path],
+            )?;
+            let remaining_pins: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM content_cache_pins WHERE cache_key = ?1",
+                params![cache_key],
+                |row| row.get(0),
+            )?;
+            if remaining_pins > 0 {
+                return Ok(None);
+            }
+            let rel: Option<String> = tx
+                .query_row(
+                    "SELECT rel_path FROM content_cache WHERE cache_key = ?1 AND kind = ?2",
+                    params![cache_key, kind.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if rel.is_some() {
+                tx.execute(
+                    "DELETE FROM content_cache WHERE cache_key = ?1 AND kind = ?2",
+                    params![cache_key, kind.as_str()],
+                )?;
+            }
+            Ok(rel)
+        })?;
+
+        if let Some(rel) = rel_to_delete {
+            let _ = self.remove_disk_files(&[rel]);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Stores `data` bytes into the Content Cache under `(cache_key, kind)`, updates LRU tracking,
@@ -263,6 +383,10 @@ impl ContentCache {
                     "DELETE FROM content_cache WHERE cache_key = ?1 AND kind = ?2",
                     params![cache_key, kind.as_str()],
                 )?;
+                let _ = tx.execute(
+                    "DELETE FROM content_cache_pins WHERE cache_key = ?1",
+                    params![cache_key],
+                )?;
             }
             Ok(rel)
         })?;
@@ -287,6 +411,7 @@ impl ContentCache {
                 }
             }
             tx.execute("DELETE FROM content_cache", [])?;
+            tx.execute("DELETE FROM content_cache_pins", [])?;
             Ok(rels)
         })?;
         let _ = self.remove_disk_files(&all_rel);

@@ -217,17 +217,93 @@ impl TelegramDrive {
         Ok(None)
     }
 
+    /// Returns `true` if any unfinished `Upload Queue` job targets `drive_path` or a descendant.
+    pub fn has_pending_uploads_under(&self, drive_path: &str) -> RemoteResult<bool> {
+        let canonical = crate::tg_store::normalize_path(drive_path)?;
+        self.with_store(|store| Ok(store.upload_queue().has_pending_under_prefix(&canonical)?))
+    }
+
+    /// Hydrates and pins a single file OR every active file beneath a folder `drive_path` in the
+    /// `Content Cache` (`Pin to device`) so automatic LRU eviction never removes them.
+    pub fn pin_to_device_recursive(&self, drive_path: &str) -> RemoteResult<usize> {
+        let canonical = crate::tg_store::normalize_path(drive_path)?;
+        if canonical != "/" {
+            let node = self.stat_node(&canonical)?.ok_or(RemoteError::NotFound)?;
+            if !node.is_folder {
+                let _ = self.pin_to_device(&canonical)?;
+                return Ok(1);
+            }
+        }
+        let descendants = self.list_subtree(&canonical)?;
+        let mut pinned = 0usize;
+        for child in descendants {
+            if !child.is_folder {
+                let _ = self.pin_to_device(&child.path)?;
+                pinned += 1;
+            }
+        }
+        Ok(pinned)
+    }
+
+    /// Evicts cached bytes for a single file OR every active file beneath a folder `drive_path`
+    /// (`Free up space`), refusing all-or-nothing if any file in the target subtree has pending
+    /// uploads or unsynced local cached edits.
+    pub fn free_up_space_recursive(&self, drive_path: &str) -> RemoteResult<usize> {
+        let canonical = crate::tg_store::normalize_path(drive_path)?;
+        if self.has_pending_uploads_under(&canonical)? {
+            return Err(RemoteError::Server(format!(
+                "cannot free up space for '{canonical}': unsynced uploads are still pending in the Upload Queue"
+            )));
+        }
+        let targets: Vec<DriveNode> = if canonical == "/" {
+            self.list_subtree("/")?
+                .into_iter()
+                .filter(|n| !n.is_folder)
+                .collect()
+        } else {
+            let node = self.stat_node(&canonical)?.ok_or(RemoteError::NotFound)?;
+            if !node.is_folder {
+                vec![node]
+            } else {
+                self.list_subtree(&canonical)?
+                    .into_iter()
+                    .filter(|n| !n.is_folder)
+                    .collect()
+            }
+        };
+
+        // Pre-verify every file in the subtree before evicting a single byte so dirty files never
+        // cause partial eviction.
+        for file_node in &targets {
+            self.verify_cached_file_clean(file_node)?;
+        }
+
+        let mut evicted = 0usize;
+        for file_node in &targets {
+            if self.evict_verified_file(file_node)? {
+                evicted += 1;
+            }
+        }
+        Ok(evicted)
+    }
+
     /// Ensures `drive_path` is downloaded into the Content Cache and pins it (`Pin to device`) so
     /// automatic LRU eviction never removes it.
     pub fn pin_to_device(&self, drive_path: &str) -> RemoteResult<PathBuf> {
         let canonical = normalize_non_root_path(drive_path)?;
         let node = self.require_file_node(&canonical)?;
+        if node.size > 0 && node.telegram_message_id.unwrap_or(0) <= 0 {
+            return Err(RemoteError::Server(format!(
+                "cannot pin '{canonical}': file has not finished uploading to Drive Channel yet"
+            )));
+        }
         let path = self.ensure_file_cached(&node, now_epoch_ms())?;
         if let Some(cache_key) = cache_key_for_node(&node) {
             self.with_store(|store| {
-                let _ = store
-                    .content_cache()
-                    .set_pinned(&cache_key, CacheEntryKind::File, true)?;
+                let _ =
+                    store
+                        .content_cache()
+                        .pin_path(&canonical, &cache_key, CacheEntryKind::File)?;
                 Ok(())
             })?;
         }
@@ -242,9 +318,11 @@ impl TelegramDrive {
             return Ok(false);
         };
         self.with_store(|store| {
-            Ok(store
-                .content_cache()
-                .is_pinned(&cache_key, CacheEntryKind::File)?)
+            Ok(store.content_cache().is_path_pinned(
+                &canonical,
+                &cache_key,
+                CacheEntryKind::File,
+            )?)
         })
     }
 
@@ -255,14 +333,20 @@ impl TelegramDrive {
     pub fn free_up_space(&self, drive_path: &str) -> RemoteResult<bool> {
         let canonical = normalize_non_root_path(drive_path)?;
         let node = self.require_file_node(&canonical)?;
+        self.verify_cached_file_clean(&node)?;
+        self.evict_verified_file(&node)
+    }
+
+    fn verify_cached_file_clean(&self, node: &DriveNode) -> RemoteResult<()> {
         self.with_store(|store| {
-            if store.upload_queue().has_pending_for_path(&canonical)? {
+            if store.upload_queue().has_pending_for_path(&node.path)? {
                 return Err(RemoteError::Server(format!(
-                    "cannot free up space for '{canonical}': unsynced changes are still pending in the Upload Queue"
+                    "cannot free up space for '{}': unsynced changes are still pending in the Upload Queue",
+                    node.path
                 )));
             }
-            let Some(cache_key) = cache_key_for_node(&node) else {
-                return Ok(false);
+            let Some(cache_key) = cache_key_for_node(node) else {
+                return Ok(());
             };
             if let Some(expected_sha) = node.sha256.as_deref()
                 && let Some(cached_path) =
@@ -273,13 +357,25 @@ impl TelegramDrive {
                 let disk_sha = crate::tg_store::hash_file(&cached_path)?;
                 if disk_sha != expected_sha {
                     return Err(RemoteError::Server(format!(
-                        "cannot free up space for '{canonical}': local cached file has unsynced edits"
+                        "cannot free up space for '{}': local cached file has unsynced edits",
+                        node.path
                     )));
                 }
             }
-            Ok(store
-                .content_cache()
-                .free_up_space(&cache_key, CacheEntryKind::File)?)
+            Ok(())
+        })
+    }
+
+    fn evict_verified_file(&self, node: &DriveNode) -> RemoteResult<bool> {
+        let Some(cache_key) = cache_key_for_node(node) else {
+            return Ok(false);
+        };
+        self.with_store(|store| {
+            Ok(store.content_cache().free_up_space_for_path(
+                &node.path,
+                &cache_key,
+                CacheEntryKind::File,
+            )?)
         })
     }
 

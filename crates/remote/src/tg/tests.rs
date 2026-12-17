@@ -1540,7 +1540,10 @@ fn pin_to_device_downloads_and_free_up_space_rejects_dirty_uploads() {
             || err.to_string().to_ascii_lowercase().contains("pending"),
         "expected unsynced upload guard error, got: {err}"
     );
-    assert!(cached_path.is_file(), "dirty cached file must not be removed");
+    assert!(
+        cached_path.is_file(),
+        "dirty cached file must not be removed"
+    );
 
     // Once the pending upload is cleared, editing cached bytes locally (during debounce before
     // enqueue) must STILL cause Free up space to refuse eviction so un-enqueued edits aren't lost.
@@ -1548,10 +1551,16 @@ fn pin_to_device_downloads_and_free_up_space_rejects_dirty_uploads() {
     std::fs::write(&cached_path, b"unsaved local edit during debounce").unwrap();
     let dirty_err = drive.free_up_space("/Docs/report.txt").unwrap_err();
     assert!(
-        dirty_err.to_string().to_ascii_lowercase().contains("unsynced"),
+        dirty_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("unsynced"),
         "expected unsynced local-edit guard error, got: {dirty_err}"
     );
-    assert!(cached_path.is_file(), "locally edited cache file must not be evicted");
+    assert!(
+        cached_path.is_file(),
+        "locally edited cache file must not be evicted"
+    );
 
     // Restoring synced bytes allows Free up space to remove disk bytes while keeping Metadata Cache intact.
     std::fs::write(&cached_path, b"important cloud report").unwrap();
@@ -1637,8 +1646,12 @@ fn purge_expired_trash_removes_entries_older_than_30_days_and_honors_file_refere
         .unwrap();
 
     // Soft-delete two files at day 0, and one file at day 20 (which triggers a Manifest flush).
-    drive.move_to_trash_at("/Docs/old_unique.txt", 1_000).unwrap();
-    drive.move_to_trash_at("/Docs/old_shared.txt", 1_000).unwrap();
+    drive
+        .move_to_trash_at("/Docs/old_unique.txt", 1_000)
+        .unwrap();
+    drive
+        .move_to_trash_at("/Docs/old_shared.txt", 1_000)
+        .unwrap();
     mock.push_response(
         "getChatPinnedMessage",
         json!({ "@type": "error", "code": 404, "message": "Not found" }),
@@ -1680,4 +1693,86 @@ fn purge_expired_trash_removes_entries_older_than_30_days_and_honors_file_refere
         .collect();
     assert_eq!(delete_reqs.len(), 1);
     assert_eq!(delete_reqs[0].1["message_ids"], json!([901]));
+}
+
+#[test]
+fn dedup_pin_isolation_and_recursive_free_up_space_protect_pinned_and_pending_files() {
+    use crate::tg_store::{FileReference, hash_bytes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTdJson::new());
+    let drive = signed_in_drive(&mock, &dir.path().join("acct_dedup_pin"));
+    let shared_bytes = b"shared-smart-sync-payload";
+    let shared_sha = hash_bytes(shared_bytes);
+    let src_file = dir.path().join("seed.bin");
+    std::fs::write(&src_file, shared_bytes).unwrap();
+
+    // Two deduplicated paths sharing the same SHA-256 + one unpersisted placeholder (msg_id = 0).
+    drive
+        .upsert_file_reference(
+            FileReference::new(
+                "/FolderA/pinned.bin",
+                shared_bytes.len() as u64,
+                1_000,
+                Some(shared_sha.clone()),
+                501,
+                "f501",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    drive
+        .upsert_file_reference(
+            FileReference::new(
+                "/FolderB/duplicate.bin",
+                shared_bytes.len() as u64,
+                1_000,
+                Some(shared_sha.clone()),
+                501,
+                "f501",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    drive
+        .upsert_file_reference(
+            FileReference::new(
+                "/FolderB/unpersisted.bin",
+                12,
+                1_000,
+                None,
+                0,
+                "pending",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Seed Content Cache via vfs_link_dedup_file, then pin /FolderA recursively.
+    drive
+        .vfs_link_dedup_file(
+            "/FolderA/pinned.bin",
+            &src_file,
+            &shared_sha,
+            shared_bytes.len() as u64,
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(drive.pin_to_device_recursive("/FolderA").unwrap(), 1);
+    assert!(drive.is_pinned("/FolderA/pinned.bin").unwrap());
+    assert!(!drive.is_pinned("/FolderB/duplicate.bin").unwrap());
+
+    // Pinning an unpersisted non-empty VFS placeholder (msg_id == 0) must fail cleanly.
+    assert!(drive.pin_to_device("/FolderB/unpersisted.bin").is_err());
+
+    // Freeing the unpinned duplicate /FolderB/duplicate.bin must NOT unpin or evict /FolderA/pinned.bin!
+    assert!(!drive.free_up_space("/FolderB/duplicate.bin").unwrap());
+    assert!(drive.is_pinned("/FolderA/pinned.bin").unwrap());
+
+    // Once /FolderA itself is freed, the shared cache entry is reclaimed.
+    assert_eq!(drive.free_up_space_recursive("/FolderA").unwrap(), 1);
+    assert!(!drive.is_pinned("/FolderA/pinned.bin").unwrap());
 }

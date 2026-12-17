@@ -977,6 +977,28 @@ impl ArcDriveVfs {
         self.active_staging.write().remove(drive_path);
     }
 
+    /// Returns `true` when any active Copy-on-Write VFS staging file exists for `drive_path` or a
+    /// descendant beneath it (indicating an unsynced live edit or open write handle).
+    pub fn has_active_staging_under(&self, drive_path: &str) -> bool {
+        let trimmed = drive_path.trim_end_matches('/');
+        let candidates: Vec<String> = {
+            let staging = self.active_staging.read();
+            if trimmed.is_empty() || trimmed == "/" {
+                staging.keys().cloned().collect()
+            } else {
+                let prefix = format!("{trimmed}/");
+                staging
+                    .keys()
+                    .filter(|key| *key == trimmed || key.starts_with(&prefix))
+                    .cloned()
+                    .collect()
+            }
+        };
+        candidates
+            .into_iter()
+            .any(|path| self.current_active_staging(&path).is_some())
+    }
+
     /// Returns the active local staging path for `drive_path` only if its `base_sha256` still
     /// matches `Metadata Cache` (preventing obsolete staging from shadowing completed uploads or
     /// newer remote `Manifest` updates).

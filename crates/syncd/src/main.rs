@@ -22,6 +22,7 @@ use arke_syncd::folder_sync::{LocalFolderSyncManager, TelegramFolderSyncBackend}
 use arke_syncd::mount::{MountManager, SystemDriveProbe, UnavailableWinFspMounter, VolumeMounter};
 use arke_syncd::proto::ConnectionState;
 use arke_syncd::server::IpcServer;
+use arke_syncd::smart_sync::{SmartSyncManager, TelegramSmartSyncBackend};
 use arke_syncd::vfs::{ArcDriveVfs, TelegramVfsBackend, VfsWriteObserver};
 use arke_syncd::writeback::{TelegramWritebackSink, WritebackCoordinator};
 
@@ -197,7 +198,7 @@ fn run_daemon(args: &[String]) -> ExitCode {
 
         let daemon_err_fs = Arc::clone(&daemon);
         let folder_sync = Arc::new(LocalFolderSyncManager::with_defaults(
-            Arc::new(TelegramFolderSyncBackend::new(bundle.drive)),
+            Arc::new(TelegramFolderSyncBackend::new(Arc::clone(&bundle.drive))),
             Some(account_dir.join("folder_sync_state.json")),
             Some(account_dir.join("sync_folders.json")),
             Arc::new(move |entry| {
@@ -205,6 +206,15 @@ fn run_daemon(args: &[String]) -> ExitCode {
             }),
         ));
         daemon.attach_folder_sync_manager(folder_sync);
+
+        let smart_err_daemon = Arc::clone(&daemon);
+        let smart_sync = Arc::new(SmartSyncManager::with_defaults(
+            Arc::new(TelegramSmartSyncBackend::new(bundle.drive)),
+            Arc::new(move |entry| {
+                let _ = smart_err_daemon.record_error(entry);
+            }),
+        ));
+        daemon.attach_smart_sync_manager(smart_sync);
         daemon.attach_mount_manager(bundle.mount);
         if let Err(err) = daemon.set_drive_letter(None) {
             log::info!("arke-syncd startup virtual drive auto-mount skipped: {err}");

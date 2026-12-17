@@ -349,6 +349,7 @@ struct FolderRuntime {
     last_observed: BTreeMap<String, LocalStat>,
     pending_local: BTreeMap<String, Instant>,
     logged_oversized: BTreeMap<String, (u64, i64)>,
+    in_transition: bool,
     watcher: Option<RecommendedWatcher>,
     watch_rx: Option<flume::Receiver<(String, Instant)>>,
 }
@@ -461,7 +462,9 @@ impl LocalFolderSyncManager {
         guard.wake_callback = Some(Arc::clone(&wake));
         if self.options.watch_fs {
             for rt in &mut guard.folders {
-                if rt.config.enabled && rt.local_root.is_dir() {
+                let is_smart = rt.config.smart_synced
+                    || crate::smart_sync::is_path_directory_link(&rt.local_root);
+                if rt.config.enabled && !is_smart && !rt.in_transition && rt.local_root.is_dir() {
                     let (watcher, watch_rx) =
                         start_folder_watcher(&rt.local_root, Some(Arc::clone(&wake)));
                     rt.watcher = watcher;
@@ -486,11 +489,24 @@ impl LocalFolderSyncManager {
         exclude_patterns: Vec<String>,
     ) -> Result<(), FolderSyncError> {
         let mut guard = self.state.lock();
-        let validated = validate_and_normalize_folders(
+        let mut validated = validate_and_normalize_folders(
             &folders,
             &self.options.pc_name,
             guard.mounted_virtual_drive.as_deref(),
         )?;
+        // Preserve live `smart_synced` status from existing runtimes even if a folder resides on a
+        // temporarily disconnected volume when Settings pushes a config update.
+        let previously_smart: BTreeSet<String> = guard
+            .folders
+            .iter()
+            .filter(|rt| rt.config.smart_synced)
+            .map(|rt| normalize_local_path_key(&rt.config.local_path))
+            .collect();
+        for cfg in &mut validated {
+            if previously_smart.contains(&normalize_local_path_key(&cfg.local_path)) {
+                cfg.smart_synced = true;
+            }
+        }
 
         // Snapshot existing live baselines back into `persisted_baselines` keyed by `(local, remote)`
         // and prune any folders that were removed so remapping a different local folder to the same
@@ -524,12 +540,14 @@ impl LocalFolderSyncManager {
                 .cloned()
                 .unwrap_or_default();
             let local_root = PathBuf::from(&cfg.local_path);
-            let (watcher, watch_rx) = if self.options.watch_fs && cfg.enabled && local_root.is_dir()
-            {
-                start_folder_watcher(&local_root, wake_cb.clone())
-            } else {
-                (None, None)
-            };
+            let is_smart =
+                cfg.smart_synced || crate::smart_sync::is_path_directory_link(&local_root);
+            let (watcher, watch_rx) =
+                if self.options.watch_fs && cfg.enabled && !is_smart && local_root.is_dir() {
+                    start_folder_watcher(&local_root, wake_cb.clone())
+                } else {
+                    (None, None)
+                };
             new_runtimes.push(FolderRuntime {
                 config: cfg.clone(),
                 local_root,
@@ -537,6 +555,7 @@ impl LocalFolderSyncManager {
                 last_observed: BTreeMap::new(),
                 pending_local: BTreeMap::new(),
                 logged_oversized: BTreeMap::new(),
+                in_transition: false,
                 watcher,
                 watch_rx,
             });
@@ -575,6 +594,80 @@ impl LocalFolderSyncManager {
         let patterns = guard.exclude_patterns.clone();
         drop(guard);
         (folders, patterns)
+    }
+
+    /// Returns local paths of all currently Smart-Synced connected folders.
+    pub fn smart_synced_folder_paths(&self) -> Vec<String> {
+        let guard = self.state.lock();
+        let paths = guard
+            .folders
+            .iter()
+            .filter(|rt| rt.config.smart_synced)
+            .map(|rt| rt.config.local_path.clone())
+            .collect();
+        drop(guard);
+        paths
+    }
+
+    /// Marks `local_path` as undergoing a Smart Sync transition and drops its OS watcher so
+    /// neither Windows directory handles nor background `sync_once` ticks race with the atomic
+    /// folder-to-link swap.
+    pub fn begin_smart_sync_transition(&self, local_path: &str) {
+        let target_key = normalize_local_path_key(local_path);
+        let mut guard = self.state.lock();
+        for rt in &mut guard.folders {
+            if normalize_local_path_key(&rt.config.local_path) == target_key {
+                rt.in_transition = true;
+                rt.watcher = None;
+                rt.watch_rx = None;
+            }
+        }
+        drop(guard);
+    }
+
+    /// Finishes a Smart Sync transition for `local_path`, clearing `in_transition`, updating
+    /// `smart_synced`, adjusting live watchers, and persisting the updated folder configuration.
+    pub fn finish_smart_sync_transition(&self, local_path: &str, smart_synced: bool) {
+        let target_key = normalize_local_path_key(local_path);
+        let persisted_cfg = {
+            let mut guard = self.state.lock();
+            let wake_cb = guard.wake_callback.clone();
+            let mut matched = false;
+            for rt in &mut guard.folders {
+                if normalize_local_path_key(&rt.config.local_path) == target_key {
+                    matched = true;
+                    rt.in_transition = false;
+                    rt.config.smart_synced = smart_synced;
+                    if smart_synced {
+                        rt.pending_local.clear();
+                        rt.watcher = None;
+                        rt.watch_rx = None;
+                    } else if self.options.watch_fs
+                        && rt.config.enabled
+                        && rt.watcher.is_none()
+                        && rt.local_root.is_dir()
+                    {
+                        let (watcher, watch_rx) =
+                            start_folder_watcher(&rt.local_root, wake_cb.clone());
+                        rt.watcher = watcher;
+                        rt.watch_rx = watch_rx;
+                    }
+                }
+            }
+            if !matched {
+                return;
+            }
+            PersistedConfig {
+                folders: guard.folders.iter().map(|rt| rt.config.clone()).collect(),
+                exclude_patterns: guard.exclude_patterns.clone(),
+            }
+        };
+
+        if let Some(path) = self.options.config_path.as_deref()
+            && let Err(err) = save_json_atomic(path, &persisted_cfg)
+        {
+            log::warn!("arke-syncd failed to persist Smart Sync folder state: {err}");
+        }
     }
 
     /// Returns `true` when at least one local change is waiting for debounce or file unlock.
@@ -618,7 +711,15 @@ impl LocalFolderSyncManager {
         let wake_cb = guard.wake_callback.clone();
 
         for rt in &mut guard.folders {
-            if !rt.config.enabled {
+            if !rt.config.enabled || rt.in_transition {
+                continue;
+            }
+            if rt.config.smart_synced || crate::smart_sync::is_path_directory_link(&rt.local_root) {
+                // Smart-Synced folders route directly through the WinFsp virtual drive; skip
+                // two-way local mirroring so we never duplicate writes or mistake a link for data.
+                rt.pending_local.clear();
+                rt.watcher = None;
+                rt.watch_rx = None;
                 continue;
             }
             let scope = folder_scope(&rt.config);
@@ -2311,6 +2412,8 @@ fn validate_and_normalize_folders(
             local_path: local_trimmed.to_owned(),
             remote_path: remote_canonical,
             enabled: folder.enabled,
+            smart_synced: folder.smart_synced
+                || crate::smart_sync::is_path_directory_link(local_path),
         });
     }
 
@@ -2824,6 +2927,7 @@ mod tests {
                 local_path: local_root.display().to_string(),
                 remote_path: "/Computers/DEVBOX/Projects".to_owned(),
                 enabled: true,
+                smart_synced: false,
             }],
             vec![],
         )
@@ -2901,6 +3005,7 @@ mod tests {
                 local_path: local_root.display().to_string(),
                 remote_path: "/Computers/DEVBOX/Docs".to_owned(),
                 enabled: true,
+                smart_synced: false,
             }],
             vec![],
         )
@@ -2993,6 +3098,7 @@ mod tests {
                 local_path: local_root.display().to_string(),
                 remote_path: "/Work".to_owned(),
                 enabled: true,
+                smart_synced: false,
             }],
             vec!["*.bak".to_owned()],
         )
@@ -3071,6 +3177,7 @@ mod tests {
                     local_path: r"A:\Docs".to_owned(),
                     remote_path: "/Computers/DEVBOX/Docs".to_owned(),
                     enabled: true,
+                    smart_synced: false,
                 }],
                 vec![],
             )
@@ -3084,11 +3191,13 @@ mod tests {
                         local_path: folder_a.display().to_string(),
                         remote_path: "/Computers/DEVBOX/Projects".to_owned(),
                         enabled: true,
+                        smart_synced: false,
                     },
                     SyncFolderConfig {
                         local_path: folder_sub.display().to_string(),
                         remote_path: "/Computers/DEVBOX/Sub".to_owned(),
                         enabled: true,
+                        smart_synced: false,
                     },
                 ],
                 vec![],
@@ -3101,6 +3210,7 @@ mod tests {
                 local_path: folder_a.display().to_string(),
                 remote_path: "/Computers/DEVBOX/Projects".to_owned(),
                 enabled: true,
+                smart_synced: false,
             }],
             vec![],
         )
@@ -3172,6 +3282,7 @@ mod tests {
                 local_path: local_root.display().to_string(),
                 remote_path: String::new(), // default -> /Computers/DEVBOX/Notes
                 enabled: true,
+                smart_synced: false,
             }],
             vec!["*.tmp".to_owned()],
         )
@@ -3256,6 +3367,7 @@ mod tests {
                 local_path: local_root.display().to_string(),
                 remote_path: "/Computers/DEVBOX/Repo".to_owned(),
                 enabled: true,
+                smart_synced: false,
             }],
             vec![],
         )
@@ -3305,6 +3417,7 @@ mod tests {
                 local_path: local_root.display().to_string(),
                 remote_path: "/Workspace".to_owned(),
                 enabled: true,
+                smart_synced: false,
             }],
             vec![],
         )
@@ -3383,6 +3496,7 @@ mod tests {
                 local_path: usb_folder.display().to_string(),
                 remote_path: "/Computers/DEVBOX/ExternalPhotos".to_owned(),
                 enabled: true,
+                smart_synced: false,
             }],
             vec![],
         )
@@ -3444,6 +3558,7 @@ mod tests {
                 local_path: local_root.display().to_string(),
                 remote_path: "/Computers/DEVBOX/Projects".to_owned(),
                 enabled: true,
+                smart_synced: false,
             }],
             vec![],
         )

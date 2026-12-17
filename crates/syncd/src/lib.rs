@@ -20,5 +20,6 @@ pub mod mount;
 pub mod proto;
 pub mod sec;
 pub mod server;
+pub mod smart_sync;
 pub mod vfs;
 pub mod writeback;

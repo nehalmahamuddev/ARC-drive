@@ -173,6 +173,32 @@ impl Explorer {
             }
             C::RevealInExplorer => self.reveal_in_explorer(&targets),
             C::KeepOnDevice | C::FreeUpSpace => {
+                if !targets.is_empty()
+                    && targets.iter().all(|(p, _)| {
+                        crate::tg_bridge::TgRuntime::is_arc_drive_smart_sync_target(p, cx)
+                    })
+                {
+                    let paths: Vec<String> = targets
+                        .iter()
+                        .map(|(p, _)| p.display().to_string())
+                        .collect();
+                    let free = command == C::FreeUpSpace;
+                    let tx = self.events_tx.clone();
+                    if crate::tg_bridge::TgRuntime::run_smart_sync_paths(
+                        paths,
+                        free,
+                        move |err| {
+                            let _ = tx.send(AppEvent::Notice(Err(t!(
+                                "error.cloud_pin_failed",
+                                error = err
+                            )
+                            .into_owned())));
+                        },
+                        cx,
+                    ) {
+                        return;
+                    }
+                }
                 let pin = match (command, self.cloud_state(&targets)) {
                     (C::FreeUpSpace, _) => crate::shell::CloudPin::Free,
                     (_, Some(true)) => crate::shell::CloudPin::Default,

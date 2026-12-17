@@ -1560,6 +1560,41 @@ impl TgRuntime {
             if let Some(mapped) = map_daemon_connection(&daemon_status.connection) {
                 session_for_syncd.update(cx, |store, cx| store.apply(mapped, cx));
             }
+            if let Some(settings_entity) = crate::settings::SettingsStore::try_global(cx) {
+                let smart_keys: std::collections::HashSet<String> = daemon_status
+                    .smart_synced_folders
+                    .iter()
+                    .map(|p| arke_syncd::ignore::normalize_local_path_key(p))
+                    .collect();
+                let needs_update = settings_entity
+                    .read(cx)
+                    .settings
+                    .arc_drive_sync_folders
+                    .iter()
+                    .any(|f| {
+                        let key = arke_syncd::ignore::normalize_local_path_key(
+                            &f.local_path.display().to_string(),
+                        );
+                        smart_keys.contains(&key) && !f.smart_synced
+                    });
+                if needs_update {
+                    settings_entity.update(cx, |store, cx| {
+                        store.update(
+                            |st| {
+                                for f in &mut st.arc_drive_sync_folders {
+                                    let key = arke_syncd::ignore::normalize_local_path_key(
+                                        &f.local_path.display().to_string(),
+                                    );
+                                    if smart_keys.contains(&key) {
+                                        f.smart_synced = true;
+                                    }
+                                }
+                            },
+                            cx,
+                        );
+                    });
+                }
+            }
         });
         let bridge: Arc<dyn TgAuthBridge> =
             Arc::new(LiveTgAuthBridge::from_coordinator(Arc::clone(&coordinator)));
@@ -1649,6 +1684,105 @@ impl TgRuntime {
     ) {
         if let Some(rt) = cx.try_global::<Self>() {
             rt.syncd.resolve_mass_delete(alert_id, decision);
+        }
+    }
+
+    /// Invokes Smart Sync `Free up space` for a local sync folder or ARC Drive path via `arke-syncd`.
+    pub(crate) fn free_up_space(path: String, cx: &App) {
+        if let Some(rt) = cx.try_global::<Self>() {
+            rt.syncd.free_up_space(path);
+        }
+    }
+
+    /// Invokes `Pin to device` for a file or folder (exempt from LRU eviction) via `arke-syncd`.
+    pub(crate) fn pin_to_device(path: String, cx: &App) {
+        if let Some(rt) = cx.try_global::<Self>() {
+            rt.syncd.pin_to_device(path);
+        }
+    }
+
+    /// Returns `true` when `path` is an enabled ARC Drive connected folder root, inside a
+    /// Smart-Synced folder, or inside the currently mounted ARC Drive virtual volume.
+    pub(crate) fn is_arc_drive_smart_sync_target(path: &Path, cx: &App) -> bool {
+        let raw = path.display().to_string();
+        let norm = arke_syncd::ignore::normalize_local_path_key(&raw);
+        if norm.is_empty() {
+            return false;
+        }
+        let daemon_status = Self::syncd_store(cx).and_then(|s| {
+            let store = s.read(cx);
+            store
+                .is_connected()
+                .then(|| store.status().cloned())
+                .flatten()
+        });
+        let smart_keys: std::collections::HashSet<String> = daemon_status
+            .as_ref()
+            .map(|st| {
+                st.smart_synced_folders
+                    .iter()
+                    .map(|p| arke_syncd::ignore::normalize_local_path_key(p))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(global) = cx.try_global::<crate::settings::GlobalSettings>() {
+            let settings = &global.0.read(cx).settings;
+            for folder in &settings.arc_drive_sync_folders {
+                if !folder.enabled {
+                    continue;
+                }
+                let folder_key = arke_syncd::ignore::normalize_local_path_key(
+                    &folder.local_path.display().to_string(),
+                );
+                if folder_key.is_empty() {
+                    continue;
+                }
+                if norm == folder_key {
+                    return true;
+                }
+                let is_smart = folder.smart_synced || smart_keys.contains(&folder_key);
+                if is_smart {
+                    let prefix = if folder_key.ends_with('/') {
+                        folder_key.clone()
+                    } else {
+                        format!("{folder_key}/")
+                    };
+                    if norm.starts_with(&prefix) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(mounted) = daemon_status.and_then(|st| st.mounted_drive) {
+            let root_key = arke_syncd::ignore::normalize_local_path_key(&mounted);
+            if !root_key.is_empty() {
+                let prefix = if root_key.ends_with('/') {
+                    root_key.clone()
+                } else {
+                    format!("{root_key}/")
+                };
+                if norm == root_key || norm.starts_with(&prefix) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Dispatches Smart Sync (`Free up space` or `Pin to device`) for `paths` via `arke-syncd`.
+    pub(crate) fn run_smart_sync_paths(
+        paths: Vec<String>,
+        free_up_space: bool,
+        on_error: impl FnOnce(String) + Send + 'static,
+        cx: &App,
+    ) -> bool {
+        if let Some(rt) = cx.try_global::<Self>() {
+            rt.syncd
+                .run_smart_sync_paths(paths, free_up_space, on_error);
+            true
+        } else {
+            false
         }
     }
 

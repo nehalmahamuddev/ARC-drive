@@ -15,11 +15,13 @@ use thiserror::Error;
 
 use crate::folder_sync::LocalFolderSyncManager;
 use crate::guard::SafetyGuard;
+use crate::ignore::normalize_local_path_key;
 use crate::mount::{DriveLetter, MountManager};
 use crate::proto::{
     ConnectionState, DaemonEvent, DaemonStatus, ErrorCategory, ErrorLogEntry, GuardScope,
     MassDeleteAlert, MassDeleteDecision, RootPauseReason, SyncFolderConfig,
 };
+use crate::smart_sync::{FreeUpOutcome, SmartSyncManager};
 use crate::vfs::ArcDriveVfs;
 use crate::writeback::WritebackCoordinator;
 
@@ -300,14 +302,14 @@ impl SyncBackend for LiveTelegramBackend {
 
     fn pin_to_device(&self, drive_path: &str) -> Result<(), SyncError> {
         self.drive
-            .pin_to_device(drive_path)
+            .pin_to_device_recursive(drive_path)
             .map(|_| ())
             .map_err(|err| SyncError::Backend(err.to_string()))
     }
 
     fn free_up_space(&self, drive_path: &str) -> Result<(), SyncError> {
         self.drive
-            .free_up_space(drive_path)
+            .free_up_space_recursive(drive_path)
             .map(|_| ())
             .map_err(|err| SyncError::Backend(err.to_string()))
     }
@@ -367,11 +369,13 @@ enum LoopCmd {
 enum ErrorUpdate {
     Keep,
     Clear,
-    Set(String),
+    ClearTransient,
+    Set { message: String, sticky: bool },
 }
 
 struct DaemonInner {
     status: DaemonStatus,
+    last_error_sticky: bool,
     subscribers: Vec<flume::Sender<DaemonEvent>>,
     next_error_id: u64,
     error_logs: VecDeque<ErrorLogEntry>,
@@ -385,6 +389,7 @@ pub struct SyncDaemon {
     mount: Mutex<Option<Arc<MountManager>>>,
     writeback: Mutex<Option<Arc<WritebackCoordinator>>>,
     folder_sync: Mutex<Option<Arc<LocalFolderSyncManager>>>,
+    smart_sync: Mutex<Option<Arc<SmartSyncManager>>>,
     paused: AtomicBool,
     shutting_down: AtomicBool,
     inner: Mutex<DaemonInner>,
@@ -418,6 +423,7 @@ impl SyncDaemon {
             last_error: None,
             paused_roots: Vec::new(),
             pending_alerts: Vec::new(),
+            smart_synced_folders: Vec::new(),
         };
         let (cmd_tx, cmd_rx) = flume::unbounded();
         let safety_guard = SafetyGuard::with_defaults(None);
@@ -428,10 +434,12 @@ impl SyncDaemon {
             mount: Mutex::new(None),
             writeback: Mutex::new(None),
             folder_sync: Mutex::new(None),
+            smart_sync: Mutex::new(None),
             paused: AtomicBool::new(initially_paused),
             shutting_down: AtomicBool::new(false),
             inner: Mutex::new(DaemonInner {
                 status: initial,
+                last_error_sticky: false,
                 subscribers: Vec::new(),
                 next_error_id: 1,
                 error_logs: VecDeque::new(),
@@ -491,14 +499,122 @@ impl SyncDaemon {
         self.backend.set_cache_budget(max_bytes)
     }
 
-    /// Downloads and pins `drive_path` in the `Content Cache` (`Pin to device`).
+    /// Downloads and pins `drive_path` (or a local/Smart-Synced file or folder path) in the
+    /// `Content Cache` (`Pin to device`), exempt from LRU eviction.
     pub fn pin_to_device(&self, drive_path: &str) -> Result<(), SyncError> {
+        let smart_sync = self.smart_sync.lock().clone();
+        if let Some(smart_sync) = smart_sync {
+            let (folders, _) = self.sync_folders();
+            let mounted = self.mounted_drive_root();
+            smart_sync
+                .pin_path(drive_path, &folders, mounted.as_deref())
+                .map_err(|err| SyncError::Backend(err.to_string()))?;
+            self.refresh_status(ErrorUpdate::Clear);
+            return Ok(());
+        }
         self.backend.pin_to_device(drive_path)
     }
 
-    /// Evicts `drive_path` from the `Content Cache` (`Free up space`), rejecting dirty items.
+    /// Evicts `drive_path` from the `Content Cache` (`Free up space`), or transitions a connected
+    /// local sync folder into a Smart-Synced virtual-drive link after verifying all files are
+    /// safely persisted in `Drive Channel`.
     pub fn free_up_space(&self, drive_path: &str) -> Result<(), SyncError> {
-        self.backend.free_up_space(drive_path)
+        let Some(smart_sync) = self.smart_sync.lock().clone() else {
+            return self.backend.free_up_space(drive_path);
+        };
+        let (folders, exclude_patterns) = self.sync_folders();
+        let mounted = self.mounted_drive_root();
+
+        if let Some(resolved_drive_path) =
+            SmartSyncManager::resolve_to_drive_path(drive_path, &folders, mounted.as_deref())
+            && self.has_pending_vfs_writes_under(&resolved_drive_path)
+        {
+            let msg = format!(
+                "cannot free up space for '{drive_path}': local edits are still waiting to upload; wait for uploads to finish first"
+            );
+            let _ = self.record_error(ErrorLogEntry {
+                id: 0,
+                timestamp_ms: now_epoch_ms(),
+                category: ErrorCategory::SyncFailed,
+                path: Some(drive_path.to_owned()),
+                message: msg.clone(),
+            });
+            return Err(SyncError::Backend(msg));
+        }
+
+        let folder_sync = self.folder_sync.lock().clone();
+        let target_key = normalize_local_path_key(drive_path);
+        let matched_folder = folders
+            .iter()
+            .find(|f| normalize_local_path_key(&f.local_path) == target_key)
+            .cloned();
+
+        if let (Some(fs_mgr), Some(folder)) = (&folder_sync, &matched_folder)
+            && !folder.smart_synced
+        {
+            fs_mgr.begin_smart_sync_transition(&folder.local_path);
+        }
+
+        match smart_sync.free_up_path(
+            drive_path,
+            &folders,
+            &exclude_patterns,
+            mounted.as_deref(),
+            Some(&self.safety_guard),
+        ) {
+            Ok(FreeUpOutcome::FolderConverted(report)) => {
+                if let Some(fs_mgr) = folder_sync {
+                    fs_mgr.finish_smart_sync_transition(
+                        &report.local_path.display().to_string(),
+                        true,
+                    );
+                }
+                self.refresh_status(ErrorUpdate::Clear);
+                Ok(())
+            }
+            Ok(FreeUpOutcome::CacheEvicted { .. }) => {
+                self.refresh_status(ErrorUpdate::Clear);
+                Ok(())
+            }
+            Err(err) => {
+                if let (Some(fs_mgr), Some(folder)) = (&folder_sync, &matched_folder) {
+                    fs_mgr.finish_smart_sync_transition(&folder.local_path, folder.smart_synced);
+                }
+                Err(SyncError::Backend(err.to_string()))
+            }
+        }
+    }
+
+    fn has_pending_vfs_writes_under(&self, drive_path: &str) -> bool {
+        let wb = self.writeback.lock().clone();
+        if wb.is_some_and(|coord| coord.has_pending_under(drive_path)) {
+            return true;
+        }
+        let vfs = self.vfs.lock().clone();
+        vfs.is_some_and(|v| v.has_active_staging_under(drive_path))
+    }
+
+    fn retarget_smart_synced_links(&self) {
+        let smart_sync = self.smart_sync.lock().clone();
+        let mounted = self.mounted_drive_root();
+        if let (Some(ss), Some(root)) = (smart_sync, mounted) {
+            let (folders, _) = self.sync_folders();
+            let _ = ss.retarget_smart_synced_folders(&folders, &root);
+        }
+    }
+
+    /// Attaches a [`SmartSyncManager`] for Smart Sync (`Free up space` / `Pin to device`) across
+    /// connected local folders and the mounted virtual drive.
+    pub fn attach_smart_sync_manager(&self, manager: Arc<SmartSyncManager>) {
+        *self.smart_sync.lock() = Some(manager);
+        self.retarget_smart_synced_links();
+    }
+
+    fn mounted_drive_root(&self) -> Option<String> {
+        self.mount
+            .lock()
+            .as_ref()
+            .and_then(|mgr| mgr.mounted_root_path())
     }
 
     /// Returns the shared unmount and mass-delete [`SafetyGuard`] owned by this daemon.
@@ -588,6 +704,8 @@ impl SyncDaemon {
         manager
             .set_config(folders, exclude_patterns)
             .map_err(|err| SyncError::Backend(err.to_string()))?;
+        self.retarget_smart_synced_links();
+        self.refresh_status(ErrorUpdate::Keep);
         let _ = self.cmd_tx.send(LoopCmd::Wake);
         Ok(())
     }
@@ -600,7 +718,11 @@ impl SyncDaemon {
 
     /// Records a structured [`ErrorLogEntry`] into the daemon's bounded Error Log and returns its
     /// assigned monotonic entry ID.
-    pub fn record_error(&self, mut entry: ErrorLogEntry) -> u64 {
+    pub fn record_error(&self, entry: ErrorLogEntry) -> u64 {
+        self.record_error_inner(entry, true)
+    }
+
+    fn record_error_inner(&self, mut entry: ErrorLogEntry, sticky: bool) -> u64 {
         if entry.timestamp_ms == 0 {
             entry.timestamp_ms = now_epoch_ms();
         }
@@ -617,7 +739,7 @@ impl SyncDaemon {
             drop(guard);
             id
         };
-        self.refresh_status(ErrorUpdate::Set(message));
+        self.refresh_status(ErrorUpdate::Set { message, sticky });
         assigned_id
     }
 
@@ -634,6 +756,9 @@ impl SyncDaemon {
             None => guard.error_logs.clear(),
         }
         drop(guard);
+        if id.is_none() {
+            self.refresh_status(ErrorUpdate::Clear);
+        }
     }
 
     /// Mounts or cleanly remounts the virtual drive on `letter` (or auto-selects when `None`).
@@ -661,7 +786,8 @@ impl SyncDaemon {
             .safety_guard
             .resume_verified_volume(&GuardScope::VirtualDrive);
         self.sync_mounted_drive_to_folder_sync();
-        self.refresh_status(ErrorUpdate::Keep);
+        self.retarget_smart_synced_links();
+        self.refresh_status(ErrorUpdate::Clear);
         Ok(())
     }
 
@@ -687,7 +813,8 @@ impl SyncDaemon {
             );
         }
         self.sync_mounted_drive_to_folder_sync();
-        self.refresh_status(ErrorUpdate::Keep);
+        self.retarget_smart_synced_links();
+        self.refresh_status(ErrorUpdate::Clear);
         Ok(())
     }
 
@@ -793,19 +920,22 @@ impl SyncDaemon {
                         }
                     }
                     match tick_res {
-                        Ok(_) => self.refresh_status(ErrorUpdate::Clear),
+                        Ok(_) => self.refresh_status(ErrorUpdate::ClearTransient),
                         Err(err) => {
                             let category = match &err {
                                 SyncError::FileTooLarge { .. } => ErrorCategory::FileTooLarge,
                                 SyncError::Backend(_) => ErrorCategory::SyncFailed,
                             };
-                            let _ = self.record_error(ErrorLogEntry {
-                                id: 0,
-                                timestamp_ms: now_epoch_ms(),
-                                category,
-                                path: None,
-                                message: err.to_string(),
-                            });
+                            let _ = self.record_error_inner(
+                                ErrorLogEntry {
+                                    id: 0,
+                                    timestamp_ms: now_epoch_ms(),
+                                    category,
+                                    path: None,
+                                    message: err.to_string(),
+                                },
+                                false,
+                            );
                         }
                     }
                 }
@@ -895,12 +1025,31 @@ impl SyncDaemon {
             .and_then(|mgr| mgr.mounted_drive_letter())
             .map(DriveLetter::root_path);
 
+        let smart_synced_folders = self
+            .folder_sync
+            .lock()
+            .as_ref()
+            .map_or_else(Vec::new, |mgr| mgr.smart_synced_folder_paths());
+
         let changed = {
             let mut guard = self.inner.lock();
             let last_error = match error_update {
                 ErrorUpdate::Keep => guard.status.last_error.clone(),
-                ErrorUpdate::Clear => None,
-                ErrorUpdate::Set(err) => Some(err),
+                ErrorUpdate::Clear => {
+                    guard.last_error_sticky = false;
+                    None
+                }
+                ErrorUpdate::ClearTransient => {
+                    if guard.last_error_sticky {
+                        guard.status.last_error.clone()
+                    } else {
+                        None
+                    }
+                }
+                ErrorUpdate::Set { message, sticky } => {
+                    guard.last_error_sticky = sticky;
+                    Some(message)
+                }
             };
             let next = DaemonStatus {
                 connection,
@@ -910,6 +1059,7 @@ impl SyncDaemon {
                 last_error,
                 paused_roots: self.safety_guard.paused_roots(),
                 pending_alerts: self.safety_guard.pending_alerts(),
+                smart_synced_folders,
             };
             if guard.status == next {
                 drop(guard);

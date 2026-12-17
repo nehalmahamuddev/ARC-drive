@@ -3546,6 +3546,54 @@ settings.arc_drive_guard_reject:
   fr: Refuser et restaurer
   ko: 거부 및 복원
   th: ปฏิเสธและกู้คืน
+settings.arc_drive_free_up_space:
+  en: Free up space
+  zh-TW: 釋放空間
+  zh-CN: 释放空间
+  de: Speicher freigeben
+  es: Liberar espacio
+  pt-BR: Liberar espaço
+  ja: 空き領域を増やす
+  ru: Освободить место
+  fr: Libérer de l'espace
+  ko: 공간 확보
+  th: เพิ่มพื้นที่ว่าง
+settings.arc_drive_pin_to_device:
+  en: Pin to device
+  zh-TW: 釘選到此裝置
+  zh-CN: 固定到此设备
+  de: Auf Gerät anheften
+  es: Fijar en el dispositivo
+  pt-BR: Fixar no dispositivo
+  ja: デバイスに固定
+  ru: Закрепить на устройстве
+  fr: Épingler sur l'appareil
+  ko: 기기에 고정
+  th: ปักหมุดไว้ในอุปกรณ์
+settings.arc_drive_smart_synced_badge:
+  en: Smart Sync (on-demand)
+  zh-TW: 智慧同步（隨需下載）
+  zh-CN: 智能同步（按需下载）
+  de: Smart Sync (bei Bedarf)
+  es: Smart Sync (bajo demanda)
+  pt-BR: Smart Sync (sob demanda)
+  ja: スマート同期（オンデマンド）
+  ru: Умная синхронизация (по требованию)
+  fr: Smart Sync (à la demande)
+  ko: 스마트 동기화(온디맨드)
+  th: ซิงค์อัจฉริยะ (ตามต้องการ)
+settings.arc_drive_sync_notice:
+  en: Sync notice
+  zh-TW: 同步通知
+  zh-CN: 同步通知
+  de: Synchronisierungshinweis
+  es: Aviso de sincronización
+  pt-BR: Aviso de sincronização
+  ja: 同期通知
+  ru: Уведомление синхронизации
+  fr: Avis de synchronisation
+  ko: 동기화 알림
+  th: การแจ้งเตือนการซิงค์
 settings.about_tagline:
   en: Personal desktop cloud drive powered by Telegram
   zh-TW: 由 Telegram 驅動的個人桌面雲端硬碟

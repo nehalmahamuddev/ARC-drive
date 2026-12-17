@@ -69,6 +69,9 @@ pub struct DaemonStatus {
     /// Pending mass-delete confirmation alerts awaiting explicit user approval or rejection.
     #[serde(default)]
     pub pending_alerts: Vec<MassDeleteAlert>,
+    /// Local paths of connected sync folders currently in Smart Sync (on-demand virtual link) mode.
+    #[serde(default)]
+    pub smart_synced_folders: Vec<String>,
 }
 
 /// Classification of a daemon-recorded operational error or conflict surfaced in Error Logs.
@@ -189,6 +192,10 @@ pub struct SyncFolderConfig {
     /// Whether two-way synchronization is currently active for this folder.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// `true` once `Free up space` transitioned this folder into a cloud-backed WinFsp virtual
+    /// placeholder route (on-demand hydration through the single mounted virtual drive).
+    #[serde(default)]
+    pub smart_synced: bool,
 }
 
 const fn default_true() -> bool {
@@ -407,6 +414,7 @@ mod tests {
                     local_path: r"D:\Projects".to_owned(),
                     remote_path: "/Computers/WORKSTATION/Projects".to_owned(),
                     enabled: true,
+                    smart_synced: false,
                 }],
                 exclude_patterns: vec!["node_modules/".to_owned(), "*.log".to_owned()],
             },
@@ -420,11 +428,46 @@ mod tests {
         for req in requests {
             let mut buf = Vec::new();
             write_request(&mut buf, &req)?;
-            let decoded = read_request(&mut Cursor::new(buf))?;
-            assert_eq!(decoded, req);
+            assert_eq!(read_request(&mut Cursor::new(buf))?, req);
         }
 
-        let snapshot = DaemonStatus {
+        let snapshot = sample_status_snapshot();
+        let replies = [
+            Reply::Hello { version: VERSION },
+            Reply::Status(snapshot.clone()),
+            Reply::ErrorLogs(vec![ErrorLogEntry {
+                id: 1,
+                timestamp_ms: 1_700_000_000_000,
+                category: ErrorCategory::FileTooLarge,
+                path: Some("/Videos/clip.mkv".to_owned()),
+                message: "exceeds 2 GB limit".to_owned(),
+            }]),
+            Reply::SyncFolders {
+                folders: vec![SyncFolderConfig {
+                    local_path: r"D:\Projects".to_owned(),
+                    remote_path: "/Computers/WORKSTATION/Projects".to_owned(),
+                    enabled: true,
+                    smart_synced: true,
+                }],
+                exclude_patterns: vec!["*.log".to_owned()],
+            },
+            Reply::MassDeleteAlerts(snapshot.pending_alerts.clone()),
+            Reply::Event(DaemonEvent::StatusChanged(snapshot)),
+            Reply::Event(DaemonEvent::ShuttingDown),
+            Reply::Ack,
+            Reply::Ping,
+            Reply::Error("version mismatch".to_owned()),
+        ];
+        for rep in replies {
+            let mut buf = Vec::new();
+            write_reply(&mut buf, &rep)?;
+            assert_eq!(read_reply(&mut Cursor::new(buf))?, rep);
+        }
+        Ok(())
+    }
+
+    fn sample_status_snapshot() -> DaemonStatus {
+        DaemonStatus {
             connection: ConnectionState::Connected {
                 account_label: "@nehal".to_owned(),
             },
@@ -447,40 +490,8 @@ mod tests {
                 sample_paths: vec!["/Docs/a.txt".to_owned()],
                 message: "Paused after 105 deletions".to_owned(),
             }],
-        };
-
-        let replies = [
-            Reply::Hello { version: VERSION },
-            Reply::Status(snapshot.clone()),
-            Reply::ErrorLogs(vec![ErrorLogEntry {
-                id: 1,
-                timestamp_ms: 1_700_000_000_000,
-                category: ErrorCategory::FileTooLarge,
-                path: Some("/Videos/clip.mkv".to_owned()),
-                message: "exceeds 2 GB limit".to_owned(),
-            }]),
-            Reply::SyncFolders {
-                folders: vec![SyncFolderConfig {
-                    local_path: r"D:\Projects".to_owned(),
-                    remote_path: "/Computers/WORKSTATION/Projects".to_owned(),
-                    enabled: true,
-                }],
-                exclude_patterns: vec!["*.log".to_owned()],
-            },
-            Reply::MassDeleteAlerts(snapshot.pending_alerts.clone()),
-            Reply::Event(DaemonEvent::StatusChanged(snapshot)),
-            Reply::Event(DaemonEvent::ShuttingDown),
-            Reply::Ack,
-            Reply::Ping,
-            Reply::Error("version mismatch".to_owned()),
-        ];
-        for rep in replies {
-            let mut buf = Vec::new();
-            write_reply(&mut buf, &rep)?;
-            let decoded = read_reply(&mut Cursor::new(buf))?;
-            assert_eq!(decoded, rep);
+            smart_synced_folders: vec![r"D:\Projects".to_owned()],
         }
-        Ok(())
     }
 
     #[test]

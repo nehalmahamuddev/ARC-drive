@@ -386,6 +386,20 @@ impl WritebackCoordinator {
         self.pending.lock().len()
     }
 
+    /// Returns `true` when any pending debounced VFS writeback entry matches `drive_path` or a
+    /// descendant beneath it (including `"/"`).
+    pub fn has_pending_under(&self, drive_path: &str) -> bool {
+        let trimmed = drive_path.trim_end_matches('/');
+        let pending = self.pending.lock();
+        if trimmed.is_empty() || trimmed == "/" {
+            return !pending.is_empty();
+        }
+        let prefix = format!("{trimmed}/");
+        pending
+            .keys()
+            .any(|key| key == trimmed || key.starts_with(&prefix))
+    }
+
     /// Records a local write at an explicit [`Instant`] (deterministic helper for tests).
     pub fn record_modified_at(
         &self,

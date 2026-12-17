@@ -433,6 +433,40 @@ impl UploadQueue {
         Ok(count > 0)
     }
 
+    /// Returns `true` if any unfinished `Upload Queue` job targets `prefix_path` itself or any
+    /// descendant path beneath `prefix_path` (including `"/"` for the entire drive).
+    pub fn has_pending_under_prefix(&self, prefix_path: &str) -> StoreResult<bool> {
+        let canonical = super::path::normalize_path(prefix_path)?;
+        if canonical == "/" {
+            let count: i64 = with_conn(&self.conn, |conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM upload_queue WHERE state != ?1",
+                    params![UploadState::Done.as_str()],
+                    |row| row.get(0),
+                )?)
+            })?;
+            return Ok(count > 0);
+        }
+        let mut escaped = String::with_capacity(canonical.len());
+        for ch in canonical.chars() {
+            if matches!(ch, '\\' | '%' | '_') {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        let like_pattern = format!("{escaped}/%");
+        let count: i64 = with_conn(&self.conn, |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM upload_queue
+                 WHERE (target_drive_path = ?1 OR target_drive_path LIKE ?2 ESCAPE '\\')
+                   AND state != ?3",
+                params![canonical, like_pattern, UploadState::Done.as_str()],
+                |row| row.get(0),
+            )?)
+        })?;
+        Ok(count > 0)
+    }
+
     /// Retrieves a single job by ID.
     pub fn get(&self, job_id: i64) -> StoreResult<Option<UploadJob>> {
         with_conn(&self.conn, |conn| query_job(conn, job_id))

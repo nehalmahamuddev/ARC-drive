@@ -1136,6 +1136,7 @@ mod tests {
                 local_path: projects.display().to_string(),
                 remote_path: String::new(),
                 enabled: true,
+                smart_synced: false,
             }],
             vec!["*.log".to_owned()],
         )?;
@@ -1309,6 +1310,257 @@ mod tests {
             );
         }
 
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+        Ok(())
+    }
+
+    fn seed_test_drive_file(
+        drive: &arke_remote::tg::TelegramDrive,
+        drive_path: &str,
+        bytes: &[u8],
+        msg_id: i64,
+        file_id: &str,
+    ) -> io::Result<String> {
+        let sha = arke_remote::tg_store::hash_bytes(bytes);
+        let file_ref = arke_remote::tg_store::FileReference::new(
+            drive_path,
+            bytes.len() as u64,
+            1_700_000_000_000,
+            Some(sha.clone()),
+            msg_id,
+            file_id.to_owned(),
+            None,
+        )
+        .map_err(io::Error::other)?;
+        drive
+            .upsert_file_reference(file_ref)
+            .map_err(io::Error::other)?;
+        Ok(sha)
+    }
+
+    struct DirBackedVol {
+        letter: crate::mount::DriveLetter,
+        root_dir: String,
+        mask: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl crate::mount::MountedVolume for DirBackedVol {
+        fn drive_letter(&self) -> crate::mount::DriveLetter {
+            self.letter
+        }
+
+        fn root_path(&self) -> String {
+            self.root_dir.clone()
+        }
+
+        fn unmount(self: Box<Self>) -> Result<(), crate::mount::MountError> {
+            self.mask.fetch_and(!self.letter.bit(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct DirBackedMounter {
+        root_dir: String,
+        mask: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl crate::mount::VolumeMounter for DirBackedMounter {
+        fn mount(
+            &self,
+            letter: crate::mount::DriveLetter,
+            _vfs: Arc<crate::vfs::ArcDriveVfs>,
+        ) -> Result<Box<dyn crate::mount::MountedVolume>, crate::mount::MountError> {
+            self.mask.fetch_or(letter.bit(), Ordering::SeqCst);
+            Ok(Box::new(DirBackedVol {
+                letter,
+                root_dir: self.root_dir.clone(),
+                mask: Arc::clone(&self.mask),
+            }))
+        }
+    }
+
+    fn build_smart_sync_test_daemon(
+        drive: &Arc<arke_remote::tg::TelegramDrive>,
+        vroot: &std::path::Path,
+        config_path: std::path::PathBuf,
+    ) -> Arc<SyncDaemon> {
+        use std::sync::atomic::AtomicU32;
+
+        use crate::folder_sync::{
+            FolderSyncBackend, FolderSyncOptions, LocalFolderSyncManager, TelegramFolderSyncBackend,
+        };
+        use crate::mount::MountManager;
+        use crate::smart_sync::{SmartSyncManager, TelegramSmartSyncBackend};
+        use crate::vfs::{ArcDriveVfs, TelegramVfsBackend};
+
+        let backend = TestBackend::new(0);
+        let daemon = SyncDaemon::start_paused(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        let vfs = ArcDriveVfs::new_writable(
+            Arc::new(TelegramVfsBackend::new(Arc::clone(drive))),
+            drive.vfs_staging_dir(),
+        );
+        let mask = Arc::new(AtomicU32::new(1 << (b'C' - b'A')));
+        let mount = MountManager::new(
+            Arc::clone(&vfs),
+            Arc::new(DirBackedMounter {
+                root_dir: vroot.display().to_string(),
+                mask: Arc::clone(&mask),
+            }),
+            Arc::new(GuardProbe(mask)),
+        );
+        daemon.attach_vfs(vfs);
+        daemon.attach_mount_manager(mount);
+        daemon
+            .set_drive_letter(Some('A'))
+            .expect("mount test drive");
+
+        let folder_err_daemon = Arc::clone(&daemon);
+        let folder_sync = Arc::new(LocalFolderSyncManager::new(
+            Arc::new(TelegramFolderSyncBackend::new(Arc::clone(drive)))
+                as Arc<dyn FolderSyncBackend>,
+            FolderSyncOptions {
+                debounce: Duration::from_secs(60),
+                pc_name: "LAPTOP".to_owned(),
+                state_path: None,
+                config_path: Some(config_path),
+                watch_fs: false,
+            },
+            Arc::new(|_| true),
+            Arc::new(move |entry| {
+                let _ = folder_err_daemon.record_error(entry);
+            }),
+        ));
+        daemon.attach_folder_sync_manager(folder_sync);
+
+        let smart_err_daemon = Arc::clone(&daemon);
+        let smart_sync = Arc::new(SmartSyncManager::with_defaults(
+            Arc::new(TelegramSmartSyncBackend::new(Arc::clone(drive))),
+            Arc::new(move |entry| {
+                let _ = smart_err_daemon.record_error(entry);
+            }),
+        ));
+        daemon.attach_smart_sync_manager(smart_sync);
+        daemon
+    }
+
+    #[test]
+    fn ipc_smart_sync_frees_local_folder_and_pins_subfolder_exempt_from_eviction() -> io::Result<()>
+    {
+        use crate::proto::SyncFolderConfig;
+        use crate::smart_sync::{
+            DirectoryLinkDriver as _, SystemDirectoryLinkDriver, is_path_directory_link,
+        };
+
+        let tmp = tempfile::tempdir()?;
+        let drive = Arc::new(
+            arke_remote::tg::TelegramDrive::with_transport(
+                Arc::new(arke_remote::tg_ffi::MockTdJson::new()),
+                arke_remote::tg_ffi::TdClientConfig {
+                    request_timeout: Duration::from_millis(200),
+                    receive_poll_secs: 0.01,
+                },
+                arke_remote::tg::TelegramDriveConfig::new(tmp.path().join("acct")),
+            )
+            .map_err(io::Error::other)?,
+        );
+
+        let local_folder = tmp.path().join("Projects");
+        std::fs::create_dir_all(local_folder.join("sub"))?;
+        let file_a = b"alpha-synced-content";
+        let file_b = b"beta-nested-content";
+        std::fs::write(local_folder.join("a.txt"), file_a)?;
+        std::fs::write(local_folder.join("sub").join("b.txt"), file_b)?;
+
+        let vroot = tmp.path().join("virtual_drive");
+        let vtarget = vroot.join("Computers").join("LAPTOP").join("Projects");
+        std::fs::create_dir_all(vtarget.join("sub"))?;
+        std::fs::write(vtarget.join("a.txt"), file_a)?;
+        std::fs::write(vtarget.join("sub").join("b.txt"), file_b)?;
+
+        // Persist ONLY a.txt first so b.txt is still unsynced.
+        let _ = seed_test_drive_file(
+            &drive,
+            "/Computers/LAPTOP/Projects/a.txt",
+            file_a,
+            101,
+            "fa",
+        )?;
+
+        let ep = unique_endpoint("smart_sync")?;
+        let daemon = build_smart_sync_test_daemon(&drive, &vroot, tmp.path().join("folders.json"));
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+        let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+
+        let local_str = local_folder.display().to_string();
+        client.set_sync_folders(
+            vec![SyncFolderConfig {
+                local_path: local_str.clone(),
+                remote_path: "/Computers/LAPTOP/Projects".to_owned(),
+                enabled: true,
+                smart_synced: false,
+            }],
+            vec![],
+        )?;
+
+        // 1. Free up space blocks while b.txt is unsynced and preserves all local bytes.
+        let err = client
+            .free_up_space(local_str.clone())
+            .expect_err("must block when b.txt is unsynced");
+        assert!(err.to_string().contains("unsynced"));
+        assert!(!is_path_directory_link(&local_folder));
+        assert_eq!(
+            std::fs::read(local_folder.join("sub").join("b.txt"))?,
+            file_b
+        );
+
+        // 2. Persist b.txt -> Free up space succeeds and converts folder to a virtual-drive link.
+        let sha_b = seed_test_drive_file(
+            &drive,
+            "/Computers/LAPTOP/Projects/sub/b.txt",
+            file_b,
+            102,
+            "fb",
+        )?;
+        client.free_up_space(local_str)?;
+        assert!(is_path_directory_link(&local_folder));
+        let (folders, _) = client.sync_folders()?;
+        assert!(folders[0].smart_synced);
+        assert_eq!(std::fs::read(local_folder.join("a.txt"))?, file_a);
+
+        // 3. Seed Content Cache for b.txt & Pin subfolder via its local path -> exempt from LRU!
+        drive
+            .vfs_link_dedup_file(
+                "/Computers/LAPTOP/Projects/sub/b.txt",
+                &vtarget.join("sub").join("b.txt"),
+                &sha_b,
+                file_b.len() as u64,
+                1_700_000_000_000,
+            )
+            .map_err(io::Error::other)?;
+        client.pin_to_device(local_folder.join("sub").display().to_string())?;
+        assert!(
+            drive
+                .is_pinned("/Computers/LAPTOP/Projects/sub/b.txt")
+                .map_err(io::Error::other)?
+        );
+        let _ = drive
+            .set_content_cache_max_bytes(1)
+            .map_err(io::Error::other)?;
+        assert!(
+            drive
+                .is_pinned("/Computers/LAPTOP/Projects/sub/b.txt")
+                .map_err(io::Error::other)?
+        );
+
+        SystemDirectoryLinkDriver
+            .remove_directory_link(&local_folder)
+            .map_err(io::Error::other)?;
         server.stop();
         daemon.shutdown(Duration::from_secs(1));
         let _ = handle.join();

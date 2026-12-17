@@ -141,6 +141,11 @@ pub trait MountedVolume: Send {
     /// Drive letter on which this volume is currently mounted.
     fn drive_letter(&self) -> DriveLetter;
 
+    /// Filesystem root path of this mounted volume (defaults to `<Letter>:\`).
+    fn root_path(&self) -> String {
+        self.drive_letter().root_path()
+    }
+
     /// Cleanly unmounts this virtual drive volume without touching cloud data or `Trash`.
     fn unmount(self: Box<Self>) -> Result<(), MountError>;
 }
@@ -207,6 +212,11 @@ impl MountManager {
     /// Returns the currently mounted [`DriveLetter`], if mounted.
     pub fn mounted_drive_letter(&self) -> Option<DriveLetter> {
         self.active.lock().as_ref().map(|vol| vol.drive_letter())
+    }
+
+    /// Returns the filesystem root path of the currently mounted volume, if mounted.
+    pub fn mounted_root_path(&self) -> Option<String> {
+        self.active.lock().as_ref().map(|vol| vol.root_path())
     }
 
     /// Returns `true` when a virtual volume is actively mounted AND still visible on the host

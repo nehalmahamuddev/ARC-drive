@@ -104,7 +104,18 @@ pub fn resolve_remote_folder_path(
 
 /// Normalizes a local filesystem path into a canonical comparison key for overlap detection.
 pub fn normalize_local_path_key(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
+    let trimmed = raw.trim();
+    let stripped = if let Some(unc) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let mut s = stripped.replace('\\', "/");
     while s.len() > 1 && s.ends_with('/') {
         if s.len() == 3 && s.as_bytes()[1] == b':' {
             break;
@@ -112,7 +123,7 @@ pub fn normalize_local_path_key(raw: &str) -> String {
         s.pop();
     }
     if cfg!(windows) {
-        s.make_ascii_lowercase();
+        s = s.to_lowercase();
     }
     s
 }

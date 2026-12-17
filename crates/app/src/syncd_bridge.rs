@@ -37,6 +37,11 @@ impl SyncDaemonStore {
         }
     }
 
+    /// Returns `true` when the IPC subscription to `arke-syncd` is currently connected.
+    pub(crate) const fn is_connected(&self) -> bool {
+        self.connected
+    }
+
     /// Returns the most recent live [`DaemonStatus`] received from `arke-syncd`, if connected.
     pub(crate) const fn status(&self) -> Option<&DaemonStatus> {
         self.status.as_ref()
@@ -160,6 +165,49 @@ impl SyncDaemonBridge {
     pub(crate) fn resolve_mass_delete(&self, alert_id: u64, decision: MassDeleteDecision) {
         self.send_ipc("syncd-ipc-resolve-alert", "resolve_mass_delete", move |c| {
             c.resolve_mass_delete(alert_id, decision)
+        });
+    }
+
+    /// Invokes Smart Sync `Free up space` for a local sync folder or ARC Drive path via `arke-syncd`.
+    pub(crate) fn free_up_space(&self, path: String) {
+        self.send_ipc("syncd-ipc-free-up-space", "free_up_space", move |c| {
+            c.free_up_space(&path)
+        });
+    }
+
+    /// Invokes `Pin to device` for a file or folder (hydrating and pinning it in `Content Cache`)
+    /// via `arke-syncd`.
+    pub(crate) fn pin_to_device(&self, path: String) {
+        self.send_ipc("syncd-ipc-pin-to-device", "pin_to_device", move |c| {
+            c.pin_to_device(&path)
+        });
+    }
+
+    /// Runs Smart Sync (`Free up space` or `Pin to device`) for one or more paths off the UI
+    /// thread, invoking `on_error` with the daemon's user-facing diagnostic if any path fails.
+    pub(crate) fn run_smart_sync_paths(
+        &self,
+        paths: Vec<String>,
+        free_up_space: bool,
+        on_error: impl FnOnce(String) + Send + 'static,
+    ) {
+        let endpoint = self.endpoint.clone();
+        crate::explorer::spawn_thread("syncd-ipc-smart-sync", move || {
+            let result =
+                SyncClient::connect(&endpoint, DEFAULT_CONNECT_TIMEOUT).and_then(|mut client| {
+                    for path in &paths {
+                        if free_up_space {
+                            client.free_up_space(path)?;
+                        } else {
+                            client.pin_to_device(path)?;
+                        }
+                    }
+                    Ok(())
+                });
+            if let Err(err) = result {
+                log::warn!("arke-syncd smart sync failed: {err}");
+                on_error(err.to_string());
+            }
         });
     }
 
