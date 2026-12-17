@@ -505,13 +505,90 @@ impl LocalFolderSyncManager {
     }
 
     /// Validates and replaces the active set of selective sync folders and global Settings
-    /// exclusion patterns.
+    /// Replaces the configured selective local sync folders and global Settings exclusion patterns.
     pub fn set_config(
         &self,
         folders: Vec<SyncFolderConfig>,
         exclude_patterns: Vec<String>,
     ) -> Result<(), FolderSyncError> {
         let mut guard = self.state.lock();
+        let (active_scopes, persisted_cfg, state_snapshot) =
+            self.apply_config_locked(&mut guard, folders, exclude_patterns)?;
+        drop(guard);
+        self.finish_config_update(&active_scopes, &persisted_cfg, &state_snapshot);
+        Ok(())
+    }
+
+    /// Atomically registers an unsynced local folder under `self.state.lock()`, preventing
+    /// lost-update races and disambiguating colliding default `/Computers/<PC-Name>/<Folder>`
+    /// remote paths when `custom_remote` is `None`.
+    pub fn register_folder(
+        &self,
+        local_path: &str,
+        custom_remote: Option<&str>,
+    ) -> Result<SyncFolderConfig, FolderSyncError> {
+        let trimmed = local_path.trim();
+        let path = Path::new(trimmed);
+        if trimmed.is_empty() || !path.is_absolute() || !path.is_dir() {
+            return Err(FolderSyncError::InvalidConfig(format!(
+                "cannot sync '{local_path}': path must be an existing absolute local folder"
+            )));
+        }
+        if path.parent().is_none() {
+            return Err(FolderSyncError::InvalidConfig(format!(
+                "cannot sync drive root '{local_path}'; select a folder inside the drive"
+            )));
+        }
+
+        let target_key = normalize_local_path_key(trimmed);
+        let mut guard = self.state.lock();
+        let mut folders: Vec<SyncFolderConfig> =
+            guard.folders.iter().map(|rt| rt.config.clone()).collect();
+        let exclude_patterns = guard.exclude_patterns.clone();
+
+        if let Some(existing) = folders
+            .iter_mut()
+            .find(|f| normalize_local_path_key(&f.local_path) == target_key)
+        {
+            if existing.enabled {
+                return Ok(existing.clone());
+            }
+            existing.enabled = true;
+            let result = existing.clone();
+            let (active_scopes, persisted_cfg, state_snapshot) =
+                self.apply_config_locked(&mut guard, folders, exclude_patterns)?;
+            drop(guard);
+            self.finish_config_update(&active_scopes, &persisted_cfg, &state_snapshot);
+            return Ok(result);
+        }
+
+        let base_remote = resolve_remote_folder_path(path, custom_remote, &self.options.pc_name)
+            .map_err(|err| FolderSyncError::InvalidConfig(err.to_string()))?;
+        let remote_path = if custom_remote.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            base_remote
+        } else {
+            disambiguate_remote_path(&base_remote, &folders)
+        };
+        let added = SyncFolderConfig {
+            local_path: trimmed.to_owned(),
+            remote_path,
+            enabled: true,
+            smart_synced: false,
+        };
+        folders.push(added.clone());
+        let (active_scopes, persisted_cfg, state_snapshot) =
+            self.apply_config_locked(&mut guard, folders, exclude_patterns)?;
+        drop(guard);
+        self.finish_config_update(&active_scopes, &persisted_cfg, &state_snapshot);
+        Ok(added)
+    }
+
+    fn apply_config_locked(
+        &self,
+        guard: &mut ManagerState,
+        folders: Vec<SyncFolderConfig>,
+        exclude_patterns: Vec<String>,
+    ) -> Result<(Vec<GuardScope>, PersistedConfig, PersistedState), FolderSyncError> {
         let mut validated = validate_and_normalize_folders(
             &folders,
             &self.options.pc_name,
@@ -535,22 +612,19 @@ impl LocalFolderSyncManager {
         // and prune any folders that were removed so remapping a different local folder to the same
         // remote path never inherits stale baselines.
         let active_keys: BTreeSet<String> = validated.iter().map(folder_baseline_key).collect();
-        {
-            let state = &mut *guard;
-            for rt in &state.folders {
-                let key = folder_baseline_key(&rt.config);
-                if active_keys.contains(&key) {
-                    state
-                        .persisted_baselines
-                        .folders
-                        .insert(key, rt.baseline.clone());
-                }
+        for rt in &guard.folders {
+            let key = folder_baseline_key(&rt.config);
+            if active_keys.contains(&key) {
+                guard
+                    .persisted_baselines
+                    .folders
+                    .insert(key, rt.baseline.clone());
             }
-            state
-                .persisted_baselines
-                .folders
-                .retain(|k, _| active_keys.contains(k));
         }
+        guard
+            .persisted_baselines
+            .folders
+            .retain(|k, _| active_keys.contains(k));
 
         let wake_cb = guard.wake_callback.clone();
         let mut new_runtimes = Vec::with_capacity(validated.len());
@@ -592,22 +666,28 @@ impl LocalFolderSyncManager {
             folders: validated,
             exclude_patterns,
         };
-        drop(guard);
+        Ok((active_scopes, persisted_cfg, state_snapshot))
+    }
 
+    fn finish_config_update(
+        &self,
+        active_scopes: &[GuardScope],
+        persisted_cfg: &PersistedConfig,
+        state_snapshot: &PersistedState,
+    ) {
         self.safety_guard()
-            .prune_removed_local_scopes(&active_scopes);
+            .prune_removed_local_scopes(active_scopes);
 
         if let Some(path) = self.options.config_path.as_deref()
-            && let Err(err) = save_json_atomic(path, &persisted_cfg)
+            && let Err(err) = save_json_atomic(path, persisted_cfg)
         {
             log::warn!("arke-syncd failed to persist sync folder config: {err}");
         }
         if let Some(path) = self.options.state_path.as_deref()
-            && let Err(err) = save_json_atomic(path, &state_snapshot)
+            && let Err(err) = save_json_atomic(path, state_snapshot)
         {
             log::warn!("arke-syncd failed to persist pruned folder sync state: {err}");
         }
-        Ok(())
     }
 
     /// Returns the currently configured sync folders and global Settings exclusion patterns.
@@ -693,6 +773,11 @@ impl LocalFolderSyncManager {
         }
     }
 
+    /// Returns the local computer name used when computing `/Computers/<PC-Name>/<Folder>`.
+    pub fn pc_name(&self) -> &str {
+        &self.options.pc_name
+    }
+
     /// Returns `true` when at least one local change is waiting for debounce or file unlock.
     pub fn has_pending_local(&self) -> bool {
         let guard = self.state.lock();
@@ -703,6 +788,62 @@ impl LocalFolderSyncManager {
         });
         drop(guard);
         pending
+    }
+
+    /// Returns `true` when `local_path` (or any descendant beneath it) currently has a pending
+    /// debounced or deferred local edit inside a configured sync folder.
+    pub fn has_pending_local_under(&self, local_path: &str) -> bool {
+        let target_key = normalize_local_path_key(local_path);
+        if target_key.is_empty() {
+            return false;
+        }
+        let target_prefix = if target_key.ends_with('/') {
+            target_key.clone()
+        } else {
+            format!("{target_key}/")
+        };
+        let guard = self.state.lock();
+        let matched = guard.folders.iter().any(|rt| {
+            if !rt.config.enabled {
+                return false;
+            }
+            let root = Path::new(&rt.config.local_path);
+            rt.pending_local.keys().any(|rel| {
+                let candidate = normalize_local_path_key(&root.join(rel).display().to_string());
+                candidate == target_key || candidate.starts_with(&target_prefix)
+            })
+        });
+        drop(guard);
+        matched
+    }
+
+    /// Returns `true` when `candidate_path` inside `folder_root` is ignored by built-in rules,
+    /// `.arkeignore`, or global Settings exclusion patterns (case-insensitive prefix stripping on
+    /// Windows).
+    pub fn is_path_ignored(&self, folder_root: &str, candidate_path: &str, is_dir: bool) -> bool {
+        let excludes = {
+            let guard = self.state.lock();
+            guard.exclude_patterns.clone()
+        };
+        let root_key = normalize_local_path_key(folder_root);
+        let cand_key = normalize_local_path_key(candidate_path);
+        if root_key.is_empty() || cand_key == root_key {
+            return false;
+        }
+        let prefix = if root_key.ends_with('/') {
+            root_key
+        } else {
+            format!("{root_key}/")
+        };
+        let Some(rel) = cand_key.strip_prefix(&prefix) else {
+            return false;
+        };
+        let rel_trimmed = rel.trim_matches('/');
+        if rel_trimmed.is_empty() {
+            return false;
+        }
+        let matcher = IgnoreMatcher::for_folder(Path::new(folder_root), &excludes);
+        matcher.is_ignored(rel_trimmed, is_dir)
     }
 
     /// Executes one two-way synchronization pass across all enabled local folders using
@@ -2374,6 +2515,25 @@ fn with_numeric_suffix(drive_path: &str, n: u32) -> String {
     } else {
         format!("{parent}/{stem} ({n}){dot_ext}")
     }
+}
+
+fn disambiguate_remote_path(base_remote: &str, existing: &[SyncFolderConfig]) -> String {
+    if !existing
+        .iter()
+        .any(|f| remote_paths_overlap(&f.remote_path, base_remote))
+    {
+        return base_remote.to_owned();
+    }
+    for suffix in 2u32..10_000 {
+        let candidate = format!("{base_remote} ({suffix})");
+        if !existing
+            .iter()
+            .any(|f| remote_paths_overlap(&f.remote_path, &candidate))
+        {
+            return candidate;
+        }
+    }
+    base_remote.to_owned()
 }
 
 fn validate_and_normalize_folders(

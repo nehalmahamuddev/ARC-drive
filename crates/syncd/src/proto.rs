@@ -197,6 +197,64 @@ pub struct ErrorLogEntry {
     pub message: String,
 }
 
+/// Live sync status badge displayed by the Windows File Explorer Shell Extension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SyncBadge {
+    /// Unmanaged or ignored path (no overlay icon rendered).
+    #[default]
+    None,
+    /// Tracked item is fully synced and locally available.
+    Synced,
+    /// Item or folder subtree has pending local edits or active/queued uploads.
+    Syncing,
+    /// Virtual or Smart-Synced item exists in `Metadata Cache` but is not cached locally.
+    CloudOnly,
+    /// Item or sync root has a sync failure, conflict, oversized rejection, or safety-guard pause.
+    Error,
+}
+
+/// Classification of a Windows path relative to ARC Drive and configured local sync folders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShellPathKind {
+    /// Path lies inside the mounted WinFsp ARC Drive virtual volume.
+    VirtualDrive,
+    /// Path is (or lies inside) a Smart-Synced local folder linked to ARC Drive.
+    SmartSyncedFolder,
+    /// Path is (or lies inside) a mirrored two-way synced local folder.
+    SyncedLocalFolder,
+    /// Path is outside ARC Drive and all configured local sync folders.
+    #[default]
+    Unmanaged,
+}
+
+/// Windows File Explorer context menu capabilities applicable to a queried path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellMenuCapabilities {
+    /// Exposes `Pin to device` (items inside ARC Drive or Smart-Synced folders).
+    pub pin_to_device: bool,
+    /// Exposes `Free up space` (items inside ARC Drive, Smart-Synced folders, or enabled synced
+    /// local folder roots).
+    pub free_up_space: bool,
+    /// Exposes `Sync this folder with ARC Drive` (eligible unsynced local Windows folders).
+    pub sync_folder: bool,
+}
+
+/// Resolved overlay badge and context-menu capabilities for one filesystem path queried by the
+/// Out-of-Process Windows Explorer Shell Extension.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellItemState {
+    /// Live sync overlay badge to display in Windows File Explorer.
+    pub badge: SyncBadge,
+    /// Relationship of the path to ARC Drive and configured local sync folders.
+    pub kind: ShellPathKind,
+    /// Canonical ARC Drive path (`"/..."`) when managed by ARC Drive.
+    pub drive_path: Option<String>,
+    /// `true` when the queried path refers to a directory.
+    pub is_folder: bool,
+    /// Context menu commands enabled for this path.
+    pub actions: ShellMenuCapabilities,
+}
+
 /// Configuration for one user-connected local folder synced two-way with ARC Drive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncFolderConfig {
@@ -299,6 +357,19 @@ pub enum Request {
         /// User's explicit approval or rejection/restore choice.
         decision: MassDeleteDecision,
     },
+    /// Query live sync overlay badge and context-menu capabilities for a Windows Explorer path.
+    QueryShellState {
+        /// Absolute local or virtual-drive path provided by Windows File Explorer.
+        path: String,
+    },
+    /// Atomically register an unsynced local Windows folder for two-way sync with ARC Drive
+    /// (defaulting to `/Computers/<PC-Name>/<Folder>` when `remote_path` is `None`).
+    RegisterSyncFolder {
+        /// Absolute local folder path on this machine.
+        local_path: String,
+        /// Optional custom canonical ARC Drive remote root path.
+        remote_path: Option<String>,
+    },
     /// Request a graceful daemon shutdown (flushes pending `Manifest` changes before exiting).
     Shutdown,
 }
@@ -324,6 +395,8 @@ pub enum Reply {
     },
     /// Response to [`Request::MassDeleteAlerts`].
     MassDeleteAlerts(Vec<MassDeleteAlert>),
+    /// Response to [`Request::QueryShellState`].
+    ShellState(ShellItemState),
     /// Live notification pushed to a [`Request::Subscribe`] client.
     Event(DaemonEvent),
     /// Acknowledgement for state-mutating requests (`Pause`, `Resume`, `Shutdown`).
@@ -448,6 +521,13 @@ mod tests {
                 alert_id: 7,
                 decision: MassDeleteDecision::RejectAndRestore,
             },
+            Request::QueryShellState {
+                path: r"A:\Docs\spec.pdf".to_owned(),
+            },
+            Request::RegisterSyncFolder {
+                local_path: r"D:\Design".to_owned(),
+                remote_path: None,
+            },
             Request::Shutdown,
         ];
         for req in requests {
@@ -477,6 +557,17 @@ mod tests {
                 exclude_patterns: vec!["*.log".to_owned()],
             },
             Reply::MassDeleteAlerts(snapshot.pending_alerts.clone()),
+            Reply::ShellState(ShellItemState {
+                badge: SyncBadge::CloudOnly,
+                kind: ShellPathKind::VirtualDrive,
+                drive_path: Some("/Docs/spec.pdf".to_owned()),
+                is_folder: false,
+                actions: ShellMenuCapabilities {
+                    pin_to_device: true,
+                    free_up_space: true,
+                    sync_folder: false,
+                },
+            }),
             Reply::Event(DaemonEvent::StatusChanged(snapshot)),
             Reply::Event(DaemonEvent::ShuttingDown),
             Reply::Ack,

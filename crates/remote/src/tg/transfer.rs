@@ -223,6 +223,44 @@ impl TelegramDrive {
         self.with_store(|store| Ok(store.upload_queue().has_pending_under_prefix(&canonical)?))
     }
 
+    /// Performs a fast, read-only SQLite + disk probe of `Metadata Cache`, `Content Cache`, and
+    /// `Upload Queue` for `drive_path` without network I/O or LRU mutation.
+    pub fn shell_path_status(
+        &self,
+        drive_path: &str,
+    ) -> RemoteResult<crate::tg::DrivePathSyncStatus> {
+        let canonical = crate::tg_store::normalize_path(drive_path)?;
+        self.with_store(|store| {
+            let queue = store.upload_queue().prefix_queue_status(&canonical)?;
+            if canonical == "/" {
+                let descendants = store.metadata().list_subtree("/")?;
+                let all_cached_locally =
+                    are_descendant_files_cached_readonly(store.content_cache(), &descendants)?;
+                return Ok(crate::tg::DrivePathSyncStatus {
+                    presence: crate::tg::DriveNodePresence::Folder { all_cached_locally },
+                    queue,
+                });
+            }
+            let Some(node) = store.metadata().stat(&canonical)? else {
+                return Ok(crate::tg::DrivePathSyncStatus {
+                    presence: crate::tg::DriveNodePresence::Missing,
+                    queue,
+                });
+            };
+            let presence = if node.is_folder {
+                let descendants = store.metadata().list_subtree(&canonical)?;
+                let all_cached_locally =
+                    are_descendant_files_cached_readonly(store.content_cache(), &descendants)?;
+                crate::tg::DriveNodePresence::Folder { all_cached_locally }
+            } else {
+                crate::tg::DriveNodePresence::File {
+                    cached_locally: is_node_cached_readonly(store.content_cache(), &node),
+                }
+            };
+            Ok(crate::tg::DrivePathSyncStatus { presence, queue })
+        })
+    }
+
     /// Hydrates and pins a single file OR every active file beneath a folder `drive_path` in the
     /// `Content Cache` (`Pin to device`) so automatic LRU eviction never removes them.
     pub fn pin_to_device_recursive(&self, drive_path: &str) -> RemoteResult<usize> {
@@ -1475,6 +1513,45 @@ fn stream_to_file(
         total = total.saturating_add(n as u64);
         sink.add_bytes(n as u64);
     }
+}
+
+fn are_descendant_files_cached_readonly(
+    cache: &crate::tg_store::ContentCache,
+    descendants: &[DriveNode],
+) -> crate::tg_store::StoreResult<bool> {
+    let mut non_empty_files = descendants
+        .iter()
+        .filter(|n| !n.is_folder && n.size > 0)
+        .peekable();
+    if non_empty_files.peek().is_none() {
+        return Ok(true);
+    }
+    let cached_map = cache.cached_rel_paths_readonly(CacheEntryKind::File)?;
+    let cache_dir = cache.cache_dir();
+    for node in non_empty_files {
+        let Some(key) = cache_key_for_node(node) else {
+            return Ok(false);
+        };
+        let Some(rel) = cached_map.get(&key) else {
+            return Ok(false);
+        };
+        if !cache_dir.join(rel).is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn is_node_cached_readonly(cache: &crate::tg_store::ContentCache, node: &DriveNode) -> bool {
+    if node.size == 0 {
+        return true;
+    }
+    let Some(key) = cache_key_for_node(node) else {
+        return false;
+    };
+    cache
+        .is_cached_readonly(&key, CacheEntryKind::File)
+        .unwrap_or(false)
 }
 
 fn reject_virtual_trash_path(canonical: &str) -> RemoteResult<()> {

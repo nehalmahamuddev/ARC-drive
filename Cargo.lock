@@ -504,6 +504,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "arke-shell-ext"
+version = "0.13.8"
+dependencies = [
+ "arke-core",
+ "arke-remote",
+ "arke-syncd",
+ "log",
+ "parking_lot",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "arke-syncd"
 version = "0.13.8"
 dependencies = [

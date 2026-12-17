@@ -127,6 +127,16 @@ pub struct UploadJob {
     pub updated_at: i64,
 }
 
+/// Aggregate `Upload Queue` status for a canonical path or folder prefix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueuePrefixStatus {
+    /// `true` when at least one `Queued` or `Uploading` job targets this path or a descendant.
+    pub has_pending: bool,
+    /// `true` when at least one `FailedRetryable` or `FailedMissingSource` job targets this path
+    /// or a descendant.
+    pub has_failed: bool,
+}
+
 /// Handle to the durable SQLite Upload Queue.
 #[derive(Clone)]
 pub struct UploadQueue {
@@ -504,6 +514,60 @@ impl UploadQueue {
             )?)
         })?;
         Ok(count > 0)
+    }
+
+    /// Summarizes unfinished `Upload Queue` jobs targeting `prefix_path` itself or any descendant
+    /// path beneath it, distinguishing active/queued transfers from failed jobs.
+    pub fn prefix_queue_status(&self, prefix_path: &str) -> StoreResult<QueuePrefixStatus> {
+        let canonical = super::path::normalize_path(prefix_path)?;
+        let (pending, failed): (i64, i64) = if canonical == "/" {
+            with_conn(&self.conn, |conn| {
+                Ok(conn.query_row(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN state IN (?1, ?2) THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN state IN (?3, ?4) THEN 1 ELSE 0 END), 0)
+                     FROM upload_queue",
+                    params![
+                        UploadState::Queued.as_str(),
+                        UploadState::Uploading.as_str(),
+                        UploadState::FailedRetryable.as_str(),
+                        UploadState::FailedMissingSource.as_str(),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })?
+        } else {
+            let mut escaped = String::with_capacity(canonical.len());
+            for ch in canonical.chars() {
+                if matches!(ch, '\\' | '%' | '_') {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            let like_pattern = format!("{escaped}/%");
+            with_conn(&self.conn, |conn| {
+                Ok(conn.query_row(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN state IN (?3, ?4) THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN state IN (?5, ?6) THEN 1 ELSE 0 END), 0)
+                     FROM upload_queue
+                     WHERE target_drive_path = ?1 OR target_drive_path LIKE ?2 ESCAPE '\\'",
+                    params![
+                        canonical,
+                        like_pattern,
+                        UploadState::Queued.as_str(),
+                        UploadState::Uploading.as_str(),
+                        UploadState::FailedRetryable.as_str(),
+                        UploadState::FailedMissingSource.as_str(),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })?
+        };
+        Ok(QueuePrefixStatus {
+            has_pending: pending > 0,
+            has_failed: failed > 0,
+        })
     }
 
     /// Retrieves a single job by ID.

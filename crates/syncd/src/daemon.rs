@@ -4,22 +4,24 @@
 //! snapshots, subscriber broadcast fan-out, and graceful `Manifest` flush on shutdown.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arke_remote::tg::{QueueStepOutcome, TelegramDrive};
+use arke_remote::tg::{DriveNodePresence, DrivePathSyncStatus, QueueStepOutcome, TelegramDrive};
 use arke_remote::tg_ffi::AuthState;
 use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::folder_sync::LocalFolderSyncManager;
 use crate::guard::SafetyGuard;
-use crate::ignore::normalize_local_path_key;
+use crate::ignore::{local_paths_overlap, normalize_local_path_key};
 use crate::mount::{DriveLetter, MountManager};
 use crate::proto::{
     ConnectionState, DaemonEvent, DaemonStatus, ErrorCategory, ErrorLogEntry, GuardScope,
-    MassDeleteAlert, MassDeleteDecision, RootPauseReason, SyncFolderConfig,
+    MassDeleteAlert, MassDeleteDecision, RootPauseReason, ShellItemState, ShellMenuCapabilities,
+    ShellPathKind, SyncBadge, SyncFolderConfig,
 };
 use crate::smart_sync::{FreeUpOutcome, SmartSyncManager};
 use crate::vfs::ArcDriveVfs;
@@ -263,6 +265,12 @@ pub trait SyncBackend: Send + Sync + 'static {
     fn free_up_space(&self, _drive_path: &str) -> Result<(), SyncError> {
         Ok(())
     }
+
+    /// Performs a fast, read-only local status lookup of `drive_path` across `Metadata Cache`,
+    /// `Content Cache`, and `Upload Queue` for Windows File Explorer status overlays.
+    fn drive_path_sync_status(&self, _drive_path: &str) -> DrivePathSyncStatus {
+        DrivePathSyncStatus::default()
+    }
 }
 
 /// Production [`SyncBackend`] backed by a live [`TelegramDrive`] instance.
@@ -488,6 +496,10 @@ impl SyncBackend for LiveTelegramBackend {
             .map(|_| ())
             .map_err(|err| SyncError::Backend(err.to_string()))
     }
+
+    fn drive_path_sync_status(&self, drive_path: &str) -> DrivePathSyncStatus {
+        self.drive.shell_path_status(drive_path).unwrap_or_default()
+    }
 }
 
 /// Passive backend used when no Telegram session is currently signed in or TDLib is unavailable.
@@ -691,32 +703,40 @@ impl SyncDaemon {
     /// Downloads and pins `drive_path` (or a local/Smart-Synced file or folder path) in the
     /// `Content Cache` (`Pin to device`), exempt from LRU eviction.
     pub fn pin_to_device(&self, drive_path: &str) -> Result<(), SyncError> {
+        let (folders, _) = self.sync_folders();
+        let mounted = self.mounted_drive_root();
         let smart_sync = self.smart_sync.lock().clone();
         if let Some(smart_sync) = smart_sync {
-            let (folders, _) = self.sync_folders();
-            let mounted = self.mounted_drive_root();
             smart_sync
                 .pin_path(drive_path, &folders, mounted.as_deref())
                 .map_err(|err| SyncError::Backend(err.to_string()))?;
             self.refresh_status(ErrorUpdate::Clear);
             return Ok(());
         }
-        self.backend.pin_to_device(drive_path)
+        let resolved = SmartSyncManager::resolve_to_drive_path(
+            drive_path,
+            &folders,
+            mounted.as_deref(),
+        )
+        .ok_or_else(|| {
+            SyncError::Backend(format!(
+                "path '{drive_path}' is not a valid ARC Drive path or connected local sync folder"
+            ))
+        })?;
+        self.backend.pin_to_device(&resolved)
     }
 
     /// Evicts `drive_path` from the `Content Cache` (`Free up space`), or transitions a connected
     /// local sync folder into a Smart-Synced virtual-drive link after verifying all files are
     /// safely persisted in `Drive Channel`.
     pub fn free_up_space(&self, drive_path: &str) -> Result<(), SyncError> {
-        let Some(smart_sync) = self.smart_sync.lock().clone() else {
-            return self.backend.free_up_space(drive_path);
-        };
         let (folders, exclude_patterns) = self.sync_folders();
         let mounted = self.mounted_drive_root();
+        let resolved_drive_path =
+            SmartSyncManager::resolve_to_drive_path(drive_path, &folders, mounted.as_deref());
 
-        if let Some(resolved_drive_path) =
-            SmartSyncManager::resolve_to_drive_path(drive_path, &folders, mounted.as_deref())
-            && self.has_pending_vfs_writes_under(&resolved_drive_path)
+        if let Some(ref canonical) = resolved_drive_path
+            && self.has_pending_vfs_writes_under(canonical)
         {
             let msg = format!(
                 "cannot free up space for '{drive_path}': local edits are still waiting to upload; wait for uploads to finish first"
@@ -730,6 +750,15 @@ impl SyncDaemon {
             });
             return Err(SyncError::Backend(msg));
         }
+
+        let Some(smart_sync) = self.smart_sync.lock().clone() else {
+            let canonical = resolved_drive_path.ok_or_else(|| {
+                SyncError::Backend(format!(
+                    "path '{drive_path}' is not a valid ARC Drive path or connected local sync folder"
+                ))
+            })?;
+            return self.backend.free_up_space(&canonical);
+        };
 
         let folder_sync = self.folder_sync.lock().clone();
         let target_key = normalize_local_path_key(drive_path);
@@ -915,6 +944,342 @@ impl SyncDaemon {
     pub fn sync_folders(&self) -> (Vec<SyncFolderConfig>, Vec<String>) {
         let manager = self.folder_sync.lock().clone();
         manager.map_or_else(|| (Vec::new(), Vec::new()), |m| m.config())
+    }
+
+    /// Atomically registers an unsynced local Windows folder for two-way sync with ARC Drive
+    /// (defaulting to `/Computers/<PC-Name>/<Folder>` when `remote_path` is `None`).
+    pub fn register_sync_folder(
+        &self,
+        local_path: &str,
+        remote_path: Option<&str>,
+    ) -> Result<(), SyncError> {
+        let manager = self.folder_sync.lock().clone().ok_or_else(|| {
+            SyncError::Backend("selective local folder sync manager not configured".to_owned())
+        })?;
+        if let Err(err) = manager.register_folder(local_path, remote_path) {
+            let msg = err.to_string();
+            let _ = self.record_error(ErrorLogEntry {
+                id: 0,
+                timestamp_ms: now_epoch_ms(),
+                category: ErrorCategory::SyncFailed,
+                path: Some(local_path.to_owned()),
+                message: msg.clone(),
+            });
+            return Err(SyncError::Backend(msg));
+        }
+        self.retarget_smart_synced_links();
+        self.refresh_status(ErrorUpdate::Keep);
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+        Ok(())
+    }
+
+    /// Computes live sync overlay badge and context-menu capabilities for a local or virtual path
+    /// queried by the Windows File Explorer Shell Extension.
+    pub fn query_shell_state(&self, raw_path: &str) -> ShellItemState {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return ShellItemState::default();
+        }
+        let folder_mgr = self.folder_sync.lock().clone();
+        let folders = folder_mgr.as_ref().map_or_else(Vec::new, |m| m.config().0);
+        let mounted = self.mounted_drive_root();
+        let norm_input = normalize_local_path_key(trimmed);
+
+        if let Some(matched) = find_matching_sync_folder(&norm_input, &folders) {
+            return self.shell_state_for_sync_folder(
+                trimmed,
+                &norm_input,
+                matched,
+                &folders,
+                mounted.as_deref(),
+            );
+        }
+        if let Some(drive_root) = mounted.as_deref()
+            && path_under_root(&norm_input, &normalize_local_path_key(drive_root))
+        {
+            return self.shell_state_for_virtual_drive(trimmed, &folders, Some(drive_root));
+        }
+
+        // Skip slow UNC network shares and non-absolute paths before touching the filesystem.
+        if is_unc_network_path(trimmed) || folder_mgr.is_none() {
+            return ShellItemState::default();
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() || path.parent().is_none() {
+            return ShellItemState::default();
+        }
+        let is_folder = path.is_dir();
+        let can_sync_folder = is_folder
+            && !mounted
+                .as_deref()
+                .is_some_and(|root| local_paths_overlap(trimmed, root))
+            && !folders
+                .iter()
+                .any(|f| local_paths_overlap(trimmed, &f.local_path));
+        ShellItemState {
+            badge: SyncBadge::None,
+            kind: ShellPathKind::Unmanaged,
+            drive_path: None,
+            is_folder,
+            actions: ShellMenuCapabilities {
+                pin_to_device: false,
+                free_up_space: false,
+                sync_folder: can_sync_folder,
+            },
+        }
+    }
+
+    fn shell_state_for_virtual_drive(
+        &self,
+        raw_path: &str,
+        folders: &[SyncFolderConfig],
+        mounted_root: Option<&str>,
+    ) -> ShellItemState {
+        let Some(drive_path) =
+            SmartSyncManager::resolve_to_drive_path(raw_path, folders, mounted_root)
+        else {
+            return ShellItemState::default();
+        };
+        let drive_status = self.backend.drive_path_sync_status(&drive_path);
+        let is_folder = match drive_status.presence {
+            DriveNodePresence::Folder { .. } => true,
+            DriveNodePresence::File { .. } => false,
+            DriveNodePresence::Missing => drive_path == "/" || Path::new(raw_path).is_dir(),
+        };
+        let is_root = drive_path == "/";
+        let root_paused = self
+            .safety_guard
+            .pause_reason(&GuardScope::VirtualDrive)
+            .is_some();
+        let badge = self.classify_virtual_badge(
+            raw_path,
+            &drive_path,
+            is_folder,
+            root_paused,
+            drive_status,
+        );
+        let actions = ShellMenuCapabilities {
+            pin_to_device: !is_root && drive_status.presence != DriveNodePresence::Missing,
+            free_up_space: !is_root && drive_status.presence != DriveNodePresence::Missing,
+            sync_folder: false,
+        };
+        ShellItemState {
+            badge,
+            kind: ShellPathKind::VirtualDrive,
+            drive_path: Some(drive_path),
+            is_folder,
+            actions,
+        }
+    }
+
+    fn shell_state_for_sync_folder(
+        &self,
+        raw_path: &str,
+        norm_input: &str,
+        folder: &SyncFolderConfig,
+        folders: &[SyncFolderConfig],
+        mounted_root: Option<&str>,
+    ) -> ShellItemState {
+        let Some(drive_path) =
+            SmartSyncManager::resolve_to_drive_path(raw_path, folders, mounted_root)
+        else {
+            return ShellItemState::default();
+        };
+        let folder_key = normalize_local_path_key(&folder.local_path);
+        let is_folder_root = norm_input == folder_key;
+        let drive_status = self.backend.drive_path_sync_status(&drive_path);
+        let is_folder = if is_folder_root {
+            true
+        } else {
+            match drive_status.presence {
+                DriveNodePresence::Folder { .. } => true,
+                DriveNodePresence::File { .. } => false,
+                DriveNodePresence::Missing => Path::new(raw_path).is_dir(),
+            }
+        };
+        let kind = if folder.smart_synced {
+            ShellPathKind::SmartSyncedFolder
+        } else {
+            ShellPathKind::SyncedLocalFolder
+        };
+        if !folder.enabled {
+            return ShellItemState {
+                badge: SyncBadge::None,
+                kind,
+                drive_path: Some(drive_path),
+                is_folder,
+                actions: ShellMenuCapabilities::default(),
+            };
+        }
+
+        if !folder.smart_synced && !is_folder_root {
+            let mgr = self.folder_sync.lock().clone();
+            let ignored =
+                mgr.is_some_and(|m| m.is_path_ignored(&folder.local_path, raw_path, is_folder));
+            if ignored {
+                return ShellItemState {
+                    badge: SyncBadge::None,
+                    kind,
+                    drive_path: Some(drive_path),
+                    is_folder,
+                    actions: ShellMenuCapabilities::default(),
+                };
+            }
+        }
+
+        let scope = GuardScope::LocalFolder {
+            local_path: folder.local_path.clone(),
+            remote_path: folder.remote_path.clone(),
+        };
+        let root_paused = self.safety_guard.pause_reason(&scope).is_some()
+            || (folder.smart_synced
+                && self
+                    .safety_guard
+                    .pause_reason(&GuardScope::VirtualDrive)
+                    .is_some());
+
+        let badge = if folder.smart_synced {
+            self.classify_virtual_badge(raw_path, &drive_path, is_folder, root_paused, drive_status)
+        } else {
+            self.classify_local_folder_badge(
+                raw_path,
+                &drive_path,
+                is_folder,
+                root_paused,
+                drive_status,
+            )
+        };
+        let actions = if folder.smart_synced {
+            let exists_or_root =
+                is_folder_root || drive_status.presence != DriveNodePresence::Missing;
+            ShellMenuCapabilities {
+                pin_to_device: exists_or_root,
+                free_up_space: exists_or_root,
+                sync_folder: false,
+            }
+        } else {
+            ShellMenuCapabilities {
+                pin_to_device: false,
+                free_up_space: is_folder_root,
+                sync_folder: false,
+            }
+        };
+        ShellItemState {
+            badge,
+            kind,
+            drive_path: Some(drive_path),
+            is_folder,
+            actions,
+        }
+    }
+
+    fn classify_virtual_badge(
+        &self,
+        raw_path: &str,
+        drive_path: &str,
+        is_folder: bool,
+        root_paused: bool,
+        drive_status: DrivePathSyncStatus,
+    ) -> SyncBadge {
+        if root_paused
+            || drive_status.queue.has_failed
+            || is_conflict_copy_name(drive_path)
+            || self.has_error_log_for_path(raw_path, drive_path, is_folder)
+        {
+            return SyncBadge::Error;
+        }
+        if drive_status.queue.has_pending || self.has_pending_vfs_writes_under(drive_path) {
+            return SyncBadge::Syncing;
+        }
+        match drive_status.presence {
+            DriveNodePresence::File { cached_locally } => {
+                if cached_locally {
+                    SyncBadge::Synced
+                } else {
+                    SyncBadge::CloudOnly
+                }
+            }
+            DriveNodePresence::Folder { all_cached_locally } => {
+                if all_cached_locally {
+                    SyncBadge::Synced
+                } else {
+                    SyncBadge::CloudOnly
+                }
+            }
+            DriveNodePresence::Missing => {
+                if drive_path == "/" {
+                    SyncBadge::Synced
+                } else {
+                    SyncBadge::None
+                }
+            }
+        }
+    }
+
+    fn classify_local_folder_badge(
+        &self,
+        raw_path: &str,
+        drive_path: &str,
+        is_folder: bool,
+        root_paused: bool,
+        drive_status: DrivePathSyncStatus,
+    ) -> SyncBadge {
+        if root_paused
+            || drive_status.queue.has_failed
+            || is_conflict_copy_name(drive_path)
+            || self.has_error_log_for_path(raw_path, drive_path, is_folder)
+        {
+            return SyncBadge::Error;
+        }
+        let mgr = self.folder_sync.lock().clone();
+        let local_pending = mgr.is_some_and(|m| m.has_pending_local_under(raw_path));
+        if drive_status.queue.has_pending
+            || local_pending
+            || self.has_pending_vfs_writes_under(drive_path)
+        {
+            return SyncBadge::Syncing;
+        }
+        if !is_folder && drive_status.presence == DriveNodePresence::Missing {
+            return if Path::new(raw_path).is_file() {
+                SyncBadge::Syncing
+            } else {
+                SyncBadge::None
+            };
+        }
+        SyncBadge::Synced
+    }
+
+    fn has_error_log_for_path(&self, raw_path: &str, drive_path: &str, is_folder: bool) -> bool {
+        let drive_lower = drive_path.trim_end_matches('/').to_ascii_lowercase();
+        let drive_prefix = if drive_lower.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{drive_lower}/")
+        };
+        let local_key = normalize_local_path_key(raw_path);
+        let local_prefix = if local_key.ends_with('/') {
+            local_key.clone()
+        } else {
+            format!("{local_key}/")
+        };
+
+        let guard = self.inner.lock();
+        let matched = guard.error_logs.iter().any(|entry| {
+            let Some(err_path) = entry.path.as_deref() else {
+                return false;
+            };
+            if err_path.starts_with('/') {
+                let err_lower = err_path.trim_end_matches('/').to_ascii_lowercase();
+                err_lower == drive_lower
+                    || (is_folder
+                        && (drive_lower.is_empty() || err_lower.starts_with(&drive_prefix)))
+            } else {
+                let err_key = normalize_local_path_key(err_path);
+                err_key == local_key || (is_folder && err_key.starts_with(&local_prefix))
+            }
+        });
+        drop(guard);
+        matched
     }
 
     /// Records a structured [`ErrorLogEntry`] into the daemon's bounded Error Log and returns its
@@ -1375,6 +1740,56 @@ impl SyncDaemon {
             .subscribers
             .retain(|tx| tx.send(event.clone()).is_ok());
     }
+}
+
+fn find_matching_sync_folder<'a>(
+    norm_input: &str,
+    folders: &'a [SyncFolderConfig],
+) -> Option<&'a SyncFolderConfig> {
+    let mut best: Option<(&SyncFolderConfig, usize)> = None;
+    for folder in folders {
+        let key = normalize_local_path_key(&folder.local_path);
+        if key.is_empty() {
+            continue;
+        }
+        if path_under_root(norm_input, &key)
+            && best.is_none_or(|(_, prev_len)| key.len() > prev_len)
+        {
+            best = Some((folder, key.len()));
+        }
+    }
+    best.map(|(f, _)| f)
+}
+
+fn path_under_root(norm_input: &str, norm_root: &str) -> bool {
+    if norm_root.is_empty() {
+        return false;
+    }
+    if norm_input == norm_root {
+        return true;
+    }
+    let prefix = if norm_root.ends_with('/') {
+        norm_root.to_owned()
+    } else {
+        format!("{norm_root}/")
+    };
+    norm_input.starts_with(&prefix)
+}
+
+fn is_conflict_copy_name(drive_path: &str) -> bool {
+    let leaf = drive_path.rsplit('/').next().unwrap_or(drive_path);
+    leaf.contains(" (conflict ") && leaf.contains(')')
+}
+
+fn is_unc_network_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(r"\\?\UNC\") || trimmed.starts_with(r"\\?\unc\") {
+        return true;
+    }
+    if trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\") {
+        return false;
+    }
+    trimmed.starts_with(r"\\")
 }
 
 fn now_epoch_ms() -> i64 {

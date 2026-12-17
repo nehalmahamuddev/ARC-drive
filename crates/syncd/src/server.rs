@@ -151,82 +151,6 @@ impl IpcServer {
             Request::Hello { .. } => {
                 write_reply(stream, &Reply::Error("duplicate Hello".to_owned()))?;
             }
-            Request::Status => {
-                write_reply(stream, &Reply::Status(self.daemon.status()))?;
-            }
-            Request::Pause => {
-                self.daemon.pause();
-                write_reply(stream, &Reply::Ack)?;
-            }
-            Request::Resume => {
-                self.daemon.resume();
-                write_reply(stream, &Reply::Ack)?;
-            }
-            Request::SetCacheBudget { max_bytes } => {
-                write_reply(
-                    stream,
-                    &ack_or_error(self.daemon.set_cache_budget(max_bytes)),
-                )?;
-            }
-            Request::PinToDevice { drive_path } => {
-                write_reply(
-                    stream,
-                    &ack_or_error(self.daemon.pin_to_device(&drive_path)),
-                )?;
-            }
-            Request::FreeUpSpace { drive_path } => {
-                write_reply(
-                    stream,
-                    &ack_or_error(self.daemon.free_up_space(&drive_path)),
-                )?;
-            }
-            Request::SetDriveLetter { letter } => {
-                write_reply(stream, &ack_or_error(self.daemon.set_drive_letter(letter)))?;
-            }
-            Request::UnmountDrive => {
-                write_reply(stream, &ack_or_error(self.daemon.unmount_drive()))?;
-            }
-            Request::ErrorLogs => {
-                write_reply(stream, &Reply::ErrorLogs(self.daemon.error_logs()))?;
-            }
-            Request::ClearErrorLog { id } => {
-                self.daemon.clear_error_log(id);
-                write_reply(stream, &Reply::Ack)?;
-            }
-            Request::RetryErrorLog { id } => {
-                write_reply(stream, &ack_or_error(self.daemon.retry_error_log(id)))?;
-            }
-            Request::SyncFolders => {
-                let (folders, exclude_patterns) = self.daemon.sync_folders();
-                write_reply(
-                    stream,
-                    &Reply::SyncFolders {
-                        folders,
-                        exclude_patterns,
-                    },
-                )?;
-            }
-            Request::SetSyncFolders {
-                folders,
-                exclude_patterns,
-            } => {
-                write_reply(
-                    stream,
-                    &ack_or_error(self.daemon.set_sync_folders(folders, exclude_patterns)),
-                )?;
-            }
-            Request::MassDeleteAlerts => {
-                write_reply(
-                    stream,
-                    &Reply::MassDeleteAlerts(self.daemon.mass_delete_alerts()),
-                )?;
-            }
-            Request::ResolveMassDelete { alert_id, decision } => {
-                write_reply(
-                    stream,
-                    &ack_or_error(self.daemon.resolve_mass_delete(alert_id, decision)),
-                )?;
-            }
             Request::Shutdown => {
                 write_reply(stream, &Reply::Ack)?;
                 self.daemon.shutdown(SHUTDOWN_FLUSH_TIMEOUT);
@@ -237,8 +161,73 @@ impl IpcServer {
                 self.serve_subscription(stream)?;
                 return Ok(true);
             }
+            other => {
+                let reply = self.handle_unary_request(other);
+                write_reply(stream, &reply)?;
+            }
         }
         Ok(false)
+    }
+
+    fn handle_unary_request(&self, req: Request) -> Reply {
+        match req {
+            Request::Status => Reply::Status(self.daemon.status()),
+            Request::Pause => {
+                self.daemon.pause();
+                Reply::Ack
+            }
+            Request::Resume => {
+                self.daemon.resume();
+                Reply::Ack
+            }
+            Request::SetCacheBudget { max_bytes } => {
+                ack_or_error(self.daemon.set_cache_budget(max_bytes))
+            }
+            Request::PinToDevice { drive_path } => {
+                ack_or_error(self.daemon.pin_to_device(&drive_path))
+            }
+            Request::FreeUpSpace { drive_path } => {
+                ack_or_error(self.daemon.free_up_space(&drive_path))
+            }
+            Request::SetDriveLetter { letter } => {
+                ack_or_error(self.daemon.set_drive_letter(letter))
+            }
+            Request::UnmountDrive => ack_or_error(self.daemon.unmount_drive()),
+            Request::ErrorLogs => Reply::ErrorLogs(self.daemon.error_logs()),
+            Request::ClearErrorLog { id } => {
+                self.daemon.clear_error_log(id);
+                Reply::Ack
+            }
+            Request::RetryErrorLog { id } => ack_or_error(self.daemon.retry_error_log(id)),
+            Request::SyncFolders => {
+                let (folders, exclude_patterns) = self.daemon.sync_folders();
+                Reply::SyncFolders {
+                    folders,
+                    exclude_patterns,
+                }
+            }
+            Request::SetSyncFolders {
+                folders,
+                exclude_patterns,
+            } => ack_or_error(self.daemon.set_sync_folders(folders, exclude_patterns)),
+            Request::MassDeleteAlerts => Reply::MassDeleteAlerts(self.daemon.mass_delete_alerts()),
+            Request::ResolveMassDelete { alert_id, decision } => {
+                ack_or_error(self.daemon.resolve_mass_delete(alert_id, decision))
+            }
+            Request::QueryShellState { path } => {
+                Reply::ShellState(self.daemon.query_shell_state(&path))
+            }
+            Request::RegisterSyncFolder {
+                local_path,
+                remote_path,
+            } => ack_or_error(
+                self.daemon
+                    .register_sync_folder(&local_path, remote_path.as_deref()),
+            ),
+            Request::Hello { .. } | Request::Subscribe | Request::Shutdown => {
+                Reply::Error("unexpected control request".to_owned())
+            }
+        }
     }
 
     fn serve_subscription<S: ClientStream>(&self, stream: &mut S) -> io::Result<()> {
@@ -1665,6 +1654,392 @@ mod tests {
         server.stop();
         daemon.shutdown(Duration::from_secs(1));
         let _ = handle.join();
+        Ok(())
+    }
+
+    mod shell_test_fakes {
+        use std::collections::HashMap;
+        use std::io;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use arke_remote::tg::DrivePathSyncStatus;
+
+        use crate::daemon::{SyncBackend, SyncError, TickOutcome};
+        use crate::folder_sync::{FolderSyncBackend, RemoteItem};
+        use crate::mount::{DriveLetter, DriveProbe, MountError, MountedVolume, VolumeMounter};
+        use crate::proto::ConnectionState;
+        use crate::vfs::{ArcDriveVfs, VfsBackend, VfsError, VfsNodeInfo, VfsVolumeInfo};
+
+        pub(super) struct ShellMockBackend {
+            pub(super) statuses: parking_lot::Mutex<HashMap<String, DrivePathSyncStatus>>,
+        }
+
+        impl SyncBackend for ShellMockBackend {
+            fn connection_state(&self) -> ConnectionState {
+                ConnectionState::Connected {
+                    account_label: "@shell_user".to_owned(),
+                }
+            }
+            fn pending_uploads(&self) -> u64 {
+                0
+            }
+            fn tick_sync(&self, _paused: &AtomicBool) -> Result<TickOutcome, SyncError> {
+                Ok(TickOutcome::Idle)
+            }
+            fn flush_manifest(&self) -> Result<(), SyncError> {
+                Ok(())
+            }
+            fn drive_path_sync_status(&self, drive_path: &str) -> DrivePathSyncStatus {
+                self.statuses
+                    .lock()
+                    .get(drive_path)
+                    .copied()
+                    .unwrap_or_default()
+            }
+        }
+
+        pub(super) struct EmptyVfsBackend;
+        impl VfsBackend for EmptyVfsBackend {
+            fn stat(&self, drive_path: &str) -> Result<VfsNodeInfo, VfsError> {
+                Ok(VfsNodeInfo::directory(drive_path, drive_path, 0, 0))
+            }
+            fn list_dir(&self, _drive_path: &str) -> Result<Vec<VfsNodeInfo>, VfsError> {
+                Ok(Vec::new())
+            }
+            fn hydrate(&self, drive_path: &str) -> Result<std::path::PathBuf, VfsError> {
+                Err(VfsError::NotFound(drive_path.to_owned()))
+            }
+            fn volume_info(&self) -> Result<VfsVolumeInfo, VfsError> {
+                Ok(VfsVolumeInfo {
+                    total_bytes: 1024,
+                    free_bytes: 1024,
+                    label: "ARC Drive".to_owned(),
+                })
+            }
+        }
+
+        pub(super) struct FakeProbe(pub(super) Arc<std::sync::atomic::AtomicU32>);
+        impl DriveProbe for FakeProbe {
+            fn in_use_mask(&self) -> u32 {
+                self.0.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        pub(super) struct FakeVol {
+            letter: DriveLetter,
+            mask: Arc<std::sync::atomic::AtomicU32>,
+        }
+        impl MountedVolume for FakeVol {
+            fn drive_letter(&self) -> DriveLetter {
+                self.letter
+            }
+            fn unmount(self: Box<Self>) -> Result<(), MountError> {
+                self.mask
+                    .fetch_and(!self.letter.bit(), std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        pub(super) struct FakeMounter(pub(super) Arc<std::sync::atomic::AtomicU32>);
+        impl VolumeMounter for FakeMounter {
+            fn mount(
+                &self,
+                letter: DriveLetter,
+                _vfs: Arc<ArcDriveVfs>,
+            ) -> Result<Box<dyn MountedVolume>, MountError> {
+                self.0
+                    .fetch_or(letter.bit(), std::sync::atomic::Ordering::SeqCst);
+                Ok(Box::new(FakeVol {
+                    letter,
+                    mask: Arc::clone(&self.0),
+                }))
+            }
+        }
+
+        pub(super) struct NoopFolderBackend;
+        impl FolderSyncBackend for NoopFolderBackend {
+            fn max_file_size(&self) -> u64 {
+                100 * 1024 * 1024
+            }
+            fn is_premium(&self) -> bool {
+                false
+            }
+            fn is_remote_ready(&self) -> bool {
+                true
+            }
+            fn list_remote_subtree(&self, _remote_root: &str) -> Result<Vec<RemoteItem>, String> {
+                Ok(Vec::new())
+            }
+            fn ensure_remote_folder(&self, _drive_path: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn link_dedup_if_available(
+                &self,
+                _drive_path: &str,
+                _local_path: &std::path::Path,
+                _sha256: &str,
+                _size: u64,
+                _mtime_ms: i64,
+            ) -> Result<Option<i64>, String> {
+                Ok(None)
+            }
+            fn enqueue_upload(
+                &self,
+                _local_path: &std::path::Path,
+                _target_drive_path: &str,
+                _is_live_edit: bool,
+                _keep_both: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn rename_remote(&self, _from: &str, _to: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn move_remote_to_trash(&self, _drive_path: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn download_remote_file(
+                &self,
+                _drive_path: &str,
+                _dest: &std::path::Path,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        fn sample_statuses() -> HashMap<String, DrivePathSyncStatus> {
+            use arke_remote::tg::DriveNodePresence;
+            use arke_remote::tg_store::QueuePrefixStatus;
+            let file = |cached: bool, pending: bool, failed: bool| DrivePathSyncStatus {
+                presence: DriveNodePresence::File {
+                    cached_locally: cached,
+                },
+                queue: QueuePrefixStatus {
+                    has_pending: pending,
+                    has_failed: failed,
+                },
+            };
+            HashMap::from([
+                ("/Docs/synced.pdf".to_owned(), file(true, false, false)),
+                ("/Docs/cloud.mkv".to_owned(), file(false, false, false)),
+                ("/Docs/uploading.bin".to_owned(), file(true, true, false)),
+                ("/Docs/failed.bin".to_owned(), file(true, false, true)),
+                (
+                    "/Computers/TEST-PC/SyncedWork/notes.txt".to_owned(),
+                    file(true, false, false),
+                ),
+                (
+                    "/Computers/TEST-PC/SmartPhotos/pic.jpg".to_owned(),
+                    file(false, false, false),
+                ),
+            ])
+        }
+
+        pub(super) fn build_shell_daemon(
+            synced_dir: &std::path::Path,
+            smart_dir: &std::path::Path,
+        ) -> io::Result<Arc<crate::daemon::SyncDaemon>> {
+            use crate::folder_sync::{FolderSyncOptions, LocalFolderSyncManager};
+            use crate::mount::MountManager;
+            use crate::proto::SyncFolderConfig;
+
+            let backend = Arc::new(ShellMockBackend {
+                statuses: parking_lot::Mutex::new(sample_statuses()),
+            });
+            let daemon = crate::daemon::SyncDaemon::start_paused(
+                backend as Arc<dyn SyncBackend>,
+                std::time::Duration::from_millis(50),
+            );
+            let mask = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let mount = MountManager::new(
+                ArcDriveVfs::new(Arc::new(EmptyVfsBackend)),
+                Arc::new(FakeMounter(Arc::clone(&mask))),
+                Arc::new(FakeProbe(mask)),
+            );
+            daemon.attach_mount_manager(mount);
+            daemon
+                .set_drive_letter(Some('A'))
+                .map_err(io::Error::other)?;
+            daemon.attach_folder_sync_manager(Arc::new(LocalFolderSyncManager::new(
+                Arc::new(NoopFolderBackend),
+                FolderSyncOptions {
+                    pc_name: "TEST-PC".to_owned(),
+                    watch_fs: false,
+                    ..FolderSyncOptions::default()
+                },
+                Arc::new(|_| true),
+                Arc::new(|_| {}),
+            )));
+            daemon
+                .set_sync_folders(
+                    vec![
+                        SyncFolderConfig {
+                            local_path: synced_dir.display().to_string(),
+                            remote_path: "/Computers/TEST-PC/SyncedWork".to_owned(),
+                            enabled: true,
+                            smart_synced: false,
+                        },
+                        SyncFolderConfig {
+                            local_path: smart_dir.display().to_string(),
+                            remote_path: "/Computers/TEST-PC/SmartPhotos".to_owned(),
+                            enabled: true,
+                            smart_synced: true,
+                        },
+                    ],
+                    Vec::new(),
+                )
+                .map_err(io::Error::other)?;
+            Ok(daemon)
+        }
+    }
+
+    #[test]
+    fn query_shell_state_and_register_sync_folder_over_ipc() -> io::Result<()> {
+        use crate::proto::{ShellPathKind, SyncBadge};
+
+        let tmp = tempfile::tempdir()?;
+        let synced_dir = tmp.path().join("SyncedWork");
+        let smart_dir = tmp.path().join("SmartPhotos");
+        let unsynced_dir = tmp.path().join("UnsyncedDesign");
+        std::fs::create_dir_all(&synced_dir)?;
+        std::fs::create_dir_all(&smart_dir)?;
+        std::fs::create_dir_all(&unsynced_dir)?;
+        let synced_file = synced_dir.join("notes.txt");
+        let ignored_file = synced_dir.join("draft.tmp");
+        std::fs::write(&synced_file, b"hello")?;
+        std::fs::write(&ignored_file, b"temp")?;
+
+        let daemon = shell_test_fakes::build_shell_daemon(&synced_dir, &smart_dir)?;
+        let ep = unique_endpoint("shell_state_ipc")?;
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+        let mut client = SyncClient::connect_fast(&ep.endpoint, Duration::from_millis(500))?;
+
+        let s_synced = client.query_shell_state(r"A:\Docs\synced.pdf")?;
+        assert_eq!(s_synced.badge, SyncBadge::Synced);
+        assert_eq!(s_synced.kind, ShellPathKind::VirtualDrive);
+        assert!(s_synced.actions.pin_to_device && s_synced.actions.free_up_space);
+        assert!(!s_synced.actions.sync_folder);
+
+        assert_eq!(
+            client.query_shell_state(r"A:\Docs\cloud.mkv")?.badge,
+            SyncBadge::CloudOnly
+        );
+        assert_eq!(
+            client.query_shell_state(r"A:\Docs\uploading.bin")?.badge,
+            SyncBadge::Syncing
+        );
+        assert_eq!(
+            client.query_shell_state(r"A:\Docs\failed.bin")?.badge,
+            SyncBadge::Error
+        );
+        assert_eq!(
+            client
+                .query_shell_state(r"A:\Docs\report (conflict TEST-PC 2026-12-17).docx")?
+                .badge,
+            SyncBadge::Error
+        );
+        assert_eq!(
+            client
+                .query_shell_state(synced_file.display().to_string())?
+                .badge,
+            SyncBadge::Synced
+        );
+        assert_eq!(
+            client
+                .query_shell_state(ignored_file.display().to_string())?
+                .badge,
+            SyncBadge::None
+        );
+
+        let s_smart = client.query_shell_state(smart_dir.join("pic.jpg").display().to_string())?;
+        assert_eq!(s_smart.badge, SyncBadge::CloudOnly);
+        assert_eq!(s_smart.kind, ShellPathKind::SmartSyncedFolder);
+        assert!(s_smart.actions.pin_to_device && s_smart.actions.free_up_space);
+
+        let s_unsynced = client.query_shell_state(unsynced_dir.display().to_string())?;
+        assert_eq!(s_unsynced.kind, ShellPathKind::Unmanaged);
+        assert!(s_unsynced.actions.sync_folder);
+
+        client.register_sync_folder(unsynced_dir.display().to_string(), None)?;
+        let (folders, _) = client.sync_folders()?;
+        assert!(
+            folders
+                .iter()
+                .any(|f| f.remote_path == "/Computers/TEST-PC/UnsyncedDesign" && f.enabled)
+        );
+        let s_after = client.query_shell_state(unsynced_dir.display().to_string())?;
+        assert_eq!(s_after.kind, ShellPathKind::SyncedLocalFolder);
+        assert_eq!(s_after.badge, SyncBadge::Synced);
+        assert!(!s_after.actions.sync_folder && s_after.actions.free_up_space);
+
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+        Ok(())
+    }
+
+    #[test]
+    fn connect_fast_fails_immediately_when_stopped_and_times_out_when_daemon_hangs()
+    -> io::Result<()> {
+        let missing = unique_endpoint("missing_fast_connect")?;
+        let started = Instant::now();
+        let err = SyncClient::connect_fast(&missing.endpoint, Duration::from_secs(2))
+            .err()
+            .expect("missing pipe must fail fast");
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "connect_fast must fail immediately when daemon is stopped (took {:?})",
+            started.elapsed()
+        );
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+
+        // Simulate a hung daemon that accepts a connection and never replies to Hello.
+        #[cfg(windows)]
+        {
+            let hung = unique_endpoint("hung_daemon_fast_timeout")?;
+            let wide_name = wide(&hung.endpoint);
+            // SAFETY: wide_name is NUL-terminated; test-only single pipe instance.
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide_name.as_ptr()),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    None,
+                )
+            };
+            assert!(!pipe.is_invalid());
+            let owned = OwnedHandle(pipe);
+            let release = Arc::new(AtomicBool::new(false));
+            let release_bg = Arc::clone(&release);
+            let bg = std::thread::spawn(move || {
+                let owned = owned;
+                // SAFETY: owned holds a valid server Named Pipe handle.
+                let _ = unsafe { ConnectNamedPipe(owned.0, None) };
+                while !release_bg.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // SAFETY: owned holds a valid connected Named Pipe handle.
+                let _ = unsafe { DisconnectNamedPipe(owned.0) };
+            });
+
+            let t0 = Instant::now();
+            let err = SyncClient::connect_fast(&hung.endpoint, Duration::from_millis(120))
+                .err()
+                .expect("hung daemon must time out");
+            let elapsed = t0.elapsed();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "hung daemon timeout took too long: {elapsed:?}"
+            );
+            release.store(true, Ordering::SeqCst);
+            let _ = bg.join();
+        }
         Ok(())
     }
 }

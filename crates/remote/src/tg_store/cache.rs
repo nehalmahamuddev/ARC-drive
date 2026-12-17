@@ -319,6 +319,43 @@ impl ContentCache {
         self.record_and_evict(cache_key, kind, &rel_path, size_bytes, now_ms)
     }
 
+    /// Returns `true` when `(cache_key, kind)` is currently cached in SQLite AND present on disk,
+    /// without mutating LRU access timestamps or triggering eviction (fast read-only probe for
+    /// Explorer status overlays).
+    pub fn is_cached_readonly(&self, cache_key: &str, kind: CacheEntryKind) -> StoreResult<bool> {
+        let existing: Option<String> = with_conn(&self.conn, |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT rel_path FROM content_cache WHERE cache_key = ?1 AND kind = ?2",
+                    params![cache_key, kind.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        Ok(existing.is_some_and(|rel| self.cache_dir.join(rel).is_file()))
+    }
+
+    /// Loads `(cache_key -> rel_path)` for all tracked entries of `kind` in a single read-only
+    /// SQLite scan so folder-level overlay checks avoid O(N) SQL queries.
+    pub fn cached_rel_paths_readonly(
+        &self,
+        kind: CacheEntryKind,
+    ) -> StoreResult<std::collections::HashMap<String, String>> {
+        with_conn(&self.conn, |conn| {
+            let mut stmt =
+                conn.prepare("SELECT cache_key, rel_path FROM content_cache WHERE kind = ?1")?;
+            let rows = stmt.query_map([kind.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut map = std::collections::HashMap::new();
+            for row in rows {
+                let (key, rel) = row?;
+                map.insert(key, rel);
+            }
+            Ok(map)
+        })
+    }
+
     /// Looks up `(cache_key, kind)`, verifies the file exists on disk, touches its LRU timestamp
     /// and sequence number, and runs eviction if total usage exceeds the configured budget.
     pub fn get(

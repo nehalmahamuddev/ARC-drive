@@ -8,6 +8,7 @@ members = [
     "crates/notes",
     "crates/platform",
     "crates/remote",
+    "crates/shell-ext",
     "crates/syncd",
     "crates/ui",
     "crates/video",

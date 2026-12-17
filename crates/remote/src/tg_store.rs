@@ -45,7 +45,9 @@ pub use metadata::{
     TrashPurgeSummary,
 };
 pub use path::{INBOX_PATH, ROOT_PATH, normalize_non_root_path, normalize_path};
-pub use queue::{CollisionPolicy, EnqueueUpload, UploadJob, UploadQueue, UploadState};
+pub use queue::{
+    CollisionPolicy, EnqueueUpload, QueuePrefixStatus, UploadJob, UploadQueue, UploadState,
+};
 
 /// SQLite database filename inside each per-account directory.
 pub const DRIVE_DB_FILENAME: &str = "metadata.db";
@@ -1109,10 +1111,7 @@ mod tests {
         let acct = tmp.path().join("acct_budget_persist");
         {
             let store = DriveStore::open(&acct, DriveStoreConfig::default()).unwrap();
-            assert_eq!(
-                store.content_cache().max_bytes(),
-                10 * 1024 * 1024 * 1024
-            );
+            assert_eq!(store.content_cache().max_bytes(), 10 * 1024 * 1024 * 1024);
             store
                 .content_cache()
                 .set_max_bytes(4 * 1024 * 1024 * 1024)
@@ -1121,10 +1120,7 @@ mod tests {
 
         // Reopening with default config must restore the persisted 4 GiB budget across restarts.
         let reopened = DriveStore::open(&acct, DriveStoreConfig::default()).unwrap();
-        assert_eq!(
-            reopened.content_cache().max_bytes(),
-            4 * 1024 * 1024 * 1024
-        );
+        assert_eq!(reopened.content_cache().max_bytes(), 4 * 1024 * 1024 * 1024);
     }
 
     #[test]
@@ -1141,26 +1137,48 @@ mod tests {
 
         let p1 = store
             .content_cache()
-            .put_bytes("msg:1", CacheEntryKind::File, Some("bin"), &[1u8; 60], 1_000)
+            .put_bytes(
+                "msg:1",
+                CacheEntryKind::File,
+                Some("bin"),
+                &[1u8; 60],
+                1_000,
+            )
             .unwrap();
-        assert!(store
-            .content_cache()
-            .set_pinned("msg:1", CacheEntryKind::File, true)
-            .unwrap());
-        assert!(store
-            .content_cache()
-            .is_pinned("msg:1", CacheEntryKind::File)
-            .unwrap());
+        assert!(
+            store
+                .content_cache()
+                .set_pinned("msg:1", CacheEntryKind::File, true)
+                .unwrap()
+        );
+        assert!(
+            store
+                .content_cache()
+                .is_pinned("msg:1", CacheEntryKind::File)
+                .unwrap()
+        );
 
         // Inserting two unpinned entries pushes total past 100 bytes; oldest unpinned entry evicts,
         // while the older pinned entry MUST survive.
         let p2 = store
             .content_cache()
-            .put_bytes("msg:2", CacheEntryKind::File, Some("bin"), &[2u8; 50], 2_000)
+            .put_bytes(
+                "msg:2",
+                CacheEntryKind::File,
+                Some("bin"),
+                &[2u8; 50],
+                2_000,
+            )
             .unwrap();
         let p3 = store
             .content_cache()
-            .put_bytes("msg:3", CacheEntryKind::File, Some("bin"), &[3u8; 50], 3_000)
+            .put_bytes(
+                "msg:3",
+                CacheEntryKind::File,
+                Some("bin"),
+                &[3u8; 50],
+                3_000,
+            )
             .unwrap();
 
         assert!(p1.path.is_file(), "pinned file must survive LRU eviction");
@@ -1174,15 +1192,19 @@ mod tests {
         assert_eq!(store.content_cache().stats().unwrap().pinned_bytes, 60);
 
         // Explicit Free up space removes disk bytes and clears pinned status.
-        assert!(store
-            .content_cache()
-            .free_up_space("msg:1", CacheEntryKind::File)
-            .unwrap());
+        assert!(
+            store
+                .content_cache()
+                .free_up_space("msg:1", CacheEntryKind::File)
+                .unwrap()
+        );
         assert!(!p1.path.is_file());
-        assert!(!store
-            .content_cache()
-            .is_pinned("msg:1", CacheEntryKind::File)
-            .unwrap());
+        assert!(
+            !store
+                .content_cache()
+                .is_pinned("msg:1", CacheEntryKind::File)
+                .unwrap()
+        );
         assert_eq!(store.content_cache().stats().unwrap().total_bytes, 0);
     }
 }

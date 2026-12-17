@@ -40,6 +40,34 @@ pub const TRASH_PATH: &str = "/.trash";
 /// Default retention window for soft-deleted items in virtual `Trash` (30 days in milliseconds).
 pub const TRASH_RETENTION_MS: i64 = 30 * 86_400_000;
 
+/// Local `Metadata Cache` and `Content Cache` presence of a canonical ARC Drive path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DriveNodePresence {
+    /// Path does not currently exist in `Metadata Cache`.
+    #[default]
+    Missing,
+    /// Active file node in `Metadata Cache`.
+    File {
+        /// `true` when bytes are cached locally in `Content Cache` (or 0-byte).
+        cached_locally: bool,
+    },
+    /// Active folder node in `Metadata Cache` (or drive root `"/"`).
+    Folder {
+        /// `true` when every descendant file is cached locally (or folder has no files).
+        all_cached_locally: bool,
+    },
+}
+
+/// Read-only local sync/cache status snapshot for one canonical ARC Drive path (used by
+/// `arke-syncd` to answer Windows File Explorer overlay queries without network I/O).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrivePathSyncStatus {
+    /// Metadata and local `Content Cache` presence.
+    pub presence: DriveNodePresence,
+    /// Unfinished `Upload Queue` status for this path or any descendant.
+    pub queue: crate::tg_store::QueuePrefixStatus,
+}
+
 /// Outcome of an automated or manual 30-day `Trash` retention sweep.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashPurgeReport {
