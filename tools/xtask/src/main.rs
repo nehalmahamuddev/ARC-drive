@@ -1203,20 +1203,127 @@ fn windows_tdjson_dll(arch: Arch) -> Option<PathBuf> {
     vendored.is_file().then_some(vendored)
 }
 
-/// Builds the installer around `exe` with Inno Setup; returns its path.
-fn build_setup(iscc: &Path, version: &str, arch: Arch, exe: &Path, dist: &Path) -> Result<PathBuf> {
+/// Locates the bundled WinFsp installer MSI (`winfsp*.msi`) for `arch`.
+///
+/// Checks `WINFSP_MSI` first, then `third_party/winfsp/winfsp-<arch>.msi` or any `winfsp*.msi`
+/// placed inside `third_party/winfsp/`.
+fn windows_winfsp_msi(arch: Arch) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("WINFSP_MSI").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let dir = root().join("third_party").join("winfsp");
+    let arch_specific = dir.join(format!("winfsp-{}.msi", arch.name));
+    if arch_specific.is_file() {
+        return Some(arch_specific);
+    }
+    let generic = dir.join("winfsp.msi");
+    if generic.is_file() {
+        return Some(generic);
+    }
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("msi"))
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| winfsp_msi_name_fits(n, arch.name))
+        })
+        .collect();
+    matches.sort();
+    matches.pop()
+}
+
+/// Whether an MSI file name looks like WinFsp's and is not named for another architecture.
+fn winfsp_msi_name_fits(file_name: &str, arch_name: &str) -> bool {
+    let n = file_name.to_ascii_lowercase();
+    let other_arch = ["x64", "arm64", "a64", "x86"]
+        .iter()
+        .any(|tag| *tag != arch_name && n.contains(tag));
+    n.starts_with("winfsp") && !other_arch
+}
+
+/// Companion Windows artifacts bundled into `installer/arke.iss` alongside `arc-drive.exe`.
+struct WindowsSetupArtifacts<'a> {
+    exe: &'a Path,
+    syncd_exe: Option<&'a Path>,
+    shell_ext_dll: Option<&'a Path>,
+}
+
+/// Builds the installer around `artifacts` with Inno Setup; returns its path.
+fn build_setup(
+    iscc: &Path,
+    version: &str,
+    arch: Arch,
+    artifacts: WindowsSetupArtifacts<'_>,
+    dist: &Path,
+) -> Result<PathBuf> {
+    let require_setup = std::env::var_os("ARKE_REQUIRE_SETUP").is_some();
     let tdjson = windows_tdjson_dll(arch);
-    if tdjson.is_none() && arch.name == "x64" && std::env::var_os("ARKE_REQUIRE_SETUP").is_some() {
+    if tdjson.is_none() && arch.name == "x64" && require_setup {
         bail!(
             "tdjson.dll not found for x64 installer (expected third_party/tdlib/win32-x64/tdjson.dll or TDJSON_DLL)"
+        );
+    }
+    let winfsp_msi = windows_winfsp_msi(arch);
+    if require_setup {
+        // One WinFsp MSI serves every architecture; a release must never ship without the
+        // driver, `arke-syncd`, or the Shell Extension.
+        if winfsp_msi.is_none() {
+            bail!(
+                "WinFsp MSI not found for {} installer (expected third_party/winfsp/winfsp*.msi or WINFSP_MSI)",
+                arch.name
+            );
+        }
+        ensure!(
+            artifacts.syncd_exe.is_some_and(Path::is_file),
+            "arke-syncd.exe was not built for the {} installer",
+            arch.name
+        );
+        ensure!(
+            artifacts.shell_ext_dll.is_some_and(Path::is_file),
+            "arke_shell_ext.dll was not built for the {} installer",
+            arch.name
         );
     }
     let mut cmd = Command::new(iscc);
     cmd.arg("/Q")
         .arg(format!("/DAppVersion={version}"))
         .arg(format!("/DArch={}", arch.name))
-        .arg(format!("/DSourceExe={}", exe.display()))
+        .arg(format!("/DSourceExe={}", artifacts.exe.display()))
         .arg(format!("/O{}", dist.display()));
+    if let Some(syncd) = artifacts.syncd_exe
+        && syncd.is_file()
+    {
+        println!("bundling arke-syncd into installer: {}", syncd.display());
+        cmd.arg(format!("/DSyncdExe={}", syncd.display()));
+    }
+    if let Some(shell_ext) = artifacts.shell_ext_dll
+        && shell_ext.is_file()
+    {
+        println!(
+            "bundling shell extension into installer: {}",
+            shell_ext.display()
+        );
+        cmd.arg(format!("/DShellExtDll={}", shell_ext.display()));
+    }
+    if let Some(msi) = &winfsp_msi {
+        println!(
+            "bundling WinFsp driver MSI into installer: {}",
+            msi.display()
+        );
+        cmd.arg(format!("/DWinFspMsi={}", msi.display()));
+    } else {
+        println!(
+            "(WinFsp MSI not found for {}: installer built without bundled WinFsp driver)",
+            arch.name
+        );
+    }
     if let Some(dll) = &tdjson {
         println!("bundling TDLib into installer: {}", dll.display());
         cmd.arg(format!("/DTdJsonDll={}", dll.display()));
@@ -1271,9 +1378,32 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
         "arc-drive",
     ]);
     // Linux plays Quick Look's videos in a program of its own, which links GStreamer and goes
-    // next to `arke` (crates/video-host).
+    // next to `arke` (crates/video-host). Windows releases also build `arke-syncd` and the
+    // Out-of-Process File Explorer Shell Extension DLL (`arke_shell_ext.dll`).
     if linux {
         command.args(["-p", "arke-video-host", "--bin", "arke-video-host"]);
+    } else {
+        command.args([
+            "-p",
+            "arke-syncd",
+            "--bin",
+            "arke-syncd",
+            "-p",
+            "arke-shell-ext",
+            "--lib",
+        ]);
+        if std::env::var_os("ARKE_WINFSP_FEATURE").is_some()
+            || std::env::var_os("WINFSP_SDK").is_some()
+        {
+            command.args(["--features", "arke-syncd/winfsp"]);
+        } else {
+            // Without the feature `arke-syncd` can never mount the drive, even with the driver
+            // installed: a release must not ship that.
+            ensure!(
+                std::env::var_os("ARKE_REQUIRE_SETUP").is_none(),
+                "ARKE_REQUIRE_SETUP needs ARKE_WINFSP_FEATURE=1 (or WINFSP_SDK) so arke-syncd is built with the winfsp feature"
+            );
+        }
     }
     for arch in &arches {
         command.args(["--target", arch.target]);
@@ -1297,42 +1427,12 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
             packaged.extend(package_linux(&version, arch, &program, &dist)?);
             continue;
         }
-        let file_name = exe_name(&version, arch);
-        let exe = dist.join(&file_name);
-        let built = target_dir
-            .join(arch.target)
-            .join(profile)
-            .join("arc-drive.exe");
-        std::fs::copy(&built, &exe)
-            .with_context(|| format!("copying {} to {}", built.display(), exe.display()))?;
-        let (hash, len) = write_sha256(&exe)?;
-        println!(
-            "done: {} ({:.1} MB, SHA-256 {hash})",
-            exe.display(),
-            len as f64 / 1_048_576.0
-        );
-        packaged.push(exe.clone());
-        // Its symbols, from the same link: only these match this exe's offsets.
-        let pdb = dist.join(pdb_name(&version, arch));
-        let built_pdb = built.with_file_name("arc_drive.pdb");
-        std::fs::copy(&built_pdb, &pdb)
-            .with_context(|| format!("copying {} to {}", built_pdb.display(), pdb.display()))?;
-        match iscc() {
-            Some(iscc) => {
-                let setup = build_setup(&iscc, &version, arch, &exe, &dist)?;
-                let (hash, len) = write_sha256(&setup)?;
-                println!(
-                    "done: {} ({:.1} MB, SHA-256 {hash})",
-                    setup.display(),
-                    len as f64 / 1_048_576.0
-                );
-                packaged.push(setup);
-            }
-            None if std::env::var_os("ARKE_REQUIRE_SETUP").is_some() => {
-                bail!("Inno Setup not found (install it or set ISCC)")
-            }
-            None => println!("(Inno Setup not found: no installer)"),
-        }
+        packaged.extend(package_windows_arch(
+            &version,
+            arch,
+            &target_dir.join(arch.target).join(profile),
+            &dist,
+        )?);
     }
     let notes_path = dist.join(format!("arke-{version}.md"));
     std::fs::write(&notes_path, release_notes(channel, &version))
@@ -1343,6 +1443,63 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
         println!("(release.toml has no repo set: this build won't check for updates)");
     }
     Ok((version, packaged))
+}
+
+fn package_windows_arch(
+    version: &str,
+    arch: Arch,
+    built_dir: &Path,
+    dist: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut packaged = Vec::new();
+    let file_name = exe_name(version, arch);
+    let exe = dist.join(&file_name);
+    let built = built_dir.join("arc-drive.exe");
+    std::fs::copy(&built, &exe)
+        .with_context(|| format!("copying {} to {}", built.display(), exe.display()))?;
+    let (hash, len) = write_sha256(&exe)?;
+    println!(
+        "done: {} ({:.1} MB, SHA-256 {hash})",
+        exe.display(),
+        len as f64 / 1_048_576.0
+    );
+    packaged.push(exe.clone());
+    // Its symbols, from the same link: only these match this exe's offsets.
+    let pdb = dist.join(pdb_name(version, arch));
+    let built_pdb = built.with_file_name("arc_drive.pdb");
+    std::fs::copy(&built_pdb, &pdb)
+        .with_context(|| format!("copying {} to {}", built_pdb.display(), pdb.display()))?;
+    let built_syncd = built_dir.join("arke-syncd.exe");
+    let built_shell_ext = built_dir.join("arke_shell_ext.dll");
+    match iscc() {
+        Some(iscc) => {
+            let setup = build_setup(
+                &iscc,
+                version,
+                arch,
+                WindowsSetupArtifacts {
+                    exe: &exe,
+                    syncd_exe: built_syncd.is_file().then_some(built_syncd.as_path()),
+                    shell_ext_dll: built_shell_ext
+                        .is_file()
+                        .then_some(built_shell_ext.as_path()),
+                },
+                dist,
+            )?;
+            let (hash, len) = write_sha256(&setup)?;
+            println!(
+                "done: {} ({:.1} MB, SHA-256 {hash})",
+                setup.display(),
+                len as f64 / 1_048_576.0
+            );
+            packaged.push(setup);
+        }
+        None if std::env::var_os("ARKE_REQUIRE_SETUP").is_some() => {
+            bail!("Inno Setup not found (install it or set ISCC)")
+        }
+        None => println!("(Inno Setup not found: no installer)"),
+    }
+    Ok(packaged)
 }
 
 /// What `cargo xtask build` left in dist/ for this version: the exes `--arch` asks for, and the
@@ -2201,6 +2358,57 @@ mod tests {
         assert_eq!(
             trusted_comment("arke-0.9.0.exe", "0.9.0"),
             "file:arke-0.9.0.exe version:0.9.0"
+        );
+    }
+
+    #[test]
+    fn winfsp_msi_fallback_never_picks_another_architectures_installer() {
+        assert!(winfsp_msi_name_fits("winfsp-2.1.25156.msi", "x64"));
+        assert!(winfsp_msi_name_fits("winfsp-arm64.msi", "arm64"));
+        assert!(!winfsp_msi_name_fits("winfsp-arm64.msi", "x64"));
+        assert!(!winfsp_msi_name_fits("WinFsp-x64.msi", "arm64"));
+        assert!(!winfsp_msi_name_fits("other-2.1.msi", "x64"));
+    }
+
+    #[test]
+    fn installer_script_bundles_winfsp_syncd_shell_ext_startup_and_clean_uninstall() {
+        let iss = std::fs::read_to_string(root().join("installer").join("arke.iss")).unwrap();
+        for required in [
+            "CloseApplicationsFilter=arc-drive.exe,arke-syncd.exe",
+            "DestName: \"arke-syncd.exe\"",
+            "DestName: \"arke_shell_ext.dll\"",
+            "DestName: \"winfsp.msi\"",
+            "function IsWinFspInstalled",
+            "msiexec.exe",
+            "/qn /norestart",
+            r#"Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ArkeSyncd""#,
+            "regsvr32.exe",
+            "ShellExec('runas'",
+            "ExecAsOriginalUser",
+            "StopSyncDaemonCleanly(False)",
+            "StopSyncDaemonCleanly(True)",
+            "UnregisterShellExtension(True, not UninstallSilent)",
+            "prepare-uninstall",
+        ] {
+            assert!(
+                iss.contains(required),
+                "installer/arke.iss is missing required Ticket 10 directive: {required}"
+            );
+        }
+        let before = |first: &str, second: &str| {
+            assert!(
+                iss.find(first)
+                    .zip(iss.find(second))
+                    .is_some_and(|(a, b)| a < b),
+                "expected `{first}` before `{second}` in installer/arke.iss"
+            );
+        };
+        // Upgrade: ARC Drive lets go of the drive before the daemon unmounts it.
+        before("'--quit'", "if not StopSyncDaemonCleanly(False)");
+        // Uninstall: the settings question comes before anything is torn down.
+        before(
+            "CustomMessage('KeepSettings'), mbConfirmation",
+            "if not StopSyncDaemonCleanly(True)",
         );
     }
 }

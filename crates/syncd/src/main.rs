@@ -3,8 +3,13 @@
 //! Usage:
 //! ```text
 //! arke-syncd [run] [--pipe <endpoint>] [--account-dir <path>]
-//! arke-syncd status | pause | resume | shutdown [--pipe <endpoint>]
+//! arke-syncd status | pause | resume | shutdown | prepare-uninstall [--pipe <endpoint>]
+//! arke-syncd install-startup [--exe <path>] | uninstall-startup
 //! ```
+
+// No console window in release builds (started silently on Windows user sign-in via HKCU\...\Run);
+// debug builds keep one for developer logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -19,6 +24,9 @@ use arke_syncd::daemon::{
     DEFAULT_SYNC_TICK, IdleBackend, LiveTelegramBackend, SyncBackend, SyncDaemon,
 };
 use arke_syncd::folder_sync::{LocalFolderSyncManager, TelegramFolderSyncBackend};
+use arke_syncd::lifecycle::{
+    DEFAULT_GRACEFUL_STOP_TIMEOUT, StopOutcome, graceful_stop_daemon, load_configured_drive_letter,
+};
 use arke_syncd::mount::{MountManager, SystemDriveProbe, UnavailableWinFspMounter, VolumeMounter};
 use arke_syncd::proto::ConnectionState;
 use arke_syncd::server::IpcServer;
@@ -34,6 +42,9 @@ enum ClientCommand {
     Pause,
     Resume,
     Shutdown,
+    PrepareUninstall,
+    InstallStartup,
+    UninstallStartup,
 }
 
 impl ClientCommand {
@@ -43,6 +54,9 @@ impl ClientCommand {
             "pause" => Some(Self::Pause),
             "resume" => Some(Self::Resume),
             "shutdown" => Some(Self::Shutdown),
+            "prepare-uninstall" => Some(Self::PrepareUninstall),
+            "install-startup" => Some(Self::InstallStartup),
+            "uninstall-startup" => Some(Self::UninstallStartup),
             _ => None,
         }
     }
@@ -230,15 +244,18 @@ fn run_daemon(args: &[String]) -> ExitCode {
         ));
         daemon.attach_smart_sync_manager(smart_sync);
         daemon.attach_mount_manager(bundle.mount);
-        if let Err(err) = daemon.set_drive_letter(None) {
-            log::info!("arke-syncd startup virtual drive auto-mount skipped: {err}");
-        }
+        daemon.set_account_dir(account_dir.clone());
+        let preferred_letter = load_configured_drive_letter(
+            &account_dir,
+            arke_platform::paths::settings_file().as_deref(),
+        );
+        daemon.enable_auto_mount(preferred_letter);
     }
     let server = IpcServer::new(Arc::clone(&daemon), &endpoint);
     log::info!("arke-syncd listening on {endpoint}");
 
     let res = server.run();
-    daemon.shutdown(Duration::from_secs(3));
+    daemon.shutdown(Duration::from_secs(15));
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => fail(&format!("IPC server exited with error: {err}")),
@@ -247,6 +264,29 @@ fn run_daemon(args: &[String]) -> ExitCode {
 
 fn run_client_cmd(cmd: ClientCommand, args: &[String]) -> ExitCode {
     let endpoint = arg_value(args, "--pipe").map_or_else(default_endpoint, str::to_owned);
+    match cmd {
+        ClientCommand::PrepareUninstall => return run_prepare_uninstall(&endpoint),
+        ClientCommand::InstallStartup => return run_install_startup(args),
+        ClientCommand::UninstallStartup => return run_uninstall_startup(),
+        ClientCommand::Shutdown => {
+            return match graceful_stop_daemon(&endpoint, DEFAULT_GRACEFUL_STOP_TIMEOUT) {
+                Ok(StopOutcome::Stopped) => {
+                    write_out("stopped cleanly");
+                    ExitCode::SUCCESS
+                }
+                Ok(StopOutcome::NotRunning) => {
+                    write_out("not running");
+                    ExitCode::SUCCESS
+                }
+                Ok(StopOutcome::TimedOut) => {
+                    fail("timed out waiting for arke-syncd to finish shutdown")
+                }
+                Err(err) => fail(&format!("shutdown failed: {err}")),
+            };
+        }
+        ClientCommand::Status | ClientCommand::Pause | ClientCommand::Resume => {}
+    }
+
     let mut client = match SyncClient::connect(&endpoint, DEFAULT_CONNECT_TIMEOUT) {
         Ok(c) => c,
         Err(err) => return fail(&format!("cannot connect to {endpoint}: {err}")),
@@ -276,13 +316,85 @@ fn run_client_cmd(cmd: ClientCommand, args: &[String]) -> ExitCode {
             }
             Err(err) => fail(&format!("resume failed: {err}")),
         },
-        ClientCommand::Shutdown => match client.shutdown() {
-            Ok(()) => {
-                write_out("shutting down");
+        ClientCommand::Shutdown
+        | ClientCommand::PrepareUninstall
+        | ClientCommand::InstallStartup
+        | ClientCommand::UninstallStartup => ExitCode::SUCCESS,
+    }
+}
+
+fn run_prepare_uninstall(endpoint: &str) -> ExitCode {
+    let stop_res = graceful_stop_daemon(endpoint, DEFAULT_GRACEFUL_STOP_TIMEOUT);
+    let startup_res = {
+        #[cfg(windows)]
+        {
+            arke_syncd::lifecycle::remove_startup_registration(
+                &arke_syncd::lifecycle::Win32RunKeyRegistry,
+            )
+            .map_err(|err| err.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            Ok::<(), String>(())
+        }
+    };
+    match (stop_res, startup_res) {
+        (Ok(StopOutcome::Stopped | StopOutcome::NotRunning), Ok(())) => {
+            write_out("prepared for uninstall");
+            ExitCode::SUCCESS
+        }
+        (Ok(StopOutcome::TimedOut), _) => {
+            fail("timed out waiting for arke-syncd to unmount and exit")
+        }
+        (Err(err), _) => fail(&format!("failed to stop arke-syncd cleanly: {err}")),
+        (_, Err(err)) => fail(&format!("failed to remove startup registration: {err}")),
+    }
+}
+
+fn run_install_startup(args: &[String]) -> ExitCode {
+    #[cfg(windows)]
+    {
+        let exe_path = match arg_value(args, "--exe") {
+            Some(raw) => PathBuf::from(raw),
+            None => match std::env::current_exe() {
+                Ok(p) => p,
+                Err(err) => return fail(&format!("cannot resolve arke-syncd.exe path: {err}")),
+            },
+        };
+        match arke_syncd::lifecycle::install_startup_registration(
+            &arke_syncd::lifecycle::Win32RunKeyRegistry,
+            &exe_path,
+        ) {
+            Ok(cmd) => {
+                write_out(&format!("registered startup: {cmd}"));
                 ExitCode::SUCCESS
             }
-            Err(err) => fail(&format!("shutdown failed: {err}")),
-        },
+            Err(err) => fail(&format!("startup registration failed: {err}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_uninstall_startup() -> ExitCode {
+    #[cfg(windows)]
+    {
+        match arke_syncd::lifecycle::remove_startup_registration(
+            &arke_syncd::lifecycle::Win32RunKeyRegistry,
+        ) {
+            Ok(()) => {
+                write_out("startup registration removed");
+                ExitCode::SUCCESS
+            }
+            Err(err) => fail(&format!("startup unregistration failed: {err}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ExitCode::SUCCESS
     }
 }
 
@@ -299,7 +411,7 @@ fn main() -> ExitCode {
         Some(raw) => match ClientCommand::parse(raw) {
             Some(cmd) => run_client_cmd(cmd, &args),
             None => fail(&format!(
-                "unknown subcommand '{raw}' (expected run | status | pause | resume | shutdown)"
+                "unknown subcommand '{raw}' (expected run | status | pause | resume | shutdown | prepare-uninstall | install-startup | uninstall-startup)"
             )),
         },
     }

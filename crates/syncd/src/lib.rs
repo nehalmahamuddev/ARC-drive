@@ -16,6 +16,7 @@ pub mod daemon;
 pub mod folder_sync;
 pub mod guard;
 pub mod ignore;
+pub mod lifecycle;
 pub mod mount;
 pub mod proto;
 pub mod sec;

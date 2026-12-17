@@ -47,7 +47,7 @@ const PIPE_BUF_BYTES: u32 = 64 * 1024;
 /// Keepalive ping interval on idle `Subscribe` streams (also detects disconnected clients promptly).
 const SUBSCRIBE_PING_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum time a remote `Shutdown` command waits for the final `Manifest` flush.
-const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// IPC server exposing [`SyncDaemon`] over a local authenticated pipe/socket.
 pub struct IpcServer {
@@ -273,7 +273,7 @@ trait ClientStream: Read + Write {
     fn peer_gone(&self) -> bool;
 }
 
-// ─── Windows Named Pipe transport ──────────────────────────────────────────
+// â”€â”€â”€ Windows Named Pipe transport â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[cfg(windows)]
 struct WinListener {
@@ -485,7 +485,7 @@ fn identify_pipe_client(pipe: &OwnedHandle) -> Option<String> {
     token_user_sid(owned.0)
 }
 
-// ─── Non-Windows Unix domain socket transport ──────────────────────────────
+// â”€â”€â”€ Non-Windows Unix domain socket transport â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[cfg(not(windows))]
 impl IpcServer {
@@ -2040,6 +2040,178 @@ mod tests {
             release.store(true, Ordering::SeqCst);
             let _ = bg.join();
         }
+        Ok(())
+    }
+
+    struct LifecycleBackend {
+        state: parking_lot::Mutex<ConnectionState>,
+        flushes: AtomicUsize,
+        trash_sweeps: AtomicUsize,
+    }
+
+    impl SyncBackend for LifecycleBackend {
+        fn connection_state(&self) -> ConnectionState {
+            self.state.lock().clone()
+        }
+        fn pending_uploads(&self) -> u64 {
+            0
+        }
+        fn tick_sync(&self, _paused: &AtomicBool) -> Result<TickOutcome, SyncError> {
+            Ok(TickOutcome::Idle)
+        }
+        fn flush_manifest(&self) -> Result<(), SyncError> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn purge_expired_trash(&self) -> Result<crate::daemon::TrashSweepOutcome, SyncError> {
+            self.trash_sweeps.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::daemon::TrashSweepOutcome::Completed { purged: 0 })
+        }
+    }
+
+    #[test]
+    fn auto_remounts_configured_letter_when_signed_in_and_graceful_stop_unmounts_without_deletes()
+    -> io::Result<()> {
+        use crate::lifecycle::{StopOutcome, graceful_stop_daemon, load_configured_drive_letter};
+        use crate::mount::{DriveLetter, MountError, MountManager, MountedVolume, VolumeMounter};
+        use crate::vfs::ArcDriveVfs;
+
+        struct CountedVol {
+            letter: DriveLetter,
+            mask: Arc<std::sync::atomic::AtomicU32>,
+            unmounts: Arc<AtomicUsize>,
+        }
+        impl MountedVolume for CountedVol {
+            fn drive_letter(&self) -> DriveLetter {
+                self.letter
+            }
+            fn unmount(self: Box<Self>) -> Result<(), MountError> {
+                self.mask.fetch_and(!self.letter.bit(), Ordering::SeqCst);
+                self.unmounts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        struct CountedMounter(Arc<std::sync::atomic::AtomicU32>, Arc<AtomicUsize>);
+        impl VolumeMounter for CountedMounter {
+            fn mount(
+                &self,
+                letter: DriveLetter,
+                _vfs: Arc<ArcDriveVfs>,
+            ) -> Result<Box<dyn MountedVolume>, MountError> {
+                self.0.fetch_or(letter.bit(), Ordering::SeqCst);
+                Ok(Box::new(CountedVol {
+                    letter,
+                    mask: Arc::clone(&self.0),
+                    unmounts: Arc::clone(&self.1),
+                }))
+            }
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let backend = Arc::new(LifecycleBackend {
+            state: parking_lot::Mutex::new(ConnectionState::SignedOut { expired: false }),
+            flushes: AtomicUsize::new(0),
+            trash_sweeps: AtomicUsize::new(0),
+        });
+        let mask = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let unmounts = Arc::new(AtomicUsize::new(0));
+        let mount = MountManager::new(
+            ArcDriveVfs::new(Arc::new(shell_test_fakes::EmptyVfsBackend)),
+            Arc::new(CountedMounter(Arc::clone(&mask), Arc::clone(&unmounts))),
+            Arc::new(shell_test_fakes::FakeProbe(Arc::clone(&mask))),
+        );
+
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(25),
+        );
+        daemon.attach_mount_manager(mount);
+        daemon.set_account_dir(tmp.path().to_path_buf());
+        daemon.enable_auto_mount(Some('G'));
+
+        assert_eq!(daemon.status().mounted_drive, None);
+
+        *backend.state.lock() = ConnectionState::Connected {
+            account_label: "@boot_user".to_owned(),
+        };
+        daemon.wake();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && daemon.status().mounted_drive.is_none() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(daemon.status().mounted_drive.as_deref(), Some(r"G:\"));
+        // The automatic mount never rewrites the persisted preference...
+        assert_eq!(load_configured_drive_letter(tmp.path(), None), None);
+        // ...only an explicit user choice does, and it remounts on the new letter.
+        daemon
+            .set_drive_letter(Some('H'))
+            .map_err(io::Error::other)?;
+        assert_eq!(daemon.status().mounted_drive.as_deref(), Some(r"H:\"));
+        assert_eq!(load_configured_drive_letter(tmp.path(), None), Some('H'));
+
+        let ep = unique_endpoint("graceful_stop_unmount")?;
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+        let trash_before = backend.trash_sweeps.load(Ordering::SeqCst);
+
+        assert_eq!(
+            graceful_stop_daemon(&ep.endpoint, Duration::from_secs(3))?,
+            StopOutcome::Stopped
+        );
+        let _ = handle.join();
+        assert_eq!(unmounts.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.trash_sweeps.load(Ordering::SeqCst), trash_before);
+        assert!(daemon.is_shutting_down());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_auto_mount_is_attempted_once_per_session_without_error_spam() -> io::Result<()> {
+        use crate::mount::{DriveLetter, MountError, MountManager, MountedVolume, VolumeMounter};
+        use crate::vfs::ArcDriveVfs;
+
+        struct FailingMounter(Arc<AtomicUsize>);
+        impl VolumeMounter for FailingMounter {
+            fn mount(
+                &self,
+                _letter: DriveLetter,
+                _vfs: Arc<ArcDriveVfs>,
+            ) -> Result<Box<dyn MountedVolume>, MountError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(MountError::DriverUnavailable("WinFsp missing".to_owned()))
+            }
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let backend = Arc::new(LifecycleBackend {
+            state: parking_lot::Mutex::new(ConnectionState::Connected {
+                account_label: "@boot_user".to_owned(),
+            }),
+            flushes: AtomicUsize::new(0),
+            trash_sweeps: AtomicUsize::new(0),
+        });
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mask = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mount = MountManager::new(
+            ArcDriveVfs::new(Arc::new(shell_test_fakes::EmptyVfsBackend)),
+            Arc::new(FailingMounter(Arc::clone(&attempts))),
+            Arc::new(shell_test_fakes::FakeProbe(mask)),
+        );
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(10),
+        );
+        daemon.attach_mount_manager(mount);
+        daemon.set_account_dir(tmp.path().to_path_buf());
+        daemon.enable_auto_mount(Some('G'));
+        for _ in 0..20 {
+            daemon.wake();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(daemon.error_logs().len(), 1);
+        daemon.shutdown(Duration::from_secs(1));
         Ok(())
     }
 }

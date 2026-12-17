@@ -4,7 +4,7 @@
 //! snapshots, subscriber broadcast fan-out, and graceful `Manifest` flush on shutdown.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -575,12 +575,21 @@ pub struct SyncDaemon {
     safety_guard: Arc<SafetyGuard>,
     vfs: Mutex<Option<Arc<ArcDriveVfs>>>,
     mount: Mutex<Option<Arc<MountManager>>>,
+    account_dir: Mutex<Option<PathBuf>>,
     preferred_drive_letter: Mutex<Option<DriveLetter>>,
+    auto_mount_when_signed_in: AtomicBool,
+    /// Whether the single automatic mount for the current signed-in session was already tried.
+    auto_mount_attempted: AtomicBool,
+    user_unmounted: AtomicBool,
+    /// Serializes every mount-state change (user `SetDriveLetter`, unmount, automatic mount,
+    /// shutdown unmount) so they can never interleave or clobber each other's decisions.
+    mount_op_lock: Mutex<()>,
     writeback: Mutex<Option<Arc<WritebackCoordinator>>>,
     folder_sync: Mutex<Option<Arc<LocalFolderSyncManager>>>,
     smart_sync: Mutex<Option<Arc<SmartSyncManager>>>,
     paused: AtomicBool,
     shutting_down: AtomicBool,
+    shutdown_complete: AtomicBool,
     inner: Mutex<DaemonInner>,
     cmd_tx: flume::Sender<LoopCmd>,
 }
@@ -626,12 +635,18 @@ impl SyncDaemon {
             safety_guard: Arc::clone(&safety_guard),
             vfs: Mutex::new(None),
             mount: Mutex::new(None),
+            account_dir: Mutex::new(None),
             preferred_drive_letter: Mutex::new(None),
+            auto_mount_when_signed_in: AtomicBool::new(false),
+            auto_mount_attempted: AtomicBool::new(false),
+            user_unmounted: AtomicBool::new(false),
+            mount_op_lock: Mutex::new(()),
             writeback: Mutex::new(None),
             folder_sync: Mutex::new(None),
             smart_sync: Mutex::new(None),
             paused: AtomicBool::new(initially_paused),
             shutting_down: AtomicBool::new(false),
+            shutdown_complete: AtomicBool::new(false),
             inner: Mutex::new(DaemonInner {
                 status: initial,
                 last_error_sticky: false,
@@ -1388,13 +1403,103 @@ impl SyncDaemon {
         }
     }
 
+    /// Attaches the per-account directory so drive-letter preferences persist across restarts
+    /// and Windows sign-ins (`daemon_config.json`).
+    pub fn set_account_dir(&self, account_dir: PathBuf) {
+        *self.account_dir.lock() = Some(account_dir);
+    }
+
+    /// Configures `preferred` as the target ARC Drive letter and enables automatic mounting
+    /// whenever the account is signed in (including immediately on startup if already signed in,
+    /// or as soon as TDLib finishes authenticating after Windows sign-in).
+    pub fn enable_auto_mount(&self, preferred: Option<char>) {
+        let _op = self.mount_op_lock.lock();
+        let normalized = crate::lifecycle::normalize_preferred_letter(preferred);
+        *self.preferred_drive_letter.lock() = normalized.and_then(|ch| DriveLetter::new(ch).ok());
+        self.user_unmounted.store(false, Ordering::SeqCst);
+        self.auto_mount_attempted.store(false, Ordering::SeqCst);
+        self.auto_mount_when_signed_in.store(true, Ordering::SeqCst);
+        // The loop thread performs the mount (serialized, once per signed-in session) as soon as
+        // it observes a signed-in connection; waking it avoids a second thread racing it.
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+    }
+
+    /// Mounts the configured letter once per signed-in session. Never rewrites
+    /// `daemon_config.json`, never overrides an explicit user unmount, and does not retry (or
+    /// re-log a failure) on every sync tick; signing out and back in re-arms it.
+    fn maybe_auto_mount_if_signed_in(&self) {
+        if !self.auto_mount_when_signed_in.load(Ordering::SeqCst)
+            || self.user_unmounted.load(Ordering::SeqCst)
+            || self.shutting_down.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let is_signed_in = matches!(
+            self.backend.connection_state(),
+            ConnectionState::Connected { .. }
+                | ConnectionState::Offline {
+                    has_cached_session: true,
+                }
+        );
+        if !is_signed_in {
+            self.auto_mount_attempted.store(false, Ordering::SeqCst);
+            return;
+        }
+        if self.auto_mount_attempted.load(Ordering::SeqCst) {
+            return;
+        }
+        let _op = self.mount_op_lock.lock();
+        if self.user_unmounted.load(Ordering::SeqCst)
+            || self.shutting_down.load(Ordering::SeqCst)
+            || self.auto_mount_attempted.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let already_mounted = self
+            .mount
+            .lock()
+            .as_ref()
+            .is_some_and(|mgr| mgr.mounted_drive_letter().is_some());
+        if already_mounted {
+            return;
+        }
+        let preferred = *self.preferred_drive_letter.lock();
+        if let Err(err) = self.mount_locked(preferred) {
+            log::info!("arke-syncd auto-mount failed: {err}");
+        }
+    }
+
     /// Mounts or cleanly remounts the virtual drive on `letter` (or auto-selects when `None`).
+    /// Persists the choice for later sign-ins.
     pub fn set_drive_letter(&self, letter: Option<char>) -> Result<(), SyncError> {
         let parsed = letter
             .map(DriveLetter::new)
             .transpose()
             .map_err(|err| SyncError::Backend(err.to_string()))?;
+        if parsed.is_some_and(|l| l.as_char() == 'C') {
+            return Err(SyncError::Backend(
+                "C: is the system drive and cannot host the ARC Drive volume".to_owned(),
+            ));
+        }
+        let _op = self.mount_op_lock.lock();
         *self.preferred_drive_letter.lock() = parsed;
+        self.user_unmounted.store(false, Ordering::SeqCst);
+        // An explicit choice supersedes the pending automatic mount for this session.
+        self.auto_mount_attempted.store(true, Ordering::SeqCst);
+        let account_dir = self.account_dir.lock().clone();
+        if let Some(dir) = account_dir
+            && let Err(err) = crate::lifecycle::save_configured_drive_letter(
+                &dir,
+                parsed.map(DriveLetter::as_char),
+            )
+        {
+            log::warn!("arke-syncd failed to persist preferred drive letter: {err}");
+        }
+        self.mount_locked(parsed)
+    }
+
+    /// Remounts on `parsed`; the caller holds `mount_op_lock`.
+    fn mount_locked(&self, parsed: Option<DriveLetter>) -> Result<(), SyncError> {
         let manager =
             self.mount.lock().clone().ok_or_else(|| {
                 SyncError::Backend("virtual drive mounter not configured".to_owned())
@@ -1422,6 +1527,8 @@ impl SyncDaemon {
     /// Cleanly unmounts the virtual drive without touching cloud data or `Trash`, immediately
     /// pausing virtual drive sync under the unmount protection guard.
     pub fn unmount_drive(&self) -> Result<(), SyncError> {
+        let _op = self.mount_op_lock.lock();
+        self.user_unmounted.store(true, Ordering::SeqCst);
         let manager = self.mount.lock().clone();
         let was_mounted = manager
             .as_ref()
@@ -1470,12 +1577,23 @@ impl SyncDaemon {
     /// Requests a graceful shutdown: halts the sync loop, flushes pending `Manifest` changes once,
     /// broadcasts [`DaemonEvent::ShuttingDown`], and waits up to `timeout` for completion.
     pub fn shutdown(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         if self.shutting_down.swap(true, Ordering::SeqCst) {
+            // A shutdown is already in flight (e.g. requested over IPC): still wait for it to
+            // finish so the process never exits mid-unmount or mid-flush.
+            self.wait_shutdown_complete(deadline);
             return;
         }
         let (done_tx, done_rx) = flume::bounded(1);
         if self.cmd_tx.send(LoopCmd::Shutdown(done_tx)).is_ok() {
             let _ = done_rx.recv_timeout(timeout);
+        }
+        self.wait_shutdown_complete(deadline);
+    }
+
+    fn wait_shutdown_complete(&self, deadline: Instant) {
+        while !self.shutdown_complete.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1503,6 +1621,8 @@ impl SyncDaemon {
                     // Verify virtual volume health: an unexpected external unmount/disconnect
                     // pauses virtual-drive sync immediately without deleting Manifest or Trash.
                     self.check_virtual_drive_health();
+                    // Automatically remount the user's configured ARC Drive letter once signed in.
+                    self.maybe_auto_mount_if_signed_in();
 
                     // Settle any debounced VFS writes into the durable Upload Queue when the
                     // virtual volume is not paused by the safety guard.
@@ -1526,6 +1646,9 @@ impl SyncDaemon {
                         self.run_trash_sweep(&mut last_trash_sweep);
                     }
                     let tick_res = self.backend.tick_sync(&self.paused);
+                    // Authentication may have just completed inside this tick: mount right away
+                    // instead of waiting for the next one.
+                    self.maybe_auto_mount_if_signed_in();
                     let fs_mgr = self.folder_sync.lock().clone();
                     if let Some(fs_mgr) = fs_mgr {
                         let report = fs_mgr.sync_once(true);
@@ -1645,23 +1768,25 @@ impl SyncDaemon {
     }
 
     fn finish_shutdown(&self) {
+        // Unmount the WinFsp volume first so it is released cleanly even if later steps are slow;
+        // none of this deletes anything from the Drive Channel or Trash.
+        {
+            let _op = self.mount_op_lock.lock();
+            if let Some(mgr) = self.mount.lock().clone()
+                && let Err(err) = mgr.unmount()
+            {
+                log::warn!("arke-syncd virtual drive unmount on shutdown failed: {err}");
+            }
+        }
         let wb = self.writeback.lock().clone();
         if let Some(wb) = wb {
             let _ = wb.flush_due();
-        }
-        let fs_mgr = self.folder_sync.lock().clone();
-        if let Some(fs_mgr) = fs_mgr {
-            let _ = fs_mgr.sync_once(false);
-        }
-        if let Some(mgr) = self.mount.lock().clone()
-            && let Err(err) = mgr.unmount()
-        {
-            log::warn!("arke-syncd virtual drive unmount on shutdown failed: {err}");
         }
         if let Err(err) = self.backend.flush_manifest() {
             log::warn!("arke-syncd manifest flush on shutdown failed: {err}");
         }
         self.broadcast(DaemonEvent::ShuttingDown);
+        self.shutdown_complete.store(true, Ordering::SeqCst);
     }
 
     fn refresh_status(&self, error_update: ErrorUpdate) {

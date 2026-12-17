@@ -55,6 +55,7 @@ arke-indexd = { path = "crates/indexd" }
 arke-notes = { path = "crates/notes" }
 arke-platform = { path = "crates/platform" }
 arke-remote = { path = "crates/remote" }
+arke-shell-ext = { path = "crates/shell-ext" }
 arke-syncd = { path = "crates/syncd" }
 arke-ui = { path = "crates/ui" }
 arke-video = { path = "crates/video" }

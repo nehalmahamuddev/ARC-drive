@@ -119,6 +119,19 @@ jobs:
           mv /tmp/package/tdjson.dll third_party/tdlib/win32-x64/tdjson.dll
           echo "$expected_dll  third_party/tdlib/win32-x64/tdjson.dll" | sha256sum -c -
           rm -rf /tmp/tdlib-win32-x64.tgz /tmp/package
+      # WinFsp (virtual drive kernel driver) MSI bundled into every installer (one MSI covers x64 and
+      # ARM64), and installed on the runner with its developer files so `arke-syncd` is built with
+      # the `winfsp` feature (otherwise the daemon could never mount the drive).
+      - name: fetch WinFsp
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi"
+          expected="073a70e00f77423e34bed98b86e600def93393ba5822204fac57a29324db9f7a"
+          mkdir -p third_party/winfsp
+          curl -fsSL "$url" -o third_party/winfsp/winfsp.msi
+          echo "$expected  third_party/winfsp/winfsp.msi" | sha256sum -c -
+          msiexec //i "$(cygpath -w "$PWD/third_party/winfsp/winfsp.msi")" //qn //norestart INSTALLLEVEL=1000
       - name: build
         shell: bash
         env:
@@ -126,6 +139,7 @@ jobs:
           NUMBER: ${{ steps.version.outputs.number }}
           ARCH: ${{ matrix.arch }}
           ARKE_REQUIRE_SETUP: "1"
+          ARKE_WINFSP_FEATURE: "1"
         run: |
           args=("$CHANNEL" --arch "$ARCH")
           if [ -n "$NUMBER" ]; then args+=(--number "$NUMBER"); fi

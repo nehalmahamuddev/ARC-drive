@@ -256,12 +256,17 @@ pub(crate) enum Shortcut {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     QuitArke,
+    /// Stop `arke-syncd`, unmount the WinFsp virtual volume cleanly without touching Drive Channel
+    /// or Trash, and remove the current-user sign-in startup registration.
+    StopSyncDaemon,
     RemoveService,
     /// Hand folders back to File Explorer; with kept settings, also turn the setting off in this
     /// file.
     RestoreFolderHandler {
         settings: Option<PathBuf>,
     },
+    /// Unregister the Out-of-Process Windows File Explorer Shell Extension DLL and clean its icons.
+    UnregisterShellExtension,
     DeleteShortcut(Shortcut, PathBuf),
     ForgetPasswords,
     ClearJumpList,
@@ -288,6 +293,9 @@ pub(crate) fn plan(m: &Machine, keep_settings: bool) -> Vec<Step> {
     }
     let arke = |base: &PathBuf| base.join("ARC Drive");
     let mut steps = vec![Step::QuitArke];
+    if !m.sandbox {
+        steps.push(Step::StopSyncDaemon);
+    }
     if m.service {
         steps.push(Step::RemoveService);
     }
@@ -298,6 +306,9 @@ pub(crate) fn plan(m: &Machine, keep_settings: bool) -> Vec<Step> {
             .filter(|_| keep_settings)
             .map(|a| arke(a).join("settings.json")),
     });
+    if !m.sandbox {
+        steps.push(Step::UnregisterShellExtension);
+    }
     if let Some(appdata) = &m.appdata {
         // The installer's own Start menu shortcut goes with its uninstaller.
         if !m.setup {
@@ -343,7 +354,7 @@ fn plan_with_other_copy(m: &Machine, other: &Path) -> Vec<Step> {
             settings: m
                 .appdata
                 .as_ref()
-                .map(|a| a.join("Arke").join("settings.json")),
+                .map(|a| a.join("ARC Drive").join("settings.json")),
         });
     }
     if let Some(appdata) = &m.appdata {
@@ -384,7 +395,7 @@ pub(crate) fn check_folder(folder: &Path) -> Result<(), Refused> {
     let named_arke = folder
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("Arke"));
+        .is_some_and(|n| n.eq_ignore_ascii_case("Arke") || n.eq_ignore_ascii_case("ARC Drive"));
     let base = folder.parent().ok_or_else(refuse)?;
     let base_is_root = base.parent().is_none();
     let base_holds_profiles = base
@@ -515,8 +526,10 @@ pub(crate) fn label(step: &Step) -> String {
     let path = |p: &Path| p.display().to_string();
     match step {
         Step::QuitArke => t!("uninstall.step_quit"),
+        Step::StopSyncDaemon => t!("uninstall.step_sync_daemon"),
         Step::RemoveService => t!("uninstall.step_service"),
         Step::RestoreFolderHandler { .. } => t!("uninstall.step_takeover"),
+        Step::UnregisterShellExtension => t!("uninstall.step_shell_ext"),
         Step::DeleteShortcut(Shortcut::StartMenu, _) => t!("uninstall.step_start_menu"),
         Step::DeleteShortcut(Shortcut::Startup, _) => t!("uninstall.step_startup"),
         Step::ForgetPasswords => t!("uninstall.step_passwords"),
@@ -543,6 +556,18 @@ pub(crate) fn label(step: &Step) -> String {
 fn after_restore(step: Step, restore_failed: bool) -> Step {
     match step {
         Step::DeleteSettings(folder) if restore_failed => Step::KeepForRetry(folder),
+        other => other,
+    }
+}
+
+/// The step to run in place of `step`. While `arke-syncd` could not be stopped it may still have
+/// the data folder open and the virtual drive mounted: its data and settings folders stay for
+/// running the removal again instead of being deleted under it.
+fn after_sync_daemon(step: Step, sync_daemon_running: bool) -> Step {
+    match step {
+        Step::DeleteData(folder) | Step::DeleteSettings(folder) if sync_daemon_running => {
+            Step::KeepForRetry(folder)
+        }
         other => other,
     }
 }
@@ -575,6 +600,7 @@ fn run_step(step: &Step, exe: &Path) -> Outcome {
                 ),
             }
         }
+        Step::StopSyncDaemon => stop_sync_daemon_step(),
         Step::RemoveService => {
             match crate::platform::windows::run_elevated(exe, "--indexd uninstall") {
                 Ok(0) => Outcome::Done(None),
@@ -594,6 +620,7 @@ fn run_step(step: &Step, exe: &Path) -> Outcome {
             }
             Outcome::Done(None)
         }
+        Step::UnregisterShellExtension => unregister_shell_extension_step(exe),
         Step::DeleteShortcut(_, path) => {
             if !path.exists() {
                 return Outcome::Skipped(t!("uninstall.none").into_owned());
@@ -622,6 +649,130 @@ fn run_step(step: &Step, exe: &Path) -> Outcome {
                 |()| Outcome::Done(Some(t!("uninstall.exe_later").into_owned())),
             ),
         },
+    }
+}
+
+/// Cleanly stops `arke-syncd` (unmounting the WinFsp virtual drive and flushing `Manifest`
+/// without deleting any files in the `Drive Channel` or `Trash`) and removes its sign-in Run key.
+fn stop_sync_daemon_step() -> Outcome {
+    use arke_syncd::client::default_endpoint;
+    use arke_syncd::lifecycle::{
+        DEFAULT_GRACEFUL_STOP_TIMEOUT, StopOutcome, Win32RunKeyRegistry, graceful_stop_daemon,
+        is_startup_registered, remove_startup_registration,
+    };
+    let endpoint = default_endpoint();
+    // Read before removing, so a start-up entry that is removed here counts as work done.
+    let had_startup = is_startup_registered(&Win32RunKeyRegistry).unwrap_or(false);
+    let stop_res = graceful_stop_daemon(&endpoint, DEFAULT_GRACEFUL_STOP_TIMEOUT);
+    let startup_res = remove_startup_registration(&Win32RunKeyRegistry);
+    match (stop_res, startup_res) {
+        (Ok(StopOutcome::Stopped), Ok(())) => Outcome::Done(None),
+        (Ok(StopOutcome::NotRunning), Ok(())) if had_startup => Outcome::Done(None),
+        (Ok(StopOutcome::NotRunning), Ok(())) => {
+            Outcome::Skipped(t!("uninstall.none").into_owned())
+        }
+        (Ok(StopOutcome::TimedOut), _) => {
+            Outcome::Failed(t!("uninstall.syncd_timeout").into_owned())
+        }
+        (Err(err), _) => io_error(&err),
+        (_, Err(err)) => Outcome::Failed(err.to_string()),
+    }
+}
+
+/// Runs `regsvr32 /s /u <dll>` as administrator (one UAC prompt); `true` when it succeeded.
+fn unregister_machine_wide_elevated(dll: &Path) -> bool {
+    let system =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let regsvr32 = system.join("System32").join("regsvr32.exe");
+    let args = format!("/s /u \"{}\"", dll.display());
+    matches!(
+        crate::platform::windows::run_elevated(&regsvr32, &args),
+        Ok(0)
+    )
+}
+
+/// Returns `true` when any ARC Drive Shell Extension key exists under `hive` (including partial
+/// leftovers from an interrupted registration).
+fn has_shell_ext_keys(
+    reg: &dyn arke_shell_ext::registration::ShellRegistry,
+    hive: arke_shell_ext::registration::RegistryHive,
+) -> bool {
+    use arke_shell_ext::ids::{CLSID_CONTEXT_MENU, OverlayKind};
+    use arke_shell_ext::registration::{
+        appid_key_path, clsid_key_path, context_menu_key_paths, overlay_identifier_key_path,
+    };
+    if reg.key_exists(hive, &appid_key_path()).unwrap_or(false)
+        || reg
+            .key_exists(hive, &clsid_key_path(CLSID_CONTEXT_MENU))
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    if context_menu_key_paths()
+        .iter()
+        .any(|k| reg.key_exists(hive, k).unwrap_or(false))
+    {
+        return true;
+    }
+    OverlayKind::ALL.iter().any(|&kind| {
+        reg.key_exists(hive, &overlay_identifier_key_path(kind))
+            .unwrap_or(false)
+            || reg
+                .key_exists(hive, &clsid_key_path(kind.clsid()))
+                .unwrap_or(false)
+    })
+}
+
+/// Unregisters the Out-of-Process File Explorer Shell Extension DLL and removes its overlay icons.
+///
+/// Machine-wide (`HKLM`) registration, which Explorer needs for status overlays, can only be
+/// removed as administrator: when the direct attempt is refused, `regsvr32 /u` runs elevated.
+fn unregister_shell_extension_step(exe: &Path) -> Outcome {
+    use arke_shell_ext::registration::{
+        RegistryHive, Win32ShellRegistry, unregister_shell_extension,
+    };
+    let reg = Win32ShellRegistry;
+    let had_user = has_shell_ext_keys(&reg, RegistryHive::CurrentUser);
+    let had_machine = has_shell_ext_keys(&reg, RegistryHive::LocalMachine);
+    let user_res = unregister_shell_extension(&reg, RegistryHive::CurrentUser);
+    let machine_res = if had_machine {
+        unregister_shell_extension(&reg, RegistryHive::LocalMachine).or_else(|err| {
+            let dll = exe.parent().map(|dir| dir.join("arke_shell_ext.dll"));
+            if dll.is_some_and(|dll| unregister_machine_wide_elevated(&dll)) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        })
+    } else {
+        Ok(())
+    };
+    if let Some(icon_dir) = exe.parent().map(|dir| dir.join("shell-icons"))
+        && icon_dir.is_dir()
+    {
+        let _ = std::fs::remove_dir_all(&icon_dir);
+    }
+    if had_user || had_machine {
+        // SAFETY: notifies Windows Explorer to drop cached shell extension state.
+        unsafe {
+            windows::Win32::UI::Shell::SHChangeNotify(
+                windows::Win32::UI::Shell::SHCNE_ASSOCCHANGED,
+                windows::Win32::UI::Shell::SHCNF_IDLIST,
+                None,
+                None,
+            );
+        }
+    }
+    if let Err(err) = user_res {
+        return Outcome::Failed(err.to_string());
+    }
+    if let Err(err) = machine_res {
+        return Outcome::Failed(err.to_string());
+    }
+    if had_user || had_machine {
+        Outcome::Done(None)
+    } else {
+        Outcome::Skipped(t!("uninstall.none").into_owned())
     }
 }
 
@@ -750,13 +901,16 @@ pub(crate) fn run_cli(args: &[String]) -> std::process::ExitCode {
     }
     console::stdout(lead);
     let mut restore_failed = false;
+    let mut sync_daemon_running = false;
     let results: Vec<(Step, Outcome)> = steps
         .into_iter()
         .map(|step| {
-            let step = after_restore(step, restore_failed);
+            let step = after_sync_daemon(after_restore(step, restore_failed), sync_daemon_running);
             let outcome = run_step(&step, &machine.exe);
             restore_failed |= matches!(step, Step::RestoreFolderHandler { .. })
                 && matches!(outcome, Outcome::Failed(_));
+            sync_daemon_running |=
+                matches!(step, Step::StopSyncDaemon) && matches!(outcome, Outcome::Failed(_));
             console::stdout(&format!("{}\n", report_line(&step, &outcome)));
             (step, outcome)
         })
@@ -863,8 +1017,10 @@ mod tests {
             steps,
             vec![
                 Step::QuitArke,
+                Step::StopSyncDaemon,
                 Step::RemoveService,
                 Step::RestoreFolderHandler { settings: None },
+                Step::UnregisterShellExtension,
                 Step::DeleteShortcut(
                     Shortcut::StartMenu,
                     PathBuf::from(
@@ -879,8 +1035,8 @@ mod tests {
                 ),
                 Step::ForgetPasswords,
                 Step::ClearJumpList,
-                Step::DeleteData(PathBuf::from(r"C:\Users\me\AppData\Local\Arke")),
-                Step::DeleteSettings(PathBuf::from(r"C:\Users\me\AppData\Roaming\Arke")),
+                Step::DeleteData(PathBuf::from(r"C:\Users\me\AppData\Local\ARC Drive")),
+                Step::DeleteSettings(PathBuf::from(r"C:\Users\me\AppData\Roaming\ARC Drive")),
                 Step::DeleteExe(PathBuf::from(r"C:\Users\me\AppData\Tools\arke.exe")),
             ]
         );
@@ -904,7 +1060,7 @@ mod tests {
                     Step::KeepShared(other.clone()),
                     Step::RestoreFolderHandler {
                         settings: Some(PathBuf::from(
-                            r"C:\Users\me\AppData\Roaming\Arke\settings.json"
+                            r"C:\Users\me\AppData\Roaming\ARC Drive\settings.json"
                         )),
                     },
                     Step::DeleteShortcut(
@@ -986,7 +1142,9 @@ mod tests {
                 .any(|s| matches!(s, Step::DeleteShortcut(Shortcut::StartMenu, _))),
             "the installer's shortcut goes with its uninstaller"
         );
-        assert!(steps.contains(&Step::DeleteSettings(root.join("Roaming").join("Arke"))));
+        assert!(steps.contains(&Step::DeleteSettings(
+            root.join("Roaming").join("ARC Drive")
+        )));
         assert!(
             steps
                 .iter()
@@ -1007,11 +1165,11 @@ mod tests {
         );
         assert!(steps.contains(&Step::RestoreFolderHandler {
             settings: Some(PathBuf::from(
-                r"C:\Users\me\AppData\Roaming\Arke\settings.json"
+                r"C:\Users\me\AppData\Roaming\ARC Drive\settings.json"
             ))
         }));
         assert!(steps.contains(&Step::KeepSettings(PathBuf::from(
-            r"C:\Users\me\AppData\Roaming\Arke"
+            r"C:\Users\me\AppData\Roaming\ARC Drive"
         ))));
         assert!(
             !steps.iter().any(|s| matches!(s, Step::DeleteSettings(_))),
@@ -1043,6 +1201,8 @@ mod tests {
         m.sandbox = true;
         m.appdata = None;
         let steps = plan(&m, false);
+        assert!(!steps.contains(&Step::StopSyncDaemon));
+        assert!(!steps.contains(&Step::UnregisterShellExtension));
         assert!(!steps.contains(&Step::ForgetPasswords));
         assert!(!steps.contains(&Step::ClearJumpList));
         assert!(
@@ -1051,7 +1211,7 @@ mod tests {
                 .any(|s| matches!(s, Step::DeleteShortcut(..) | Step::DeleteSettings(_)))
         );
         assert!(steps.contains(&Step::DeleteData(PathBuf::from(
-            r"C:\Temp\arke-test\Local\Arke"
+            r"C:\Temp\arke-test\Local\ARC Drive"
         ))));
     }
 
@@ -1153,5 +1313,27 @@ mod tests {
             run_step(&Step::KeepForRetry(settings), Path::new(r"C:\x\arke.exe")),
             Outcome::Skipped(_)
         ));
+    }
+
+    #[test]
+    fn data_and_settings_stay_when_sync_daemon_could_not_stop() {
+        let data = PathBuf::from(r"C:\Users\me\AppData\Local\ARC Drive");
+        let settings = PathBuf::from(r"C:\Users\me\AppData\Roaming\ARC Drive");
+        assert_eq!(
+            after_sync_daemon(Step::DeleteData(data.clone()), true),
+            Step::KeepForRetry(data.clone())
+        );
+        assert_eq!(
+            after_sync_daemon(Step::DeleteSettings(settings.clone()), true),
+            Step::KeepForRetry(settings.clone())
+        );
+        assert_eq!(
+            after_sync_daemon(Step::DeleteData(data.clone()), false),
+            Step::DeleteData(data)
+        );
+        assert_eq!(
+            after_sync_daemon(Step::DeleteSettings(settings.clone()), false),
+            Step::DeleteSettings(settings)
+        );
     }
 }

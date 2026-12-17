@@ -344,6 +344,7 @@ dependencies = [
  "arke-notes",
  "arke-platform",
  "arke-remote",
+ "arke-shell-ext",
  "arke-syncd",
  "arke-ui",
  "arke-video",

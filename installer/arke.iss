@@ -1,11 +1,21 @@
 ﻿; Arke's installer (Inno Setup 6.7.4 or later; 6.6 brought dark mode).
 ;
-;   iscc /DAppVersion=0.4.0 /DArch=x64 /DSourceExe=..\dist\arke-0.4.0.exe /O..\dist installer\arke.iss
+;   iscc /DAppVersion=0.4.0 /DArch=x64 /DSourceExe=..\dist\arc-drive-0.4.0.exe \
+;        /DSyncdExe=..\target\...\arke-syncd.exe /DShellExtDll=..\target\...\arke_shell_ext.dll \
+;        /DWinFspMsi=..\third_party\winfsp\winfsp.msi /O..\dist installer\arke.iss
 ;
 ; `cargo xtask build` runs this when Inno Setup is installed. It installs for the current user by
-; default (%LOCALAPPDATA%\Programs\Arke, no administrator approval); the first dialog also offers
-; "all users" (Program Files). Besides the files it only writes the uninstall entry Windows lists
-; under Settings > Apps, and for all users Arke's COM class (see [Registry]).
+; default (%LOCALAPPDATA%\Programs\ARC Drive, no administrator approval); the first dialog also
+; offers "all users" (Program Files). Bundles `arke-syncd.exe` (sign-in auto-start via
+; ...\Run\ArkeSyncd: HKCU for a current-user install, HKLM for all users), `arke_shell_ext.dll`
+; (Out-of-Process COM Shell Extension registered via regsvr32), and the WinFsp kernel driver MSI
+; (silently installed only if not already present).
+;
+; Elevation: a current-user install stays non-elevated, except that a kernel driver and Explorer's
+; status overlays (read from HKLM only) need administrator rights, so Setup asks Windows for one
+; UAC approval for each of those when it needs it. A silent update never prompts: it reuses what
+; is already registered. Declining the prompt for the Shell Extension falls back to per-user
+; registration (context menu works, overlays need the machine-wide registration).
 ;
 ; Arke's own updater runs a newer setup with /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ; /NOREDIRECTIONGUARD, and /LAUNCH to start Arke again when it is done (with /BACKGROUND: in the
@@ -86,9 +96,9 @@ WizardImageBackColor=$fbfbfb
 WizardImageBackColorDynamicDark=$272727
 Compression=lzma2/max
 SolidCompression=yes
-; Arke is asked to quit first (PrepareToInstall); whatever is left is closed by Windows.
+; Arke and arke-syncd are asked to quit cleanly first (PrepareToInstall); whatever is left is closed by Windows.
 CloseApplications=force
-CloseApplicationsFilter=arc-drive.exe
+CloseApplicationsFilter=arc-drive.exe,arke-syncd.exe
 RestartApplications=no
 
 ; Traditional and Simplified Chinese when this Inno Setup has them (they ship as unofficial
@@ -122,6 +132,13 @@ zhcn.WindowsVersionNotSupported=这是 Arke 的 ARM64 版，给使用 ARM 处理
 
 [CustomMessages]
 en.KeepSettings=Keep your Arke settings, pinned folders and workspaces for next time?
+en.WinFspInstallFailed=ARC Drive could not install the WinFsp virtual drive driver (it needs administrator approval). ARC Drive is installed, but the virtual drive will not mount until WinFsp is installed from https://winfsp.dev.
+#if ZhTw
+zhtw.WinFspInstallFailed=ARC Drive 無法安裝 WinFsp 虛擬磁碟驅動程式（需要系統管理員核准）。ARC Drive 已安裝，但在安裝 WinFsp（https://winfsp.dev）之前，虛擬磁碟無法掛載。
+#endif
+#if ZhCn
+zhcn.WinFspInstallFailed=ARC Drive 无法安装 WinFsp 虚拟磁盘驱动程序（需要管理员批准）。ARC Drive 已安装，但在安装 WinFsp（https://winfsp.dev）之前，虚拟磁盘无法挂载。
+#endif
 #if ZhTw
 zhtw.KeepSettings=要保留 Arke 的設定、釘選的資料夾和工作區，下次安裝時繼續使用嗎？
 #endif
@@ -136,6 +153,15 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "arc-drive.exe"; Flags: ignoreversion
 #ifdef TdJsonDll
 Source: "{#TdJsonDll}"; DestDir: "{app}"; DestName: "tdjson.dll"; Flags: ignoreversion
+#endif
+#ifdef SyncdExe
+Source: "{#SyncdExe}"; DestDir: "{app}"; DestName: "arke-syncd.exe"; Flags: ignoreversion
+#endif
+#ifdef ShellExtDll
+Source: "{#ShellExtDll}"; DestDir: "{app}"; DestName: "arke_shell_ext.dll"; Flags: ignoreversion restartreplace uninsrestartdelete
+#endif
+#ifdef WinFspMsi
+Source: "{#WinFspMsi}"; DestDir: "{tmp}"; DestName: "winfsp.msi"; Flags: deleteafterinstall; Check: not IsWinFspInstalled
 #endif
 
 [Icons]
@@ -154,8 +180,14 @@ Root: HKLM; Subkey: "Software\Classes\CLSID\{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E
 Root: HKLM; Subkey: "Software\Classes\CLSID\{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}"; ValueType: string; ValueName: "AppID"; ValueData: "{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}"; Check: IsAdminInstallMode
 Root: HKLM; Subkey: "Software\Classes\CLSID\{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}\LocalServer32"; ValueType: string; ValueName: ""; ValueData: """{app}\arc-drive.exe"""; Check: IsAdminInstallMode
 Root: HKLM; Subkey: "Software\Classes\AppID\{{A7C4D9E2-5B18-4F6A-9D3E-2C8B1F0A4E71}"; ValueType: string; ValueName: "RunAs"; ValueData: "Interactive User"; Flags: uninsdeletekey; Check: IsAdminInstallMode
+; Current-user Windows sign-in auto-start for `arke-syncd` (remounts configured ARC Drive letter when signed in).
+; HKA is HKCU for a current-user install and HKLM for an all-users install.
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ArkeSyncd"; ValueData: """{app}\arke-syncd.exe"" run"; Flags: uninsdeletevalue; Check: HasSyncd
 
 [Run]
+; The WinFsp driver and the Shell Extension are installed in CurStepChanged(ssPostInstall) (elevated
+; where Windows requires it), before this line. Start the background sync daemon immediately for the current user (remounts configured drive when signed in).
+Filename: "{app}\arke-syncd.exe"; Parameters: "run"; Flags: nowait runhidden runasoriginaluser; Check: HasSyncd
 ; Each ARC Drive started here says so (`--from-setup`, and 0 in `--after-update 0`): it starts itself
 ; again through the desktop shell, or the programs it opens stay tied to Setup (#414).
 Filename: "{app}\arc-drive.exe"; Parameters: "--from-setup"; Description: "{cm:LaunchProgram,ARC Drive}"; Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -186,6 +218,143 @@ begin
   Result := WizardSilent and HasParam('/LAUNCH') and HasParam('/BACKGROUND');
 end;
 
+{ Returns True when the WinFsp kernel driver is already present on this machine. }
+function IsWinFspInstalled: Boolean;
+begin
+  Result :=
+    RegKeyExists(HKLM32, 'SOFTWARE\WinFsp') or
+    RegKeyExists(HKLM64, 'SOFTWARE\WinFsp') or
+    FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) or
+    FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll')) or
+    FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-a64.dll')) or
+    FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-a64.dll'));
+end;
+
+{ Install the bundled WinFsp MSI silently only when WinFsp is not already installed. }
+function ShouldInstallWinFsp: Boolean;
+begin
+  Result := (not IsWinFspInstalled) and FileExists(ExpandConstant('{tmp}\winfsp.msi'));
+end;
+
+function HasSyncd: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\arke-syncd.exe'));
+end;
+
+function HasShellExt: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\arke_shell_ext.dll'));
+end;
+
+const
+  { `APPID_ARKE_SHELL_EXT` in crates/shell-ext/src/ids.rs. }
+  ShellExtAppId = '{9E3F5A10-7C4B-4D82-A1F0-8B6C3E2D4F00}';
+
+{ True when the Shell Extension is registered machine-wide (Explorer reads overlays only there). }
+function IsShellExtRegisteredMachine: Boolean;
+begin
+  Result := RegKeyExists(HKLM64, 'Software\Classes\AppID\' + ShellExtAppId);
+end;
+
+{ Runs regsvr32 with Args; with Elevate and no administrator rights yet, through one UAC prompt.
+  True when it ran and returned 0. }
+function RunRegsvr32(Args: String; Elevate: Boolean): Boolean;
+var
+  Exe: String;
+  Code: Integer;
+begin
+  Exe := ExpandConstant('{sys}\regsvr32.exe');
+  Code := -1;
+  if Elevate and (not IsAdminInstallMode) then
+    Result := ShellExec('runas', Exe, Args, '', SW_HIDE, ewWaitUntilTerminated, Code)
+  else
+    Result := Exec(Exe, Args, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := Result and (Code = 0);
+  Log(Format('regsvr32 %s (elevate=%d): ok=%d code=%d', [Args, Ord(Elevate), Ord(Result), Code]));
+end;
+
+{ Installs the bundled WinFsp MSI silently; the driver needs administrator rights, so a
+  current-user Setup asks Windows for approval (an elevated Setup already has it). }
+procedure InstallWinFsp;
+var
+  Code: Integer;
+  Started: Boolean;
+begin
+  if not ShouldInstallWinFsp then
+    Exit;
+  Code := -1;
+  Started := ShellExec('runas', ExpandConstant('{sys}\msiexec.exe'),
+    '/i "' + ExpandConstant('{tmp}\winfsp.msi') + '" /qn /norestart INSTALLLEVEL=1000',
+    '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Log(Format('WinFsp msiexec: started=%d code=%d', [Ord(Started), Code]));
+  if (not Started) or ((Code <> 0) and (Code <> 3010)) then
+    SuppressibleMsgBox(CustomMessage('WinFspInstallFailed'), mbError, MB_OK, IDOK);
+end;
+
+{ Registers the Out-of-Process Shell Extension. Explorer reads status overlays from HKLM only, so
+  ask for administrator approval unless Setup is silent (updates never prompt); when that is
+  declined or impossible, register for the current user. }
+procedure RegisterShellExtension;
+var
+  Args: String;
+begin
+  if not HasShellExt then
+    Exit;
+  Args := '/s "' + ExpandConstant('{app}\arke_shell_ext.dll') + '"';
+  if IsAdminInstallMode or (not WizardSilent) then
+    if RunRegsvr32(Args, True) then
+      Exit;
+  if WizardSilent and IsShellExtRegisteredMachine then
+    Exit;
+  RunRegsvr32(Args, False);
+end;
+
+{ Cleanly stops arke-syncd over IPC as the signed-in user (its pipe only accepts that user),
+  unmounting the WinFsp volume and flushing Manifest without deleting any files in the Drive
+  Channel or Trash. Returns False when it did not stop in time. }
+function StopSyncDaemonCleanly(PrepareUninstall: Boolean): Boolean;
+var
+  SyncdPath, CmdArg: String;
+  Code: Integer;
+begin
+  Result := True;
+  SyncdPath := ExpandConstant('{app}\arke-syncd.exe');
+  if FileExists(SyncdPath) then
+  begin
+    if PrepareUninstall then
+      CmdArg := 'prepare-uninstall'
+    else
+      CmdArg := 'shutdown';
+    Code := -1;
+    Result := ExecAsOriginalUser(SyncdPath, CmdArg, '', SW_HIDE, ewWaitUntilTerminated, Code)
+      and (Code = 0);
+    Log(Format('arke-syncd %s: ok=%d code=%d', [CmdArg, Ord(Result), Code]));
+  end;
+end;
+
+{ Unregisters the Out-of-Process Shell Extension DLL (and removes its overlay icons on uninstall).
+  A machine-wide registration needs administrator rights: Setup asks for them only when the
+  caller allows a prompt, and an upgrade reuses the registration it re-creates right after. }
+procedure UnregisterShellExtension(RemoveIcons, AllowElevation: Boolean);
+var
+  DllPath, IconDir, Args: String;
+begin
+  DllPath := ExpandConstant('{app}\arke_shell_ext.dll');
+  if FileExists(DllPath) then
+  begin
+    Args := '/s /u "' + DllPath + '"';
+    RunRegsvr32(Args, False);
+    if AllowElevation and (not IsAdminInstallMode) and IsShellExtRegisteredMachine then
+      RunRegsvr32(Args, True);
+  end;
+  if RemoveIcons then
+  begin
+    IconDir := ExpandConstant('{app}\shell-icons');
+    if DirExists(IconDir) then
+      DelTree(IconDir, True, True, True);
+  end;
+end;
+
 { Without the Ready page, the page before it starts the install: say so on its button. }
 procedure CurPageChanged(CurPageID: Integer);
 begin
@@ -193,7 +362,9 @@ begin
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
-{ Ask a running Arke to quit before its exe is replaced. Nothing happens when none is running. }
+{ Quits ARC Drive first (it may hold files open on the mounted drive), then cleanly unmounts WinFsp
+  via arke-syncd shutdown and unregisters the old shell extension before binaries are replaced
+  during an upgrade (never deletes Drive Channel or Trash files). }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
@@ -204,6 +375,20 @@ begin
     { Returns once ARC Drive is gone (up to 10 s); whatever is left is closed by Windows. }
     Exec(ExpandConstant('{app}\arc-drive.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   end;
+  if not StopSyncDaemonCleanly(False) then
+    Log('arke-syncd did not stop cleanly; Windows closes what is left');
+  UnregisterShellExtension(False, False);
+end;
+
+{ Installs the WinFsp driver and registers the Shell Extension once the files are in place; the
+  [Run] entry that follows starts arke-syncd. }
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    InstallWinFsp;
+    RegisterShellExtension;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -213,6 +398,7 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    { Ask first: nothing is torn down until the question is answered. }
     if HasParam('/KEEPSETTINGS') then
       KeepSettings := True
     else if HasParam('/REMOVESETTINGS') then
@@ -221,16 +407,30 @@ begin
       KeepSettings := True
     else
       KeepSettings := MsgBox(CustomMessage('KeepSettings'), mbConfirmation, MB_YESNO) = IDYES;
+
+    { Quit ARC Drive so it lets go of the mounted drive, then stop arke-syncd so the WinFsp
+      volume unmounts cleanly and Manifest flushes without triggering any Drive Channel or Trash
+      deletions (this also clears the sign-in start-up entry), then unregister the extension. }
+    if FileExists(ExpandConstant('{app}\arc-drive.exe')) then
+      Exec(ExpandConstant('{app}\arc-drive.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    if not StopSyncDaemonCleanly(True) then
+      Log('arke-syncd did not stop cleanly during uninstall');
+    UnregisterShellExtension(True, not UninstallSilent);
+
     Params := '--uninstall --quiet';
     if KeepSettings then
       Params := Params + ' --keep-settings';
     Exec(ExpandConstant('{app}\arc-drive.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
-    { ARC Drive has quit, but Windows may hold its exe a moment longer: wait until it can go. }
+    { Wait briefly for arc-drive.exe and arke-syncd.exe handles to clear before removing files. }
     for I := 1 to 30 do
     begin
-      if not FileExists(ExpandConstant('{app}\arc-drive.exe')) then
+      if (not FileExists(ExpandConstant('{app}\arc-drive.exe'))) and
+         (not FileExists(ExpandConstant('{app}\arke-syncd.exe'))) then
         Break;
-      if DeleteFile(ExpandConstant('{app}\arc-drive.exe')) then
+      DeleteFile(ExpandConstant('{app}\arc-drive.exe'));
+      DeleteFile(ExpandConstant('{app}\arke-syncd.exe'));
+      if (not FileExists(ExpandConstant('{app}\arc-drive.exe'))) and
+         (not FileExists(ExpandConstant('{app}\arke-syncd.exe'))) then
         Break;
       Sleep(500);
     end;

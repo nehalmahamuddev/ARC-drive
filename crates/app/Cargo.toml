@@ -62,6 +62,7 @@ arke-indexd.workspace = true
 # these failing to build (#57).
 [target.'cfg(windows)'.dependencies]
 arke-indexd.workspace = true
+arke-shell-ext.workspace = true
 gpui_windows.workspace = true
 windows-core.workspace = true
 
