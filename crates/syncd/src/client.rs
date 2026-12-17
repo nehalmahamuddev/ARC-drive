@@ -223,6 +223,11 @@ impl SyncClient {
         self.send_ack(Request::ClearErrorLog { id })
     }
 
+    /// Retries or resolves an actionable Error Log entry by `id`.
+    pub fn retry_error_log(&mut self, id: u64) -> io::Result<()> {
+        self.send_ack(Request::RetryErrorLog { id })
+    }
+
     /// Queries configured selective local sync folders and global Settings exclusion patterns.
     pub fn sync_folders(&mut self) -> io::Result<(Vec<SyncFolderConfig>, Vec<String>)> {
         write_request(&mut self.stream, &Request::SyncFolders)?;
@@ -300,6 +305,10 @@ impl SyncClient {
 }
 
 /// One message received on a live [`Subscription`] stream.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Event carries the live DaemonEvent payload; Ping is an occasional idle keepalive"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubscriptionMessage {
     /// A live daemon event.

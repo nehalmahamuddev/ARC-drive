@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arke_remote::tg::{QueueStepOutcome, TelegramDrive};
@@ -40,6 +40,9 @@ const AUTH_POLL_SECS: f64 = 0.02;
 /// Faster poll cadence used while debounced VFS writes are waiting to settle.
 const WRITEBACK_POLL_TICK: Duration = Duration::from_millis(250);
 
+/// Telemetry refresh cadence while active transfers or non-zero transfer speeds are decaying.
+const TELEMETRY_POLL_TICK: Duration = Duration::from_millis(500);
+
 /// Maximum number of structured [`ErrorLogEntry`] items retained in memory by [`SyncDaemon`].
 const MAX_ERROR_LOG_ENTRIES: usize = 200;
 
@@ -55,6 +58,14 @@ pub enum SyncError {
         limit: u64,
         /// Whether the signed-in Telegram account has Premium limits.
         is_premium: bool,
+    },
+    /// Retryable network or Telegram API upload failure scheduled for backoff retry.
+    #[error("{error}")]
+    UploadFailed {
+        /// Canonical ARC Drive target path, if known.
+        path: Option<String>,
+        /// Diagnostic failure text.
+        error: String,
     },
     /// Remote or local store operation failed during a sync tick or `Manifest` flush.
     #[error("{0}")]
@@ -83,6 +94,130 @@ pub enum TrashSweepOutcome {
     Deferred,
 }
 
+/// Real-time transfer counts and byte throughput reported by a [`SyncBackend`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferTelemetry {
+    /// Transfers currently executing (in-flight uploads and downloads/hydrations).
+    pub active_transfers: u64,
+    /// Real-time upload rate in bytes per second.
+    pub upload_bytes_per_sec: u64,
+    /// Real-time download/hydration rate in bytes per second.
+    pub download_bytes_per_sec: u64,
+}
+
+/// Sliding-window throughput meter tracking real-time upload/download speeds and active transfers.
+pub struct TransferMeter {
+    active_transfers: AtomicU64,
+    samples: Mutex<TransferSamples>,
+}
+
+struct TransferSamples {
+    uploads: VecDeque<(Instant, u64)>,
+    downloads: VecDeque<(Instant, u64)>,
+}
+
+const RATE_WINDOW: Duration = Duration::from_secs(3);
+
+impl Default for TransferMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransferMeter {
+    /// Creates a fresh zeroed [`TransferMeter`].
+    pub fn new() -> Self {
+        Self {
+            active_transfers: AtomicU64::new(0),
+            samples: Mutex::new(TransferSamples {
+                uploads: VecDeque::new(),
+                downloads: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Increments the active transfer count and returns an RAII guard that decrements it on drop.
+    pub fn begin_transfer(self: &Arc<Self>) -> ActiveTransferGuard {
+        self.active_transfers.fetch_add(1, Ordering::Relaxed);
+        ActiveTransferGuard(Arc::clone(self))
+    }
+
+    /// Records `bytes` uploaded at `Instant::now()`.
+    pub fn record_upload_bytes(&self, bytes: u64) {
+        self.record_upload_bytes_at(bytes, Instant::now());
+    }
+
+    /// Deterministic timestamp variant of [`Self::record_upload_bytes`].
+    pub fn record_upload_bytes_at(&self, bytes: u64, at: Instant) {
+        if bytes == 0 {
+            return;
+        }
+        let mut samples = self.samples.lock();
+        samples.uploads.push_back((at, bytes));
+        prune_samples(&mut samples.uploads, at);
+    }
+
+    /// Records `bytes` downloaded/hydrated at `Instant::now()`.
+    pub fn record_download_bytes(&self, bytes: u64) {
+        self.record_download_bytes_at(bytes, Instant::now());
+    }
+
+    /// Deterministic timestamp variant of [`Self::record_download_bytes`].
+    pub fn record_download_bytes_at(&self, bytes: u64, at: Instant) {
+        if bytes == 0 {
+            return;
+        }
+        let mut samples = self.samples.lock();
+        samples.downloads.push_back((at, bytes));
+        prune_samples(&mut samples.downloads, at);
+    }
+
+    /// Computes a current [`TransferTelemetry`] snapshot at `Instant::now()`.
+    pub fn snapshot(&self) -> TransferTelemetry {
+        self.snapshot_at(Instant::now())
+    }
+
+    /// Deterministic timestamp variant of [`Self::snapshot`].
+    pub fn snapshot_at(&self, now: Instant) -> TransferTelemetry {
+        let mut samples = self.samples.lock();
+        prune_samples(&mut samples.uploads, now);
+        prune_samples(&mut samples.downloads, now);
+        let up_bytes: u64 = samples.uploads.iter().map(|(_, b)| *b).sum();
+        let down_bytes: u64 = samples.downloads.iter().map(|(_, b)| *b).sum();
+        drop(samples);
+        let window_secs = RATE_WINDOW.as_secs().max(1);
+        TransferTelemetry {
+            active_transfers: self.active_transfers.load(Ordering::Relaxed),
+            upload_bytes_per_sec: up_bytes / window_secs,
+            download_bytes_per_sec: down_bytes / window_secs,
+        }
+    }
+}
+
+/// RAII guard returned by [`TransferMeter::begin_transfer`].
+pub struct ActiveTransferGuard(Arc<TransferMeter>);
+
+impl Drop for ActiveTransferGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .active_transfers
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+}
+
+fn prune_samples(samples: &mut VecDeque<(Instant, u64)>, now: Instant) {
+    while let Some(&(ts, _)) = samples.front() {
+        if now.saturating_duration_since(ts) > RATE_WINDOW {
+            let _ = samples.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
 /// Backend seam driven by [`SyncDaemon`] (implemented by [`LiveTelegramBackend`] in production
 /// and mock backends in tests).
 pub trait SyncBackend: Send + Sync + 'static {
@@ -91,6 +226,16 @@ pub trait SyncBackend: Send + Sync + 'static {
 
     /// Returns the number of durable jobs waiting in the `Upload Queue`.
     fn pending_uploads(&self) -> u64;
+
+    /// Returns current active transfer counts and real-time upload/download throughput.
+    fn transfer_telemetry(&self) -> TransferTelemetry {
+        TransferTelemetry::default()
+    }
+
+    /// Resets failed `Upload Queue` jobs (optionally filtered to `path_filter`) for immediate retry.
+    fn retry_failed_uploads(&self, _path_filter: Option<&str>) -> Result<usize, SyncError> {
+        Ok(0)
+    }
 
     /// Executes one background sync step (polling live auth state, draining ready `Upload Queue`
     /// jobs while `!paused`, pulling remote `Manifest` changes, and running throttled commits).
@@ -125,6 +270,7 @@ pub struct LiveTelegramBackend {
     drive: Arc<TelegramDrive>,
     has_cached_session: bool,
     last_remote_sync: Mutex<Option<Instant>>,
+    meter: Arc<TransferMeter>,
 }
 
 impl LiveTelegramBackend {
@@ -134,7 +280,14 @@ impl LiveTelegramBackend {
             drive,
             has_cached_session,
             last_remote_sync: Mutex::new(None),
+            meter: Arc::new(TransferMeter::new()),
         }
+    }
+
+    /// Returns the shared [`TransferMeter`] so VFS hydrations and folder sync downloads report
+    /// live throughput alongside background uploads.
+    pub fn transfer_meter(&self) -> Arc<TransferMeter> {
+        Arc::clone(&self.meter)
     }
 
     /// Returns a shared handle to the underlying [`TelegramDrive`].
@@ -190,6 +343,16 @@ impl SyncBackend for LiveTelegramBackend {
         self.drive.pending_uploads_count().unwrap_or(0)
     }
 
+    fn transfer_telemetry(&self) -> TransferTelemetry {
+        self.meter.snapshot()
+    }
+
+    fn retry_failed_uploads(&self, path_filter: Option<&str>) -> Result<usize, SyncError> {
+        self.drive
+            .retry_failed_uploads(path_filter)
+            .map_err(|err| SyncError::Backend(err.to_string()))
+    }
+
     fn tick_sync(&self, paused: &AtomicBool) -> Result<TickOutcome, SyncError> {
         if !self.drive.is_online() || self.drive.has_foreground_uploads() {
             return Ok(TickOutcome::Idle);
@@ -220,19 +383,31 @@ impl SyncBackend for LiveTelegramBackend {
         }
 
         loop {
-            if paused.load(Ordering::SeqCst) || self.drive.has_foreground_uploads() {
+            if paused.load(Ordering::SeqCst)
+                || self.drive.has_foreground_uploads()
+                || self.drive.pending_uploads_count().unwrap_or(0) == 0
+            {
                 break;
             }
+            let _active = self.meter.begin_transfer();
             match self.drive.process_upload_queue_once() {
-                Ok(QueueStepOutcome::Uploaded { .. }) => {
+                Ok(QueueStepOutcome::Uploaded { outcome, .. }) => {
+                    if !outcome.deduplicated {
+                        self.meter.record_upload_bytes(outcome.size);
+                    }
                     progressed = true;
                 }
                 Ok(QueueStepOutcome::Skipped { .. }) => {}
-                Ok(
-                    QueueStepOutcome::Empty
-                    | QueueStepOutcome::Offline
-                    | QueueStepOutcome::DeferredRetry { .. },
-                ) => break,
+                Ok(QueueStepOutcome::Empty | QueueStepOutcome::Offline) => break,
+                Ok(QueueStepOutcome::DeferredRetry { job_id, error, .. }) => {
+                    let path = self
+                        .drive
+                        .list_upload_queue(false)
+                        .ok()
+                        .and_then(|jobs| jobs.into_iter().find(|j| j.id == job_id))
+                        .map(|j| j.target_drive_path);
+                    return Err(SyncError::UploadFailed { path, error });
+                }
                 Ok(QueueStepOutcome::RejectedTooLarge {
                     size,
                     limit,
@@ -376,6 +551,7 @@ enum ErrorUpdate {
 struct DaemonInner {
     status: DaemonStatus,
     last_error_sticky: bool,
+    error_log_revision: u64,
     subscribers: Vec<flume::Sender<DaemonEvent>>,
     next_error_id: u64,
     error_logs: VecDeque<ErrorLogEntry>,
@@ -387,6 +563,7 @@ pub struct SyncDaemon {
     safety_guard: Arc<SafetyGuard>,
     vfs: Mutex<Option<Arc<ArcDriveVfs>>>,
     mount: Mutex<Option<Arc<MountManager>>>,
+    preferred_drive_letter: Mutex<Option<DriveLetter>>,
     writeback: Mutex<Option<Arc<WritebackCoordinator>>>,
     folder_sync: Mutex<Option<Arc<LocalFolderSyncManager>>>,
     smart_sync: Mutex<Option<Arc<SmartSyncManager>>>,
@@ -419,6 +596,11 @@ impl SyncDaemon {
             connection: backend.connection_state(),
             paused: initially_paused,
             pending_uploads: backend.pending_uploads(),
+            active_transfers: 0,
+            upload_bytes_per_sec: 0,
+            download_bytes_per_sec: 0,
+            error_log_count: 0,
+            error_log_revision: 0,
             mounted_drive: None,
             last_error: None,
             paused_roots: Vec::new(),
@@ -432,6 +614,7 @@ impl SyncDaemon {
             safety_guard: Arc::clone(&safety_guard),
             vfs: Mutex::new(None),
             mount: Mutex::new(None),
+            preferred_drive_letter: Mutex::new(None),
             writeback: Mutex::new(None),
             folder_sync: Mutex::new(None),
             smart_sync: Mutex::new(None),
@@ -440,6 +623,7 @@ impl SyncDaemon {
             inner: Mutex::new(DaemonInner {
                 status: initial,
                 last_error_sticky: false,
+                error_log_revision: 0,
                 subscribers: Vec::new(),
                 next_error_id: 1,
                 error_logs: VecDeque::new(),
@@ -461,9 +645,14 @@ impl SyncDaemon {
         daemon
     }
 
-    /// Returns the latest [`DaemonStatus`] snapshot.
+    /// Returns the latest [`DaemonStatus`] snapshot merged with live transfer telemetry.
     pub fn status(&self) -> DaemonStatus {
-        self.inner.lock().status.clone()
+        let telemetry = self.backend.transfer_telemetry();
+        let mut status = self.inner.lock().status.clone();
+        status.active_transfers = telemetry.active_transfers;
+        status.upload_bytes_per_sec = telemetry.upload_bytes_per_sec;
+        status.download_bytes_per_sec = telemetry.download_bytes_per_sec;
+        status
     }
 
     /// Returns `true` when background sync is globally paused.
@@ -687,6 +876,18 @@ impl SyncDaemon {
                     .map_err(|err| SyncError::Backend(err.to_string()))?;
             }
         }
+        // Remove any corresponding SafetyGuard error-log entry once resolved so no stale duplicate
+        // lingers in Error Logs.
+        {
+            let mut guard = self.inner.lock();
+            let before = guard.error_logs.len();
+            guard.error_logs.retain(|e| {
+                !(e.category == ErrorCategory::SafetyGuard && e.message == batch.alert.message)
+            });
+            if guard.error_logs.len() != before {
+                guard.error_log_revision = guard.error_log_revision.saturating_add(1);
+            }
+        }
         self.refresh_status(ErrorUpdate::Keep);
         let _ = self.cmd_tx.send(LoopCmd::Wake);
         Ok(())
@@ -729,15 +930,28 @@ impl SyncDaemon {
         let message = entry.message.clone();
         let assigned_id = {
             let mut guard = self.inner.lock();
-            let id = guard.next_error_id;
-            guard.next_error_id = guard.next_error_id.saturating_add(1);
-            entry.id = id;
-            guard.error_logs.push_back(entry);
-            while guard.error_logs.len() > MAX_ERROR_LOG_ENTRIES {
-                let _ = guard.error_logs.pop_front();
+            // Deduplicate identical consecutive error entries (e.g. periodic retryable network
+            // failures) by refreshing the timestamp and keeping Error Logs clean.
+            if let Some(existing) = guard.error_logs.iter_mut().rev().find(|e| {
+                e.category == entry.category && e.path == entry.path && e.message == entry.message
+            }) {
+                existing.timestamp_ms = entry.timestamp_ms;
+                let id = existing.id;
+                guard.error_log_revision = guard.error_log_revision.saturating_add(1);
+                drop(guard);
+                id
+            } else {
+                let id = guard.next_error_id;
+                guard.next_error_id = guard.next_error_id.saturating_add(1);
+                entry.id = id;
+                guard.error_logs.push_back(entry);
+                while guard.error_logs.len() > MAX_ERROR_LOG_ENTRIES {
+                    let _ = guard.error_logs.pop_front();
+                }
+                guard.error_log_revision = guard.error_log_revision.saturating_add(1);
+                drop(guard);
+                id
             }
-            drop(guard);
-            id
         };
         self.refresh_status(ErrorUpdate::Set { message, sticky });
         assigned_id
@@ -755,9 +969,57 @@ impl SyncDaemon {
             Some(target) => guard.error_logs.retain(|entry| entry.id != target),
             None => guard.error_logs.clear(),
         }
+        guard.error_log_revision = guard.error_log_revision.saturating_add(1);
+        let next_latest = guard.error_logs.back().map(|e| e.message.clone());
         drop(guard);
-        if id.is_none() {
-            self.refresh_status(ErrorUpdate::Clear);
+        match next_latest {
+            None => self.refresh_status(ErrorUpdate::Clear),
+            Some(message) => self.refresh_status(ErrorUpdate::Set {
+                message,
+                sticky: true,
+            }),
+        }
+    }
+
+    /// Retries or resolves an actionable Error Log entry by `id`:
+    /// - [`ErrorCategory::SyncFailed`]: refuses while globally paused so the entry is never
+    ///   silently lost; when active, resets failed `Upload Queue` backoff, clears the entry, and
+    ///   wakes the background sync loop immediately.
+    /// - [`ErrorCategory::MountFailed`]: clears the stale entry and retries mounting the user's
+    ///   preferred virtual drive letter (or auto-selects when unset).
+    /// - [`ErrorCategory::Conflict`] / [`ErrorCategory::FileTooLarge`] /
+    ///   [`ErrorCategory::SafetyGuard`]: acknowledges and clears the entry.
+    pub fn retry_error_log(&self, id: u64) -> Result<(), SyncError> {
+        let entry = self
+            .inner
+            .lock()
+            .error_logs
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| SyncError::Backend(format!("error log entry #{id} not found")))?;
+
+        match entry.category {
+            ErrorCategory::SyncFailed => {
+                if self.paused.load(Ordering::SeqCst) {
+                    return Err(SyncError::Backend(
+                        "sync is paused; resume sync before retrying failed uploads".to_owned(),
+                    ));
+                }
+                let _ = self.backend.retry_failed_uploads(entry.path.as_deref())?;
+                self.clear_error_log(Some(id));
+                let _ = self.cmd_tx.send(LoopCmd::Wake);
+                Ok(())
+            }
+            ErrorCategory::MountFailed => {
+                let preferred = self.preferred_drive_letter.lock().map(DriveLetter::as_char);
+                self.clear_error_log(Some(id));
+                self.set_drive_letter(preferred)
+            }
+            ErrorCategory::Conflict | ErrorCategory::FileTooLarge | ErrorCategory::SafetyGuard => {
+                self.clear_error_log(Some(id));
+                Ok(())
+            }
         }
     }
 
@@ -767,6 +1029,7 @@ impl SyncDaemon {
             .map(DriveLetter::new)
             .transpose()
             .map_err(|err| SyncError::Backend(err.to_string()))?;
+        *self.preferred_drive_letter.lock() = parsed;
         let manager =
             self.mount.lock().clone().ok_or_else(|| {
                 SyncError::Backend("virtual drive mounter not configured".to_owned())
@@ -865,21 +1128,7 @@ impl SyncDaemon {
         }
 
         loop {
-            let has_pending_writeback = self
-                .writeback
-                .lock()
-                .as_ref()
-                .is_some_and(|wb| wb.pending_count() > 0);
-            let has_pending_folders = self
-                .folder_sync
-                .lock()
-                .as_ref()
-                .is_some_and(|fs_mgr| fs_mgr.has_pending_local());
-            let wait = if has_pending_writeback || has_pending_folders {
-                tick.min(WRITEBACK_POLL_TICK)
-            } else {
-                tick
-            };
+            let wait = self.next_poll_wait(tick);
             match cmd_rx.recv_timeout(wait) {
                 Ok(LoopCmd::Wake) | Err(flume::RecvTimeoutError::Timeout) => {
                     if self.shutting_down.load(Ordering::SeqCst) {
@@ -922,16 +1171,21 @@ impl SyncDaemon {
                     match tick_res {
                         Ok(_) => self.refresh_status(ErrorUpdate::ClearTransient),
                         Err(err) => {
-                            let category = match &err {
-                                SyncError::FileTooLarge { .. } => ErrorCategory::FileTooLarge,
-                                SyncError::Backend(_) => ErrorCategory::SyncFailed,
+                            let (category, path) = match &err {
+                                SyncError::FileTooLarge { .. } => {
+                                    (ErrorCategory::FileTooLarge, None)
+                                }
+                                SyncError::UploadFailed { path, .. } => {
+                                    (ErrorCategory::SyncFailed, path.clone())
+                                }
+                                SyncError::Backend(_) => (ErrorCategory::SyncFailed, None),
                             };
                             let _ = self.record_error_inner(
                                 ErrorLogEntry {
                                     id: 0,
                                     timestamp_ms: now_epoch_ms(),
                                     category,
-                                    path: None,
+                                    path,
                                     message: err.to_string(),
                                 },
                                 false,
@@ -949,6 +1203,37 @@ impl SyncDaemon {
                     return;
                 }
             }
+        }
+    }
+
+    fn next_poll_wait(&self, tick: Duration) -> Duration {
+        let has_pending_writeback = self
+            .writeback
+            .lock()
+            .as_ref()
+            .is_some_and(|wb| wb.pending_count() > 0);
+        let has_pending_folders = self
+            .folder_sync
+            .lock()
+            .as_ref()
+            .is_some_and(|fs_mgr| fs_mgr.has_pending_local());
+        if has_pending_writeback || has_pending_folders {
+            return tick.min(WRITEBACK_POLL_TICK);
+        }
+        let has_active_telemetry = {
+            let t = self.backend.transfer_telemetry();
+            let st = &self.inner.lock().status;
+            t.active_transfers > 0
+                || t.upload_bytes_per_sec > 0
+                || t.download_bytes_per_sec > 0
+                || st.active_transfers > 0
+                || st.upload_bytes_per_sec > 0
+                || st.download_bytes_per_sec > 0
+        };
+        if has_active_telemetry {
+            tick.min(TELEMETRY_POLL_TICK)
+        } else {
+            tick
         }
     }
 
@@ -1017,6 +1302,7 @@ impl SyncDaemon {
     fn refresh_status(&self, error_update: ErrorUpdate) {
         let connection = self.backend.connection_state();
         let pending_uploads = self.backend.pending_uploads();
+        let telemetry = self.backend.transfer_telemetry();
         let paused = self.paused.load(Ordering::SeqCst);
         let mounted_drive = self
             .mount
@@ -1033,6 +1319,8 @@ impl SyncDaemon {
 
         let changed = {
             let mut guard = self.inner.lock();
+            let error_log_count = guard.error_logs.len() as u64;
+            let error_log_revision = guard.error_log_revision;
             let last_error = match error_update {
                 ErrorUpdate::Keep => guard.status.last_error.clone(),
                 ErrorUpdate::Clear => {
@@ -1055,6 +1343,11 @@ impl SyncDaemon {
                 connection,
                 paused,
                 pending_uploads,
+                active_transfers: telemetry.active_transfers,
+                upload_bytes_per_sec: telemetry.upload_bytes_per_sec,
+                download_bytes_per_sec: telemetry.download_bytes_per_sec,
+                error_log_count,
+                error_log_revision,
                 mounted_drive,
                 last_error,
                 paused_roots: self.safety_guard.paused_roots(),
@@ -1414,5 +1707,25 @@ mod tests {
         );
 
         daemon.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn transfer_meter_tracks_active_count_and_decays_upload_download_rates() {
+        let meter = Arc::new(TransferMeter::new());
+        let t0 = Instant::now();
+        let guard = meter.begin_transfer();
+        meter.record_upload_bytes_at(3_000_000, t0);
+        meter.record_download_bytes_at(1_500_000, t0 + Duration::from_secs(1));
+
+        let mid = meter.snapshot_at(t0 + Duration::from_secs(1));
+        assert_eq!(mid.active_transfers, 1);
+        assert_eq!(mid.upload_bytes_per_sec, 1_000_000);
+        assert_eq!(mid.download_bytes_per_sec, 500_000);
+
+        drop(guard);
+        let decayed = meter.snapshot_at(t0 + Duration::from_secs(5));
+        assert_eq!(decayed.active_transfers, 0);
+        assert_eq!(decayed.upload_bytes_per_sec, 0);
+        assert_eq!(decayed.download_bytes_per_sec, 0);
     }
 }

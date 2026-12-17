@@ -142,6 +142,8 @@ features = [
     "Win32_UI_Accessibility",
     # System image list (IImageList) for drag images
     "Win32_UI_Controls",
+    # Per-monitor DPI scaling for tray popover anchor conversion (GetDpiForMonitor)
+    "Win32_UI_HiDpi",
     # Re-enable Arke's window if the file dialog process dies while modal (EnableWindow)
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

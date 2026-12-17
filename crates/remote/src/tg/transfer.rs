@@ -385,6 +385,27 @@ impl TelegramDrive {
         self.with_store(|store| Ok(store.content_cache().set_max_bytes(max_bytes)?))
     }
 
+    /// Returns `true` when `drive_path`'s bytes are already present on disk in the `Content Cache`
+    /// (allowing callers to distinguish local cache hits from remote Telegram downloads).
+    pub fn is_file_cached(&self, drive_path: &str) -> bool {
+        let Ok(canonical) = normalize_non_root_path(drive_path) else {
+            return false;
+        };
+        let Ok(node) = self.require_file_node(&canonical) else {
+            return false;
+        };
+        let Some(cache_key) = cache_key_for_node(&node) else {
+            return node.size == 0;
+        };
+        self.with_store(|store| {
+            Ok(store
+                .content_cache()
+                .get(&cache_key, CacheEntryKind::File, now_epoch_ms())?
+                .is_some())
+        })
+        .unwrap_or(false)
+    }
+
     /// Ensures `drive_path` is present in the bounded LRU Content Cache (serving cache hits
     /// offline and downloading from Telegram on cache miss) and returns its writable disk path.
     pub fn fetch_to_cache(&self, drive_path: &str, max: u64) -> RemoteResult<PathBuf> {
@@ -909,6 +930,13 @@ impl TelegramDrive {
     /// Cancels and removes a queued upload job from SQLite so it will not be retried.
     pub fn cancel_upload_job(&self, job_id: i64) -> RemoteResult<bool> {
         self.with_store(|store| Ok(store.upload_queue().cancel(job_id)?))
+    }
+
+    /// Resets failed `Upload Queue` jobs (optionally filtered to `path_filter`) so they retry
+    /// immediately on the next background sync tick.
+    pub fn retry_failed_uploads(&self, path_filter: Option<&str>) -> RemoteResult<usize> {
+        let now_ms = now_epoch_ms();
+        self.with_store(|store| Ok(store.upload_queue().retry_failed_now(path_filter, now_ms)?))
     }
 
     /// Processes a single eligible job from the durable Upload Queue.

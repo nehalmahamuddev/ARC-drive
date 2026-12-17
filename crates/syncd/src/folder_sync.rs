@@ -177,12 +177,21 @@ pub trait FolderSyncBackend: Send + Sync + 'static {
 /// Production [`FolderSyncBackend`] backed by a live [`TelegramDrive`].
 pub struct TelegramFolderSyncBackend {
     drive: Arc<TelegramDrive>,
+    meter: Option<Arc<crate::daemon::TransferMeter>>,
 }
 
 impl TelegramFolderSyncBackend {
     /// Wraps `drive` as a selective folder sync backend.
     pub fn new(drive: Arc<TelegramDrive>) -> Self {
-        Self { drive }
+        Self { drive, meter: None }
+    }
+
+    /// Attaches a shared [`crate::daemon::TransferMeter`] so remote-to-local sync downloads report
+    /// live download speed to the daemon status tile.
+    #[must_use]
+    pub fn with_transfer_meter(mut self, meter: Arc<crate::daemon::TransferMeter>) -> Self {
+        self.meter = Some(meter);
+        self
     }
 }
 
@@ -287,10 +296,24 @@ impl FolderSyncBackend for TelegramFolderSyncBackend {
     }
 
     fn download_remote_file(&self, drive_path: &str, dest_local_path: &Path) -> Result<(), String> {
+        let already_cached = self.drive.is_file_cached(drive_path);
+        let _active = (!already_cached)
+            .then(|| {
+                self.meter
+                    .as_ref()
+                    .map(crate::daemon::TransferMeter::begin_transfer)
+            })
+            .flatten();
         let cached = self
             .drive
             .fetch_to_cache(drive_path, u64::MAX)
             .map_err(|err| err.to_string())?;
+        if !already_cached
+            && let Some(meter) = &self.meter
+            && let Ok(meta) = fs::metadata(&cached)
+        {
+            meter.record_download_bytes(meta.len());
+        }
         atomic_copy_to_local(&cached, dest_local_path).map_err(|err| err.to_string())
     }
 }

@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use arke_core::wide;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -70,6 +72,8 @@ const NOTICE_AT_MOST_MS: u32 = 60_000;
 static TAKEOVER: AtomicBool = AtomicBool::new(false);
 /// Version of an update that was found and isn't installed, for the menu.
 static UPDATE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+/// Latest hover tooltip text (deduplicated and re-applied if the icon is added or Explorer restarts).
+static TOOLTIP: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 /// Message Windows broadcasts when the taskbar is recreated (id registered at runtime)
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -222,6 +226,31 @@ pub fn set_update(version: Option<String>) {
     *UPDATE.lock() = version;
 }
 
+/// Updates the notification area icon's hover tooltip with live ARC Drive sync status off the UI
+/// thread (deduplicated and cached across icon creation and taskbar restarts).
+pub fn set_tooltip(text: &str) {
+    {
+        let mut cached = TOOLTIP.lock();
+        if cached.as_deref() == Some(text) {
+            return;
+        }
+        *cached = Some(text.to_owned());
+    }
+    let raw = WINDOW.load(Ordering::Relaxed);
+    if raw == 0 || FOR_NOTICE.load(Ordering::Relaxed) {
+        return;
+    }
+    let text = text.to_owned();
+    crate::spawn_thread("tray-tooltip", move || {
+        let hwnd = HWND(raw as *mut _);
+        let mut data = icon_data(hwnd);
+        data.uFlags = NIF_TIP;
+        fill(&mut data.szTip, &text);
+        // SAFETY: `data` describes our tray window's icon and `szTip` is NUL-terminated.
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) };
+    });
+}
+
 /// Remove the icon (before quitting or when the setting is turned off). No-op if never added.
 pub fn remove() {
     let raw = WINDOW.swap(0, Ordering::Relaxed);
@@ -293,9 +322,11 @@ fn add_icon(hwnd: HWND) -> bool {
             })
             .unwrap_or_default(),
     };
-    for (slot, unit) in data.szTip.iter_mut().zip("ARC Drive".encode_utf16()) {
-        *slot = unit;
-    }
+    let tip = TOOLTIP
+        .lock()
+        .clone()
+        .unwrap_or_else(|| "ARC Drive".to_owned());
+    fill(&mut data.szTip, &tip);
     // SAFETY: data's fields are valid for the call.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) }.as_bool();
     // The shell has copied the icon (or failed); ours is no longer needed.
@@ -391,6 +422,33 @@ fn notice_gone() {
     }
 }
 
+/// Converts a physical screen cursor point to logical pixels using its monitor's effective DPI,
+/// matching GPUI's `WindowsDisplay::bounds` / `visible_bounds` coordinate space.
+fn physical_point_to_logical(pt: POINT) -> (i32, i32) {
+    // SAFETY: `MonitorFromPoint` takes a value `POINT` and returns the nearest monitor handle.
+    let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    // SAFETY: `monitor` is a valid HMONITOR and `dpi_x`/`dpi_y` are valid writable out pointers.
+    let ok =
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) }
+            .is_ok();
+    let scale_x = if ok && dpi_x > 0 {
+        dpi_x as f32 / 96.0
+    } else {
+        1.0
+    };
+    let scale_y = if ok && dpi_y > 0 {
+        dpi_y as f32 / 96.0
+    } else {
+        1.0
+    };
+    (
+        (pt.x as f32 / scale_x).round() as i32,
+        (pt.y as f32 / scale_y).round() as i32,
+    )
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -400,7 +458,17 @@ unsafe extern "system" fn window_proc(
     if message == WM_TRAY {
         // Low 16 bits are the mouse message, or what became of a notification.
         match (lparam.0 as u32) & 0xFFFF {
-            WM_LBUTTONUP => send(TrayCommand::Open),
+            WM_LBUTTONUP => {
+                let mut at = POINT::default();
+                // SAFETY: `at` is a valid out pointer for the current cursor screen coordinates.
+                let logical = unsafe { GetCursorPos(&raw mut at) }
+                    .ok()
+                    .map(|()| physical_point_to_logical(at));
+                send(TrayCommand::TogglePopover {
+                    anchor_x: logical.map(|(x, _)| x),
+                    anchor_y: logical.map(|(_, y)| y),
+                });
+            }
             WM_RBUTTONUP => show_menu(hwnd),
             NIN_BALLOONUSERCLICK => {
                 send(TrayCommand::Open);

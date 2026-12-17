@@ -247,6 +247,9 @@ pub(crate) mod tray {
     /// The menu's update entry: no menu here.
     pub(crate) fn set_update(_version: Option<String>) {}
 
+    /// The icon's hover tooltip: no icon here.
+    pub(crate) fn set_tooltip(_text: &str) {}
+
     /// Takes the icon away: there is none.
     pub(crate) fn remove() {}
 

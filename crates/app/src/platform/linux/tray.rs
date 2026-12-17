@@ -6,7 +6,7 @@ use rust_i18n::t;
 
 use crate::platform::tray::TrayCommand;
 
-pub(crate) use icon::{available, remove, set_takeover, set_update, set_visible};
+pub(crate) use icon::{available, remove, set_takeover, set_tooltip, set_update, set_visible};
 
 /// The icon as a PNG, for a desktop that has none of Arke's in its icon theme (a portable
 /// copy, an install not yet run through the icon cache).

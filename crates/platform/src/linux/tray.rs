@@ -43,12 +43,14 @@ struct Shown {
     handle: Option<Handle<Item>>,
     takeover: bool,
     update: Option<String>,
+    tooltip: Option<String>,
 }
 
 static SHOWN: Mutex<Shown> = Mutex::new(Shown {
     handle: None,
     takeover: false,
     update: None,
+    tooltip: None,
 });
 
 /// The xdg-activation token the desktop gave with the last click on the icon or its menu (the
@@ -147,6 +149,10 @@ pub fn set_visible(visible: bool) -> bool {
         pixmap: setup.pixmap.clone(),
         takeover: shown.takeover,
         update: shown.update.clone(),
+        tooltip: shown
+            .tooltip
+            .clone()
+            .unwrap_or_else(|| "ARC Drive".to_owned()),
     };
     // Without a watcher yet (a desktop that is still starting, GNOME's extension off) the icon
     // is made all the same and appears when one comes.
@@ -181,6 +187,19 @@ pub fn set_update(version: Option<String>) {
     }
 }
 
+/// Updates the notification area icon's hover tooltip on Linux StatusNotifierItem.
+pub fn set_tooltip(text: &str) {
+    let mut shown = SHOWN.lock();
+    if shown.tooltip.as_deref() == Some(text) {
+        return;
+    }
+    shown.tooltip = Some(text.to_owned());
+    if let Some(handle) = &shown.handle {
+        let tip = text.to_owned();
+        handle.update(|item| item.tooltip = tip);
+    }
+}
+
 /// Takes the icon away.
 pub fn remove() {
     let handle = SHOWN.lock().handle.take();
@@ -196,6 +215,7 @@ struct Item {
     pixmap: Vec<ksni::Icon>,
     takeover: bool,
     update: Option<String>,
+    tooltip: String,
 }
 
 impl Item {
@@ -244,14 +264,17 @@ impl ksni::Tray for Item {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
-            title: "Arke".to_owned(),
+            title: self.tooltip.clone(),
             ..Default::default()
         }
     }
 
-    /// A click opens a window.
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(TrayCommand::Open);
+    /// A click toggles the centralized sync popover.
+    fn activate(&mut self, x: i32, y: i32) {
+        self.send(TrayCommand::TogglePopover {
+            anchor_x: (x != 0 || y != 0).then_some(x),
+            anchor_y: (x != 0 || y != 0).then_some(y),
+        });
     }
 
     fn secondary_activate(&mut self, _x: i32, _y: i32) {

@@ -321,13 +321,22 @@ pub trait VfsBackend: Send + Sync + 'static {
 /// Production [`VfsBackend`] backed directly by a live [`TelegramDrive`].
 pub struct TelegramVfsBackend {
     drive: Arc<TelegramDrive>,
+    meter: Option<Arc<crate::daemon::TransferMeter>>,
 }
 
 impl TelegramVfsBackend {
     /// Wraps `drive` so [`ReadOnlyVfs`] reads from its offline `Metadata Cache` and hydrates via
     /// its bounded `Content Cache`.
     pub fn new(drive: Arc<TelegramDrive>) -> Self {
-        Self { drive }
+        Self { drive, meter: None }
+    }
+
+    /// Attaches a shared [`crate::daemon::TransferMeter`] so on-demand hydrations report live
+    /// download throughput to the daemon status tile.
+    #[must_use]
+    pub fn with_transfer_meter(mut self, meter: Arc<crate::daemon::TransferMeter>) -> Self {
+        self.meter = Some(meter);
+        self
     }
 }
 
@@ -414,9 +423,25 @@ impl VfsBackend for TelegramVfsBackend {
     }
 
     fn hydrate(&self, drive_path: &str) -> Result<PathBuf, VfsError> {
-        self.drive
+        let already_cached = self.drive.is_file_cached(drive_path);
+        let _active = (!already_cached)
+            .then(|| {
+                self.meter
+                    .as_ref()
+                    .map(crate::daemon::TransferMeter::begin_transfer)
+            })
+            .flatten();
+        let path = self
+            .drive
             .fetch_to_cache(drive_path, u64::MAX)
-            .map_err(|err| map_remote_error(drive_path, err))
+            .map_err(|err| map_remote_error(drive_path, err))?;
+        if !already_cached
+            && let Some(meter) = &self.meter
+            && let Ok(meta) = fs::metadata(&path)
+        {
+            meter.record_download_bytes(meta.len());
+        }
+        Ok(path)
     }
 
     fn volume_info(&self) -> Result<VfsVolumeInfo, VfsError> {

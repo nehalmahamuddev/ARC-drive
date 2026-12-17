@@ -78,6 +78,7 @@ pub(crate) struct UploadSummary {
     pub(crate) active_items: usize,
     pub(crate) finished_items: usize,
     pub(crate) overall_fraction: Option<f32>,
+    pub(crate) speed_bps: u64,
     pub(crate) speed_text: Option<String>,
     /// `Some(true)` if an unseen upload failed, `Some(false)` if unseen finished ok.
     pub(crate) unseen: Option<bool>,
@@ -449,6 +450,7 @@ impl UploadTrayStore {
             active_items,
             finished_items,
             overall_fraction,
+            speed_bps: if active_items > 0 { total_speed } else { 0 },
             speed_text,
             unseen: store.unseen,
         }

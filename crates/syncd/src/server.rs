@@ -193,6 +193,9 @@ impl IpcServer {
                 self.daemon.clear_error_log(id);
                 write_reply(stream, &Reply::Ack)?;
             }
+            Request::RetryErrorLog { id } => {
+                write_reply(stream, &ack_or_error(self.daemon.retry_error_log(id)))?;
+            }
             Request::SyncFolders => {
                 let (folders, exclude_patterns) = self.daemon.sync_folders();
                 write_reply(
@@ -1561,6 +1564,104 @@ mod tests {
         SystemDirectoryLinkDriver
             .remove_directory_link(&local_folder)
             .map_err(io::Error::other)?;
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+        Ok(())
+    }
+
+    #[test]
+    fn ipc_streams_live_transfer_rates_and_resolves_categorized_error_logs() -> io::Result<()> {
+        use crate::daemon::TransferTelemetry;
+        use crate::proto::{ErrorCategory, ErrorLogEntry};
+
+        struct TelemetryBackend {
+            retried: parking_lot::Mutex<Vec<Option<String>>>,
+        }
+
+        impl SyncBackend for TelemetryBackend {
+            fn connection_state(&self) -> ConnectionState {
+                ConnectionState::Connected {
+                    account_label: "@tray_user".to_owned(),
+                }
+            }
+
+            fn pending_uploads(&self) -> u64 {
+                3
+            }
+
+            fn transfer_telemetry(&self) -> TransferTelemetry {
+                TransferTelemetry {
+                    active_transfers: 2,
+                    upload_bytes_per_sec: 2_097_152,
+                    download_bytes_per_sec: 1_048_576,
+                }
+            }
+
+            fn retry_failed_uploads(&self, path_filter: Option<&str>) -> Result<usize, SyncError> {
+                self.retried.lock().push(path_filter.map(str::to_owned));
+                Ok(1)
+            }
+
+            fn tick_sync(&self, _paused: &AtomicBool) -> Result<TickOutcome, SyncError> {
+                Ok(TickOutcome::Idle)
+            }
+
+            fn flush_manifest(&self) -> Result<(), SyncError> {
+                Ok(())
+            }
+        }
+
+        let ep = unique_endpoint("tray_telemetry_and_retry")?;
+        let backend = Arc::new(TelemetryBackend {
+            retried: parking_lot::Mutex::new(Vec::new()),
+        });
+        let daemon = SyncDaemon::start_paused(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(40),
+        );
+        let sync_err_id = daemon.record_error(ErrorLogEntry {
+            id: 0,
+            timestamp_ms: 1_700_000_000_000,
+            category: ErrorCategory::SyncFailed,
+            path: Some("/Docs/report.docx".to_owned()),
+            message: "network timeout uploading report.docx".to_owned(),
+        });
+        let conflict_id = daemon.record_error(ErrorLogEntry {
+            id: 0,
+            timestamp_ms: 1_700_000_000_100,
+            category: ErrorCategory::Conflict,
+            path: Some("/Docs/notes.md".to_owned()),
+            message: "kept both versions".to_owned(),
+        });
+
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+        let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+
+        let status = client.status()?;
+        assert_eq!(status.active_transfers, 2);
+        assert_eq!(status.upload_bytes_per_sec, 2_097_152);
+        assert_eq!(status.download_bytes_per_sec, 1_048_576);
+        assert_eq!(status.error_log_count, 2);
+
+        // Retrying a SyncFailed entry while globally paused must NOT erase it.
+        assert!(client.retry_error_log(sync_err_id).is_err());
+        assert_eq!(client.status()?.error_log_count, 2);
+
+        client.resume()?;
+        client.retry_error_log(sync_err_id)?;
+        assert_eq!(
+            backend.retried.lock().clone(),
+            vec![Some("/Docs/report.docx".to_owned())]
+        );
+        assert_eq!(client.status()?.error_log_count, 1);
+
+        // "Keep Both" acknowledges and clears the conflict entry cleanly.
+        client.retry_error_log(conflict_id)?;
+        assert_eq!(client.status()?.error_log_count, 0);
+        assert!(client.error_logs()?.is_empty());
+
         server.stop();
         daemon.shutdown(Duration::from_secs(1));
         let _ = handle.join();

@@ -1115,6 +1115,390 @@ tray.update:
   fr: "Mettre à jour vers Arke %{version}"
   ko: "Arke %{version}(으)로 업데이트"
   th: "อัปเดตเป็น Arke %{version}"
+tray_sync.title:
+  en: ARC Drive
+  zh-TW: ARC Drive
+  zh-CN: ARC Drive
+  de: ARC Drive
+  es: ARC Drive
+  pt-BR: ARC Drive
+  ja: ARC Drive
+  ru: ARC Drive
+  fr: ARC Drive
+  ko: ARC Drive
+  th: ARC Drive
+tray_sync.status_connected:
+  en: "Connected · %{account}"
+  zh-TW: "已連線 · %{account}"
+  zh-CN: "已连接 · %{account}"
+  de: "Verbunden · %{account}"
+  es: "Conectado · %{account}"
+  pt-BR: "Conectado · %{account}"
+  ja: "接続済み · %{account}"
+  ru: "Подключено · %{account}"
+  fr: "Connecté · %{account}"
+  ko: "연결됨 · %{account}"
+  th: "เชื่อมต่อแล้ว · %{account}"
+tray_sync.status_paused:
+  en: Sync paused
+  zh-TW: 已暫停同步
+  zh-CN: 已暂停同步
+  de: Synchronisierung pausiert
+  es: Sincronización en pausa
+  pt-BR: Sincronização pausada
+  ja: 同期を一時停止中
+  ru: Синхронизация приостановлена
+  fr: Synchronisation en pause
+  ko: 동기화 일시 중지됨
+  th: หยุดการซิงค์ชั่วคราว
+tray_sync.status_offline:
+  en: Offline (local cache available)
+  zh-TW: 離線（可使用本機快取）
+  zh-CN: 离线（可使用本地缓存）
+  de: Offline (lokaler Cache verfügbar)
+  es: Sin conexión (caché local disponible)
+  pt-BR: Offline (cache local disponível)
+  ja: オフライン（ローカルキャッシュ利用可能）
+  ru: Не в сети (доступен локальный кэш)
+  fr: Hors ligne (cache local disponible)
+  ko: 오프라인(로컬 캐시 사용 가능)
+  th: ออฟไลน์ (ใช้แคชในเครื่องได้)
+tray_sync.status_checking:
+  en: Connecting to ARC Drive…
+  zh-TW: 正在連線到 ARC Drive…
+  zh-CN: 正在连接到 ARC Drive…
+  de: Verbindung zu ARC Drive wird hergestellt…
+  es: Conectando con ARC Drive…
+  pt-BR: Conectando ao ARC Drive…
+  ja: ARC Drive に接続中…
+  ru: Подключение к ARC Drive…
+  fr: Connexion à ARC Drive…
+  ko: ARC Drive에 연결 중…
+  th: กำลังเชื่อมต่อกับ ARC Drive…
+tray_sync.status_signed_out:
+  en: Sign in to ARC Drive
+  zh-TW: 登入 ARC Drive
+  zh-CN: 登录 ARC Drive
+  de: Bei ARC Drive anmelden
+  es: Iniciar sesión en ARC Drive
+  pt-BR: Entrar no ARC Drive
+  ja: ARC Drive にサインイン
+  ru: Войдите в ARC Drive
+  fr: Se connecter à ARC Drive
+  ko: ARC Drive에 로그인
+  th: ลงชื่อเข้าใช้ ARC Drive
+tray_sync.status_disconnected:
+  en: Background sync service offline
+  zh-TW: 背景同步服務未執行
+  zh-CN: 后台同步服务未运行
+  de: Hintergrund-Synchronisierungsdienst offline
+  es: Servicio de sincronización en segundo plano sin conexión
+  pt-BR: Serviço de sincronização em segundo plano offline
+  ja: バックグラウンド同期サービスがオフライン
+  ru: Фоновая служба синхронизации не в сети
+  fr: Service de synchronisation en arrière-plan hors ligne
+  ko: 백그라운드 동기화 서비스 오프라인
+  th: บริการซิงค์พื้นหลังออฟไลน์
+tray_sync.active_transfers_one:
+  en: "%{count} active transfer"
+  zh-TW: "%{count} 個進行中的傳輸"
+  zh-CN: "%{count} 个进行中的传输"
+  de: "%{count} aktive Übertragung"
+  es: "%{count} transferencia activa"
+  pt-BR: "%{count} transferência ativa"
+  ja: "%{count} 件の転送が進行中"
+  ru: "Активных передач: %{count}"
+  fr: "%{count} transfert actif"
+  ko: "활성 전송 %{count}개"
+  th: "กำลังถ่ายโอน %{count} รายการ"
+tray_sync.active_transfers_other:
+  en: "%{count} active transfers"
+  zh-TW: "%{count} 個進行中的傳輸"
+  zh-CN: "%{count} 个进行中的传输"
+  de: "%{count} aktive Übertragungen"
+  es: "%{count} transferencias activas"
+  pt-BR: "%{count} transferências ativas"
+  ja: "%{count} 件の転送が進行中"
+  ru: "Активных передач: %{count}"
+  fr: "%{count} transferts actifs"
+  ko: "활성 전송 %{count}개"
+  th: "กำลังถ่ายโอน %{count} รายการ"
+tray_sync.up_to_date:
+  en: All files up to date
+  zh-TW: 所有檔案皆為最新狀態
+  zh-CN: 所有文件均为最新状态
+  de: Alle Dateien sind aktuell
+  es: Todos los archivos actualizados
+  pt-BR: Todos os arquivos atualizados
+  ja: すべてのファイルが最新です
+  ru: Все файлы актуальны
+  fr: Tous les fichiers sont à jour
+  ko: 모든 파일이 최신 상태입니다
+  th: ไฟล์ทั้งหมดเป็นปัจจุบันแล้ว
+tray_sync.speed_up:
+  en: "Upload %{rate}"
+  zh-TW: "上傳 %{rate}"
+  zh-CN: "上传 %{rate}"
+  de: "Upload %{rate}"
+  es: "Subida %{rate}"
+  pt-BR: "Envio %{rate}"
+  ja: "アップロード %{rate}"
+  ru: "Отправка %{rate}"
+  fr: "Envoi %{rate}"
+  ko: "업로드 %{rate}"
+  th: "อัปโหลด %{rate}"
+tray_sync.speed_down:
+  en: "Download %{rate}"
+  zh-TW: "下載 %{rate}"
+  zh-CN: "下载 %{rate}"
+  de: "Download %{rate}"
+  es: "Descarga %{rate}"
+  pt-BR: "Download %{rate}"
+  ja: "ダウンロード %{rate}"
+  ru: "Загрузка %{rate}"
+  fr: "Téléchargement %{rate}"
+  ko: "다운로드 %{rate}"
+  th: "ดาวน์โหลด %{rate}"
+tray_sync.pause:
+  en: Pause sync
+  zh-TW: 暫停同步
+  zh-CN: 暂停同步
+  de: Synchronisierung pausieren
+  es: Pausar sincronización
+  pt-BR: Pausar sincronização
+  ja: 同期を一時停止
+  ru: Приостановить синхронизацию
+  fr: Mettre en pause
+  ko: 동기화 일시 중지
+  th: หยุดการซิงค์ชั่วคราว
+tray_sync.resume:
+  en: Resume sync
+  zh-TW: 繼續同步
+  zh-CN: 继续同步
+  de: Synchronisierung fortsetzen
+  es: Reanudar sincronización
+  pt-BR: Retomar sincronização
+  ja: 同期を再開
+  ru: Возобновить синхронизацию
+  fr: Reprendre
+  ko: 동기화 재개
+  th: ซิงค์ต่อ
+tray_sync.open_drive:
+  en: "Open %{drive}"
+  zh-TW: "開啟 %{drive}"
+  zh-CN: "打开 %{drive}"
+  de: "%{drive} öffnen"
+  es: "Abrir %{drive}"
+  pt-BR: "Abrir %{drive}"
+  ja: "%{drive} を開く"
+  ru: "Открыть %{drive}"
+  fr: "Ouvrir %{drive}"
+  ko: "%{drive} 열기"
+  th: "เปิด %{drive}"
+tray_sync.open_in_explorer:
+  en: Explorer
+  zh-TW: 檔案總管
+  zh-CN: 资源管理器
+  de: Explorer
+  es: Explorador
+  pt-BR: Explorer
+  ja: エクスプローラー
+  ru: Проводник
+  fr: Explorateur
+  ko: 탐색기
+  th: Explorer
+tray_sync.open_arke:
+  en: Open Arke
+  zh-TW: 開啟 Arke
+  zh-CN: 打开 Arke
+  de: Arke öffnen
+  es: Abrir Arke
+  pt-BR: Abrir Arke
+  ja: Arke を開く
+  ru: Открыть Arke
+  fr: Ouvrir Arke
+  ko: Arke 열기
+  th: เปิด Arke
+tray_sync.errors_title:
+  en: Error Logs
+  zh-TW: 錯誤記錄
+  zh-CN: 错误日志
+  de: Fehlerprotokoll
+  es: Registro de errores
+  pt-BR: Logs de erro
+  ja: エラーログ
+  ru: Журнал ошибок
+  fr: Journal d'erreurs
+  ko: 오류 로그
+  th: บันทึกข้อผิดพลาด
+tray_sync.errors_empty:
+  en: No sync errors
+  zh-TW: 沒有同步錯誤
+  zh-CN: 没有同步错误
+  de: Keine Synchronisierungsfehler
+  es: Sin errores de sincronización
+  pt-BR: Sem erros de sincronização
+  ja: 同期エラーはありません
+  ru: Ошибок синхронизации нет
+  fr: Aucune erreur de synchronisation
+  ko: 동기화 오류 없음
+  th: ไม่มีข้อผิดพลาดในการซิงค์
+tray_sync.clear_all:
+  en: Clear all
+  zh-TW: 全部清除
+  zh-CN: 全部清除
+  de: Alle löschen
+  es: Borrar todo
+  pt-BR: Limpar tudo
+  ja: すべてクリア
+  ru: Очистить все
+  fr: Tout effacer
+  ko: 모두 지우기
+  th: ล้างทั้งหมด
+tray_sync.retry:
+  en: Retry
+  zh-TW: 重試
+  zh-CN: 重试
+  de: Erneut versuchen
+  es: Reintentar
+  pt-BR: Tentar novamente
+  ja: 再試行
+  ru: Повторить
+  fr: Réessayer
+  ko: 다시 시도
+  th: ลองอีกครั้ง
+tray_sync.keep_both:
+  en: Keep Both
+  zh-TW: 保留兩者
+  zh-CN: 保留两者
+  de: Beide behalten
+  es: Conservar ambos
+  pt-BR: Manter ambos
+  ja: 両方を保持
+  ru: Сохранить оба
+  fr: Conserver les deux
+  ko: 둘 다 유지
+  th: เก็บไว้ทั้งสอง
+tray_sync.dismiss:
+  en: Dismiss
+  zh-TW: 忽略
+  zh-CN: 忽略
+  de: Verwerfen
+  es: Descartar
+  pt-BR: Dispensar
+  ja: 閉じる
+  ru: Скрыть
+  fr: Ignorer
+  ko: 닫기
+  th: ปิด
+tray_sync.cat_network:
+  en: Network / Sync error
+  zh-TW: 網路 / 同步錯誤
+  zh-CN: 网络 / 同步错误
+  de: Netzwerk- / Synchronisierungsfehler
+  es: Error de red / sincronización
+  pt-BR: Erro de rede / sincronização
+  ja: ネットワーク / 同期エラー
+  ru: Ошибка сети / синхронизации
+  fr: Erreur réseau / synchronisation
+  ko: 네트워크 / 동기화 오류
+  th: ข้อผิดพลาดเครือข่าย / การซิงค์
+tray_sync.cat_oversized:
+  en: Oversized file
+  zh-TW: 檔案過大
+  zh-CN: 文件过大
+  de: Datei zu groß
+  es: Archivo demasiado grande
+  pt-BR: Arquivo muito grande
+  ja: ファイルサイズ超過
+  ru: Слишком большой файл
+  fr: Fichier trop volumineux
+  ko: 파일 크기 초과
+  th: ไฟล์มีขนาดใหญ่เกินไป
+tray_sync.cat_conflict:
+  en: Sync conflict
+  zh-TW: 同步衝突
+  zh-CN: 同步冲突
+  de: Synchronisierungskonflikt
+  es: Conflicto de sincronización
+  pt-BR: Conflito de sincronização
+  ja: 同期の競合
+  ru: Конфликт синхронизации
+  fr: Conflit de synchronisation
+  ko: 동기화 충돌
+  th: ความขัดแย้งในการซิงค์
+tray_sync.cat_mount:
+  en: Virtual drive error
+  zh-TW: 虛擬磁碟錯誤
+  zh-CN: 虚拟驱动器错误
+  de: Fehler am virtuellen Laufwerk
+  es: Error de unidad virtual
+  pt-BR: Erro na unidade virtual
+  ja: 仮想ドライブエラー
+  ru: Ошибка виртуального диска
+  fr: Erreur du lecteur virtuel
+  ko: 가상 드라이브 오류
+  th: ข้อผิดพลาดไดรฟ์เสมือน
+tray_sync.cat_guard:
+  en: Safety pause
+  zh-TW: 安全暫停
+  zh-CN: 安全暂停
+  de: Sicherheitspause
+  es: Pausa de seguridad
+  pt-BR: Pausa de segurança
+  ja: 安全のため一時停止
+  ru: Пауза безопасности
+  fr: Pause de sécurité
+  ko: 안전 일시 중지
+  th: หยุดชั่วคราวเพื่อความปลอดภัย
+tray_sync.tooltip_paused:
+  en: ARC Drive — Sync paused
+  zh-TW: ARC Drive — 已暫停同步
+  zh-CN: ARC Drive — 已暂停同步
+  de: ARC Drive — Synchronisierung pausiert
+  es: ARC Drive — Sincronización en pausa
+  pt-BR: ARC Drive — Sincronização pausada
+  ja: ARC Drive — 同期を一時停止中
+  ru: ARC Drive — Синхронизация приостановлена
+  fr: ARC Drive — Synchronisation en pause
+  ko: ARC Drive — 동기화 일시 중지됨
+  th: ARC Drive — หยุดการซิงค์ชั่วคราว
+tray_sync.tooltip_syncing:
+  en: "ARC Drive — Syncing (%{count})"
+  zh-TW: "ARC Drive — 正在同步 (%{count})"
+  zh-CN: "ARC Drive — 正在同步 (%{count})"
+  de: "ARC Drive — Synchronisiere (%{count})"
+  es: "ARC Drive — Sincronizando (%{count})"
+  pt-BR: "ARC Drive — Sincronizando (%{count})"
+  ja: "ARC Drive — 同期中 (%{count})"
+  ru: "ARC Drive — Синхронизация (%{count})"
+  fr: "ARC Drive — Synchronisation (%{count})"
+  ko: "ARC Drive — 동기화 중 (%{count})"
+  th: "ARC Drive — กำลังซิงค์ (%{count})"
+tray_sync.tooltip_up_to_date:
+  en: ARC Drive — Up to date
+  zh-TW: ARC Drive — 已是最新狀態
+  zh-CN: ARC Drive — 已是最新状态
+  de: ARC Drive — Aktuell
+  es: ARC Drive — Actualizado
+  pt-BR: ARC Drive — Atualizado
+  ja: ARC Drive — 最新です
+  ru: ARC Drive — Актуально
+  fr: ARC Drive — À jour
+  ko: ARC Drive — 최신 상태
+  th: ARC Drive — เป็นปัจจุบันแล้ว
+tray_sync.tooltip_offline:
+  en: ARC Drive — Offline
+  zh-TW: ARC Drive — 離線
+  zh-CN: ARC Drive — 离线
+  de: ARC Drive — Offline
+  es: ARC Drive — Sin conexión
+  pt-BR: ARC Drive — Offline
+  ja: ARC Drive — オフライン
+  ru: ARC Drive — Не в сети
+  fr: ARC Drive — Hors ligne
+  ko: ARC Drive — 오프라인
+  th: ARC Drive — ออฟไลน์
 menu.host_blocked:
   en: "The Windows menu was blocked (usually by antivirus)"
   zh-TW: "Windows 選單遭到封鎖（通常是防毒軟體）"

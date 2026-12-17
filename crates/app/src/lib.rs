@@ -139,6 +139,7 @@ mod tg_live_edit;
 mod thumb_host;
 mod touch_hold;
 mod tray;
+mod tray_popover;
 mod ui_stall;
 #[cfg(windows)]
 mod uninstall;

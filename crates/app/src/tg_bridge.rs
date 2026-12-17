@@ -1557,6 +1557,9 @@ impl TgRuntime {
         let coordinator_for_syncd = Arc::clone(&coordinator);
         let syncd = SyncDaemonBridge::init(cx, move |daemon_status, cx| {
             coordinator_for_syncd.set_sync_paused(daemon_status.paused);
+            crate::platform::tray::set_tooltip(&crate::tray_popover::format_tray_tooltip(
+                daemon_status,
+            ));
             if let Some(mapped) = map_daemon_connection(&daemon_status.connection) {
                 session_for_syncd.update(cx, |store, cx| store.apply(mapped, cx));
             }
@@ -1674,6 +1677,29 @@ impl TgRuntime {
     /// Returns the reactive `arke-syncd` status store entity, if initialized.
     pub(crate) fn syncd_store(cx: &App) -> Option<Entity<crate::syncd_bridge::SyncDaemonStore>> {
         cx.try_global::<Self>().map(|rt| rt.syncd.store())
+    }
+
+    /// Globally pauses or resumes background sync across `arke-syncd`, the tray popover, and the
+    /// main Arke window.
+    pub(crate) fn set_sync_paused(paused: bool, cx: &App) {
+        if let Some(rt) = cx.try_global::<Self>() {
+            rt.coordinator.set_sync_paused(paused);
+            rt.syncd.set_paused(paused);
+        }
+    }
+
+    /// Retries or resolves an actionable daemon Error Log entry by `id`.
+    pub(crate) fn retry_error_log(id: u64, cx: &App) {
+        if let Some(rt) = cx.try_global::<Self>() {
+            rt.syncd.retry_error_log(id);
+        }
+    }
+
+    /// Dismisses a single daemon Error Log entry by `id`, or clears all entries when `id` is `None`.
+    pub(crate) fn clear_error_log(id: Option<u64>, cx: &App) {
+        if let Some(rt) = cx.try_global::<Self>() {
+            rt.syncd.clear_error_log(id);
+        }
     }
 
     /// Sends an explicit approve or reject/restore decision for a pending mass-delete alert.

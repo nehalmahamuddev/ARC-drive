@@ -399,6 +399,45 @@ impl UploadQueue {
         })
     }
 
+    /// Resets failed upload jobs (optionally scoped to `path_filter` when it is a canonical
+    /// non-root ARC Drive path) back to `Queued` with immediate `next_retry_at` so the daemon
+    /// retries them on the very next tick.
+    pub fn retry_failed_now(&self, path_filter: Option<&str>, now_ms: i64) -> StoreResult<usize> {
+        let canonical = path_filter
+            .map(str::trim)
+            .filter(|p| p.starts_with('/') && *p != "/")
+            .and_then(|p| normalize_non_root_path(p).ok());
+        with_conn(&self.conn, |conn| {
+            let updated = if let Some(target) = canonical {
+                conn.execute(
+                    "UPDATE upload_queue
+                     SET state = ?1, next_retry_at = ?2, updated_at = ?2
+                     WHERE target_drive_path = ?3 AND state IN (?4, ?5)",
+                    params![
+                        UploadState::Queued.as_str(),
+                        now_ms,
+                        target,
+                        UploadState::FailedRetryable.as_str(),
+                        UploadState::FailedMissingSource.as_str(),
+                    ],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE upload_queue
+                     SET state = ?1, next_retry_at = ?2, updated_at = ?2
+                     WHERE state IN (?3, ?4)",
+                    params![
+                        UploadState::Queued.as_str(),
+                        now_ms,
+                        UploadState::FailedRetryable.as_str(),
+                        UploadState::FailedMissingSource.as_str(),
+                    ],
+                )?
+            };
+            Ok(updated)
+        })
+    }
+
     /// Deletes a job from the Upload Queue (e.g. user cancellation).
     pub fn cancel(&self, job_id: i64) -> StoreResult<bool> {
         with_conn(&self.conn, |conn| {

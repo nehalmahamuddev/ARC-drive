@@ -1,5 +1,7 @@
 //! The resident Arke's notification area icon and its menu.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::App;
@@ -43,9 +45,16 @@ pub(crate) fn install_tray(
     })
     .detach();
     let services = services.clone();
+    let last_popover_dismissed = Rc::new(Cell::new(None));
     cx.spawn(async move |cx| {
         while let Ok(command) = commands.recv_async().await {
+            let dismissed = Rc::clone(&last_popover_dismissed);
             cx.update(|cx| match command {
+                platform::tray::TrayCommand::TogglePopover { anchor_x, anchor_y } => {
+                    platform::tray::apply_activation_token(cx);
+                    let _ =
+                        crate::tray_popover::toggle(cx, &services, anchor_x, anchor_y, dismissed);
+                }
                 platform::tray::TrayCommand::Open => {
                     platform::tray::apply_activation_token(cx);
                     // Brings back the window used last (restored if minimized); a new window only

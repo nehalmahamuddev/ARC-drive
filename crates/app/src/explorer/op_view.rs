@@ -220,68 +220,31 @@ impl Explorer {
     fn op_center_and_list(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let jobs = OpCenter::jobs(cx);
         let uploads = crate::upload_tray::UploadTrayStore::summary(cx);
-        if jobs.is_empty() && uploads.total_items == 0 {
+        let syncd_snapshot = crate::tray_popover::LiveSyncSnapshot::read(cx);
+        let show_syncd = syncd_snapshot
+            .as_ref()
+            .is_some_and(crate::tray_popover::LiveSyncSnapshot::should_surface_in_top_bar);
+        if jobs.is_empty() && uploads.total_items == 0 && !show_syncd {
             return None;
         }
-        // Newest first, skipping generic OpCenter rows that are already represented by the
-        // per-file ARC Drive upload rows so the popover never duplicates them.
-        let rows: Vec<Row> = jobs
-            .iter()
-            .rev()
-            .filter(|job| !crate::upload_tray::UploadTrayStore::covers_op(&job.progress, cx))
-            .map(|job| Row {
-                id: job.id,
-                icon: crate::op_center::op_icon(job.verb),
-                title: job.title_parts(),
-                detail: job.detail(),
-                state: job.state.clone(),
-                fraction: job.fraction(),
-                stopping: job.progress.cancel.load(Ordering::Relaxed),
-                progress: Arc::clone(&job.progress),
-                undo: job
-                    .undo
-                    .filter(|id| crate::explorer::UndoHistory::has(cx, *id)),
-                redo: job
-                    .redo
-                    .filter(|id| crate::explorer::RedoStack::has(cx, *id)),
-                retry: job.retry.is_some(),
-                // Approved, it runs like any job.
-                admin: job
-                    .admin
-                    .clone()
-                    .filter(|a| a.asks() || !job.progress.approved.load(Ordering::Relaxed)),
-                failures: job.failures.clone(),
-                queued: job.queued(),
-                pause: job.can_pause().then(|| job.paused()),
-            })
-            .collect();
+        let rows = build_op_rows(jobs, cx);
         let running: Vec<&Row> = rows
             .iter()
             .filter(|row| row.state == JobState::Running)
             .collect();
-        let total_running = running.len() + uploads.active_items;
-        // Several running: ring shows the average; any unknown total makes it spin.
-        let overall = if running.is_empty() {
-            uploads.overall_fraction
-        } else if uploads.active_items == 0 {
-            running
-                .iter()
-                .map(|row| row.fraction)
-                .sum::<Option<f32>>()
-                .map(|sum| sum / running.len().max(1) as f32)
-        } else {
-            let ops_sum = running.iter().map(|row| row.fraction).sum::<Option<f32>>();
-            ops_sum
-                .zip(uploads.overall_fraction)
-                .map(|(a, b)| (a + b) / (running.len() + 1) as f32)
-        };
-        // A card asking about permission waits on the user: the button keeps a dot until then.
-        let unseen = match (OpCenter::unseen(cx), uploads.unseen) {
-            (Some(a), Some(b)) => Some(a || b),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => OpCenter::asking_admin(cx).then_some(false),
-        };
+        let syncd_active = syncd_snapshot.as_ref().map_or(0, |s| {
+            if s.paused() {
+                0
+            } else {
+                usize::try_from(s.daemon_active_transfers).unwrap_or(usize::MAX)
+            }
+        });
+        let total_running = running
+            .len()
+            .saturating_add(uploads.active_items)
+            .saturating_add(syncd_active);
+        let overall = combined_progress(&running, &uploads);
+        let unseen = combined_unseen(cx, &uploads, syncd_snapshot.as_ref());
         let open = self.ops_list.is_open();
         let tip = if total_running == 0 {
             t!("ops.center_title").into_owned()
@@ -289,13 +252,20 @@ impl Explorer {
             t!("ops.center_running", count = total_running).into_owned()
         };
         let busy = total_running > 0;
-        // Speed next to the ring (prefer live per-file upload speed, else running op speed).
-        let speed = uploads.speed_text.clone().or_else(|| {
-            jobs.iter()
-                .rev()
-                .filter(|job| job.running())
-                .find_map(crate::op_center::Job::speed_text)
-        });
+        let speed = uploads
+            .speed_text
+            .or_else(|| {
+                syncd_snapshot.as_ref().and_then(|s| {
+                    let rate = s.upload_bps.saturating_add(s.download_bps);
+                    (rate > 0).then(|| crate::tray_popover::format_rate(rate))
+                })
+            })
+            .or_else(|| {
+                jobs.iter()
+                    .rev()
+                    .filter(|job| job.running())
+                    .find_map(crate::op_center::Job::speed_text)
+            });
         let ring = busy.then(|| {
             if running.is_empty() {
                 let (start, sweep) = self.ring_frame(overall, cx);
@@ -306,9 +276,6 @@ impl Explorer {
         });
         let button = button(ring, unseen, open, tip, speed, cx);
         let viewport = window.viewport_size();
-        // A short window: the list ends above the window's edge (and scrolls) rather than being
-        // pushed up over its own button. It opens under the button, which is centered in the
-        // title row.
         let top = (theme::h_bar() + theme::h_ctl()) / 2. + theme::s_4();
         let max_h = panel_max_h()
             .min(viewport.height - top - theme::s_8())
@@ -318,7 +285,7 @@ impl Explorer {
                 return Some(button.into_any_element());
             };
             let panel = crate::motion::leave(
-                panel(rows, max_h, cx),
+                panel(rows, max_h, syncd_snapshot.as_ref(), &self.services, cx),
                 ghost.id("op-center-leave"),
                 0.,
                 -crate::motion::NUDGE,
@@ -343,7 +310,7 @@ impl Explorer {
         )
         .with_priority(1);
         let panel = crate::motion::appear(
-            panel(rows, max_h, cx),
+            panel(rows, max_h, syncd_snapshot.as_ref(), &self.services, cx),
             "op-center-appear",
             0.,
             -crate::motion::NUDGE,
@@ -449,12 +416,83 @@ fn button(
         }))
 }
 
+fn build_op_rows(jobs: &[crate::op_center::Job], cx: &gpui::App) -> Vec<Row> {
+    jobs.iter()
+        .rev()
+        .filter(|job| !crate::upload_tray::UploadTrayStore::covers_op(&job.progress, cx))
+        .map(|job| Row {
+            id: job.id,
+            icon: crate::op_center::op_icon(job.verb),
+            title: job.title_parts(),
+            detail: job.detail(),
+            state: job.state.clone(),
+            fraction: job.fraction(),
+            stopping: job.progress.cancel.load(Ordering::Relaxed),
+            progress: Arc::clone(&job.progress),
+            undo: job
+                .undo
+                .filter(|id| crate::explorer::UndoHistory::has(cx, *id)),
+            redo: job
+                .redo
+                .filter(|id| crate::explorer::RedoStack::has(cx, *id)),
+            retry: job.retry.is_some(),
+            admin: job
+                .admin
+                .clone()
+                .filter(|a| a.asks() || !job.progress.approved.load(Ordering::Relaxed)),
+            failures: job.failures.clone(),
+            queued: job.queued(),
+            pause: job.can_pause().then(|| job.paused()),
+        })
+        .collect()
+}
+
+fn combined_progress(running: &[&Row], uploads: &crate::upload_tray::UploadSummary) -> Option<f32> {
+    if running.is_empty() {
+        uploads.overall_fraction
+    } else if uploads.active_items == 0 {
+        running
+            .iter()
+            .map(|row| row.fraction)
+            .sum::<Option<f32>>()
+            .map(|sum| sum / running.len().max(1) as f32)
+    } else {
+        let ops_sum = running.iter().map(|row| row.fraction).sum::<Option<f32>>();
+        ops_sum
+            .zip(uploads.overall_fraction)
+            .map(|(a, b)| (a + b) / (running.len() + 1) as f32)
+    }
+}
+
+fn combined_unseen(
+    cx: &gpui::App,
+    uploads: &crate::upload_tray::UploadSummary,
+    syncd: Option<&crate::tray_popover::LiveSyncSnapshot>,
+) -> Option<bool> {
+    let syncd_attention =
+        syncd.is_some_and(crate::tray_popover::LiveSyncSnapshot::has_attention_items);
+    match (OpCenter::unseen(cx), uploads.unseen) {
+        (Some(a), Some(b)) => Some(a || b || syncd_attention),
+        (Some(a), None) => Some(a || syncd_attention),
+        (None, Some(b)) => Some(b || syncd_attention),
+        (None, None) => {
+            if syncd_attention {
+                Some(true)
+            } else {
+                OpCenter::asking_admin(cx).then_some(false)
+            }
+        }
+    }
+}
+
 /// The open list: the header (title, "Pause queue", "Clear finished"), a hairline, then one row
 /// per job (newest first) with a hairline between rows. The header and the rows share one inset,
 /// so their left and right edges line up.
 fn panel(
     rows: Vec<Row>,
     max_h: gpui::Pixels,
+    syncd_snapshot: Option<&crate::tray_popover::LiveSyncSnapshot>,
+    services: &crate::explorer::Services,
     cx: &mut Context<Explorer>,
 ) -> gpui::Stateful<gpui::Div> {
     let uploads = crate::upload_tray::UploadTrayStore::summary(cx);
@@ -463,14 +501,22 @@ fn panel(
     let any_running =
         rows.iter().any(|row| row.state == JobState::Running) || uploads.active_items > 0;
     let paused = crate::op_queue::paused();
+    let sync_section = crate::tray_popover::render_in_app_sync_section(syncd_snapshot, services);
+    let has_sync = sync_section.is_some();
     let upload_section = crate::upload_tray::render_upload_section(cx);
     let has_uploads = upload_section.is_some();
-    let mut list: Vec<AnyElement> = Vec::with_capacity(rows.len() * 2 + 2);
+    let mut list: Vec<AnyElement> = Vec::with_capacity(rows.len() * 2 + 4);
+    if let Some(section) = sync_section {
+        list.push(section);
+    }
     if let Some(section) = upload_section {
+        if has_sync {
+            list.push(rule("op-center-sync-rule".to_owned()).into_any_element());
+        }
         list.push(section);
     }
     for (ix, row) in rows.into_iter().enumerate() {
-        if ix > 0 || has_uploads {
+        if ix > 0 || has_uploads || has_sync {
             list.push(rule(format!("op-center-rule-{ix}")).into_any_element());
         }
         list.push(job_row(ix, row, cx));

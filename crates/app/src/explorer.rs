@@ -1355,7 +1355,12 @@ impl Explorer {
         // the periodic poll: the top bar's ring and overlay), Undo and Redo, the items cut to the
         // clipboard (drawn faded) and the column widths, which a drag in any window changes.
         subscriptions.extend(crate::redraw::follow(
-            Stores::OPS | Stores::UPLOADS | Stores::UNDO | Stores::CUT | Stores::PREFS,
+            Stores::OPS
+                | Stores::UPLOADS
+                | Stores::SYNCD
+                | Stores::UNDO
+                | Stores::CUT
+                | Stores::PREFS,
             cx,
         ));
 

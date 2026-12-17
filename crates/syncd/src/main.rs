@@ -116,6 +116,7 @@ struct VirtualDriveBundle {
     drive: Arc<TelegramDrive>,
     vfs: Arc<ArcDriveVfs>,
     mount: Arc<MountManager>,
+    meter: Arc<arke_syncd::daemon::TransferMeter>,
 }
 
 fn build_backend(account_dir: PathBuf) -> (Arc<dyn SyncBackend>, Option<VirtualDriveBundle>) {
@@ -130,8 +131,16 @@ fn build_backend(account_dir: PathBuf) -> (Arc<dyn SyncBackend>, Option<VirtualD
             if let Err(err) = drive.init_tdlib() {
                 log::warn!("arke-syncd TDLib init did not reach ready state yet: {err}");
             }
+            let live = Arc::new(LiveTelegramBackend::new(
+                Arc::clone(&drive),
+                has_cached_session,
+            ));
+            let meter = live.transfer_meter();
             let vfs = ArcDriveVfs::new_writable(
-                Arc::new(TelegramVfsBackend::new(Arc::clone(&drive))),
+                Arc::new(
+                    TelegramVfsBackend::new(Arc::clone(&drive))
+                        .with_transfer_meter(Arc::clone(&meter)),
+                ),
                 drive.vfs_staging_dir(),
             );
             let mount = MountManager::new(
@@ -140,11 +149,13 @@ fn build_backend(account_dir: PathBuf) -> (Arc<dyn SyncBackend>, Option<VirtualD
                 Arc::new(SystemDriveProbe),
             );
             (
-                Arc::new(LiveTelegramBackend::new(
-                    Arc::clone(&drive),
-                    has_cached_session,
-                )),
-                Some(VirtualDriveBundle { drive, vfs, mount }),
+                live,
+                Some(VirtualDriveBundle {
+                    drive,
+                    vfs,
+                    mount,
+                    meter,
+                }),
             )
         }
         Err(err) => {
@@ -198,7 +209,10 @@ fn run_daemon(args: &[String]) -> ExitCode {
 
         let daemon_err_fs = Arc::clone(&daemon);
         let folder_sync = Arc::new(LocalFolderSyncManager::with_defaults(
-            Arc::new(TelegramFolderSyncBackend::new(Arc::clone(&bundle.drive))),
+            Arc::new(
+                TelegramFolderSyncBackend::new(Arc::clone(&bundle.drive))
+                    .with_transfer_meter(bundle.meter),
+            ),
             Some(account_dir.join("folder_sync_state.json")),
             Some(account_dir.join("sync_folders.json")),
             Arc::new(move |entry| {

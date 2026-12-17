@@ -12,7 +12,9 @@ use std::time::Duration;
 use arke_syncd::client::{
     DEFAULT_CONNECT_TIMEOUT, SubscriptionMessage, SyncClient, default_endpoint,
 };
-use arke_syncd::proto::{DaemonEvent, DaemonStatus, MassDeleteDecision, SyncFolderConfig};
+use arke_syncd::proto::{
+    DaemonEvent, DaemonStatus, ErrorLogEntry, MassDeleteDecision, SyncFolderConfig,
+};
 use gpui::{App, AppContext as _, Context, Entity};
 use parking_lot::Mutex;
 
@@ -21,18 +23,20 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 /// Short poll slice used while sleeping between reconnect attempts so detach exits promptly.
 const DETACH_POLL_SLICE: Duration = Duration::from_millis(100);
 
-/// Reactive GPUI entity tracking the live status reported by `arke-syncd`.
+/// Reactive GPUI entity tracking the live status and Error Logs reported by `arke-syncd`.
 pub(crate) struct SyncDaemonStore {
     connected: bool,
-    status: Option<DaemonStatus>,
+    status: Option<Arc<DaemonStatus>>,
+    error_logs: Arc<[ErrorLogEntry]>,
     revision: u64,
 }
 
 impl SyncDaemonStore {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             connected: false,
             status: None,
+            error_logs: Arc::from([]),
             revision: 0,
         }
     }
@@ -43,21 +47,38 @@ impl SyncDaemonStore {
     }
 
     /// Returns the most recent live [`DaemonStatus`] received from `arke-syncd`, if connected.
-    pub(crate) const fn status(&self) -> Option<&DaemonStatus> {
-        self.status.as_ref()
+    pub(crate) fn status(&self) -> Option<&DaemonStatus> {
+        self.status.as_deref()
+    }
+
+    /// Returns a cheap shared handle to the latest [`DaemonStatus`] without cloning inner lists.
+    pub(crate) fn status_arc(&self) -> Option<Arc<DaemonStatus>> {
+        self.status.as_ref().map(Arc::clone)
+    }
+
+    /// Returns a cheap shared handle to the latest daemon Error Logs (newest-first).
+    pub(crate) fn error_logs_arc(&self) -> Arc<[ErrorLogEntry]> {
+        Arc::clone(&self.error_logs)
     }
 
     fn apply_update(&mut self, update: BridgeUpdate, cx: &mut Context<Self>) {
         let changed = match update {
             BridgeUpdate::Status(next) => {
-                let diff = !self.connected || self.status.as_ref() != Some(&next);
+                let diff = !self.connected || self.status.as_deref() != Some(&next);
                 self.connected = true;
-                self.status = Some(next);
+                self.status = Some(Arc::new(next));
+                diff
+            }
+            BridgeUpdate::ErrorLogs(logs) => {
+                let diff = self.error_logs.as_ref() != logs.as_slice();
+                self.error_logs = Arc::from(logs);
                 diff
             }
             BridgeUpdate::Disconnected => {
-                let diff = self.connected;
+                let diff = self.connected || !self.error_logs.is_empty() || self.status.is_some();
                 self.connected = false;
+                self.status = None;
+                self.error_logs = Arc::from([]);
                 diff
             }
         };
@@ -71,6 +92,7 @@ impl SyncDaemonStore {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BridgeUpdate {
     Status(DaemonStatus),
+    ErrorLogs(Vec<ErrorLogEntry>),
     Disconnected,
 }
 
@@ -133,6 +155,27 @@ impl SyncDaemonBridge {
     /// Returns the reactive [`SyncDaemonStore`] entity updated live by the subscription loop.
     pub(crate) fn store(&self) -> Entity<SyncDaemonStore> {
         self.store.clone()
+    }
+
+    /// Globally pauses or resumes `arke-syncd` background sync over IPC off the UI thread.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.send_ipc("syncd-ipc-pause", "pause_resume", move |c| {
+            if paused { c.pause() } else { c.resume() }
+        });
+    }
+
+    /// Retries or resolves an actionable Error Log entry by `id` via `arke-syncd`.
+    pub(crate) fn retry_error_log(&self, id: u64) {
+        self.send_ipc("syncd-ipc-retry-error", "retry_error_log", move |c| {
+            c.retry_error_log(id)
+        });
+    }
+
+    /// Clears a single Error Log entry by `id`, or all entries when `id` is `None`.
+    pub(crate) fn clear_error_log(&self, id: Option<u64>) {
+        self.send_ipc("syncd-ipc-clear-error", "clear_error_log", move |c| {
+            c.clear_error_log(id)
+        });
     }
 
     /// Sends an updated `Content Cache` byte budget to `arke-syncd` off the UI thread.
@@ -244,22 +287,37 @@ fn run_subscription_loop(
             .and_then(SyncClient::subscribe)
         {
             Ok(mut sub) => {
+                let mut synced_error_rev: Option<u64> = None;
                 while !detached.load(Ordering::SeqCst) {
                     match sub.next_message() {
                         Ok(SubscriptionMessage::Event(DaemonEvent::StatusChanged(status))) => {
+                            let err_count = status.error_log_count;
+                            let err_rev = status.error_log_revision;
                             *latest.lock() = Some(status.clone());
                             if tx.send(BridgeUpdate::Status(status)).is_err() {
                                 return;
                             }
-                        }
-                        Ok(SubscriptionMessage::Event(DaemonEvent::ShuttingDown)) => {
-                            let _ = tx.send(BridgeUpdate::Disconnected);
-                            break;
+                            if synced_error_rev != Some(err_rev) {
+                                if err_count == 0 {
+                                    synced_error_rev = Some(err_rev);
+                                    if tx.send(BridgeUpdate::ErrorLogs(Vec::new())).is_err() {
+                                        return;
+                                    }
+                                } else if let Ok(logs) =
+                                    SyncClient::connect(endpoint, DEFAULT_CONNECT_TIMEOUT)
+                                        .and_then(|mut c| c.error_logs())
+                                {
+                                    synced_error_rev = Some(err_rev);
+                                    if tx.send(BridgeUpdate::ErrorLogs(logs)).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
                         }
                         Ok(SubscriptionMessage::Ping) => {
                             // Keepalive tick gives us a clean chance to re-check `detached`.
                         }
-                        Err(_) => {
+                        Ok(SubscriptionMessage::Event(DaemonEvent::ShuttingDown)) | Err(_) => {
                             let _ = tx.send(BridgeUpdate::Disconnected);
                             break;
                         }
@@ -383,6 +441,84 @@ mod tests {
         assert!(status.paused);
         assert_eq!(status.pending_uploads, 5);
 
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn app_bridge_syncs_error_logs_and_retry_resolution_live() {
+        use arke_syncd::proto::{ErrorCategory, ErrorLogEntry};
+
+        #[cfg(not(windows))]
+        let _dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let pipe = format!(r"\\.\pipe\arke-app-syncd-errors-{}", std::process::id());
+        #[cfg(not(windows))]
+        let pipe = _dir.path().join("errors.sock").display().to_string();
+
+        let backend = Arc::new(StubBackend {
+            pending: AtomicU64::new(0),
+        });
+        let daemon = SyncDaemon::start_paused(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(40),
+        );
+        let err_id = daemon.record_error(ErrorLogEntry {
+            id: 0,
+            timestamp_ms: 1_700_000_000_000,
+            category: ErrorCategory::SyncFailed,
+            path: Some("/Docs/spec.md".to_owned()),
+            message: "network error".to_owned(),
+        });
+        let server = IpcServer::new(Arc::clone(&daemon), &pipe);
+        let handle = server.spawn_run().unwrap();
+
+        let detached = Arc::new(AtomicBool::new(false));
+        let latest = Arc::new(Mutex::new(None));
+        let (tx, rx) = flume::unbounded();
+        let p = pipe.clone();
+        let d = Arc::clone(&detached);
+        let l = Arc::clone(&latest);
+        let sub = std::thread::spawn(move || run_subscription_loop(&p, &d, &l, &tx));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_error_log = false;
+        while Instant::now() < deadline {
+            if let Ok(BridgeUpdate::ErrorLogs(logs)) = rx.recv_timeout(Duration::from_millis(100))
+                && logs.iter().any(|e| e.id == err_id)
+            {
+                saw_error_log = true;
+                break;
+            }
+        }
+        assert!(
+            saw_error_log,
+            "bridge must stream recorded daemon error logs"
+        );
+
+        let mut ctrl = SyncClient::connect(&pipe, Duration::from_secs(2)).unwrap();
+        ctrl.resume().unwrap();
+        ctrl.retry_error_log(err_id).unwrap();
+
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        let mut saw_cleared = false;
+        while Instant::now() < deadline2 {
+            if let Ok(BridgeUpdate::ErrorLogs(logs)) = rx.recv_timeout(Duration::from_millis(100))
+                && logs.is_empty()
+            {
+                saw_cleared = true;
+                break;
+            }
+        }
+        assert!(
+            saw_cleared,
+            "bridge must clear error logs after retry resolution"
+        );
+
+        detached.store(true, Ordering::SeqCst);
+        drop(rx);
+        sub.join().unwrap();
         server.stop();
         daemon.shutdown(Duration::from_secs(1));
         let _ = handle.join();

@@ -59,6 +59,21 @@ pub struct DaemonStatus {
     pub paused: bool,
     /// Number of durable jobs currently waiting in the SQLite `Upload Queue`.
     pub pending_uploads: u64,
+    /// Number of transfers currently in flight (active uploads and hydrations/downloads).
+    #[serde(default)]
+    pub active_transfers: u64,
+    /// Smoothed real-time upload speed in bytes per second.
+    #[serde(default)]
+    pub upload_bytes_per_sec: u64,
+    /// Smoothed real-time download/hydration speed in bytes per second.
+    #[serde(default)]
+    pub download_bytes_per_sec: u64,
+    /// Total number of structured entries currently recorded in the daemon Error Log.
+    #[serde(default)]
+    pub error_log_count: u64,
+    /// Monotonic revision bumped on every Error Log insertion, removal, or clear.
+    #[serde(default)]
+    pub error_log_revision: u64,
     /// Mounted Windows virtual drive root (e.g. `"A:\\"`), or `None` when unmounted.
     pub mounted_drive: Option<String>,
     /// Most recent transient or terminal sync error, if any.
@@ -203,6 +218,10 @@ const fn default_true() -> bool {
 }
 
 /// Push event delivered to clients that issued [`Request::Subscribe`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "StatusChanged is the primary event variant; ShuttingDown is emitted once at daemon exit"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonEvent {
     /// The daemon's live [`DaemonStatus`] changed.
@@ -256,6 +275,11 @@ pub enum Request {
     ClearErrorLog {
         /// Specific entry ID to remove, or `None` to clear the entire Error Log.
         id: Option<u64>,
+    },
+    /// Retry or acknowledge a specific actionable Error Log entry by `id`.
+    RetryErrorLog {
+        /// Specific entry ID to retry.
+        id: u64,
     },
     /// Query configured selective local sync folders and global exclusion patterns.
     SyncFolders,
@@ -408,6 +432,7 @@ mod tests {
             Request::ErrorLogs,
             Request::ClearErrorLog { id: Some(42) },
             Request::ClearErrorLog { id: None },
+            Request::RetryErrorLog { id: 42 },
             Request::SyncFolders,
             Request::SetSyncFolders {
                 folders: vec![SyncFolderConfig {
@@ -473,6 +498,11 @@ mod tests {
             },
             paused: true,
             pending_uploads: 7,
+            active_transfers: 2,
+            upload_bytes_per_sec: 1_500_000,
+            download_bytes_per_sec: 750_000,
+            error_log_count: 1,
+            error_log_revision: 1,
             mounted_drive: Some(r"A:\".to_owned()),
             last_error: Some("transient timeout".to_owned()),
             paused_roots: vec![PausedRootInfo {
