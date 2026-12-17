@@ -4,8 +4,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::proto::{
-    self, DaemonEvent, DaemonStatus, Reply, Request, VERSION, check_version, read_reply,
-    write_request,
+    self, DaemonEvent, DaemonStatus, ErrorLogEntry, Reply, Request, VERSION, check_version,
+    read_reply, write_request,
 };
 
 #[cfg(windows)]
@@ -203,6 +203,24 @@ impl SyncClient {
     /// Cleanly unmounts the ARC Drive virtual volume without touching cloud data.
     pub fn unmount_drive(&mut self) -> io::Result<()> {
         self.send_ack(Request::UnmountDrive)
+    }
+
+    /// Queries structured daemon Error Log entries (newest-first).
+    pub fn error_logs(&mut self) -> io::Result<Vec<ErrorLogEntry>> {
+        write_request(&mut self.stream, &Request::ErrorLogs)?;
+        match read_reply(&mut self.stream)? {
+            Reply::ErrorLogs(entries) => Ok(entries),
+            Reply::Error(msg) => Err(io::Error::other(msg)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected reply to ErrorLogs: {other:?}"),
+            )),
+        }
+    }
+
+    /// Clears a single Error Log entry by `id`, or all entries when `id` is `None`.
+    pub fn clear_error_log(&mut self, id: Option<u64>) -> io::Result<()> {
+        self.send_ack(Request::ClearErrorLog { id })
     }
 
     /// Requests a graceful shutdown of `arke-syncd`.

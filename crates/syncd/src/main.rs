@@ -21,7 +21,8 @@ use arke_syncd::daemon::{
 use arke_syncd::mount::{MountManager, SystemDriveProbe, UnavailableWinFspMounter, VolumeMounter};
 use arke_syncd::proto::ConnectionState;
 use arke_syncd::server::IpcServer;
-use arke_syncd::vfs::{ReadOnlyVfs, TelegramVfsBackend};
+use arke_syncd::vfs::{ArcDriveVfs, TelegramVfsBackend, VfsWriteObserver};
+use arke_syncd::writeback::{TelegramWritebackSink, WritebackCoordinator};
 
 const SESSION_MARKER_FILE: &str = ".session_verified";
 
@@ -109,7 +110,13 @@ fn default_mounter() -> Arc<dyn VolumeMounter> {
     }
 }
 
-fn build_backend(account_dir: PathBuf) -> (Arc<dyn SyncBackend>, Option<Arc<MountManager>>) {
+struct VirtualDriveBundle {
+    drive: Arc<TelegramDrive>,
+    vfs: Arc<ArcDriveVfs>,
+    mount: Arc<MountManager>,
+}
+
+fn build_backend(account_dir: PathBuf) -> (Arc<dyn SyncBackend>, Option<VirtualDriveBundle>) {
     let has_cached_session = account_dir.join(SESSION_MARKER_FILE).is_file()
         && account_dir.join("metadata.db").is_file();
     let cfg = TelegramDriveConfig::new(account_dir);
@@ -121,11 +128,21 @@ fn build_backend(account_dir: PathBuf) -> (Arc<dyn SyncBackend>, Option<Arc<Moun
             if let Err(err) = drive.init_tdlib() {
                 log::warn!("arke-syncd TDLib init did not reach ready state yet: {err}");
             }
-            let vfs = ReadOnlyVfs::new(Arc::new(TelegramVfsBackend::new(Arc::clone(&drive))));
-            let mount = MountManager::new(vfs, default_mounter(), Arc::new(SystemDriveProbe));
+            let vfs = ArcDriveVfs::new_writable(
+                Arc::new(TelegramVfsBackend::new(Arc::clone(&drive))),
+                drive.vfs_staging_dir(),
+            );
+            let mount = MountManager::new(
+                Arc::clone(&vfs),
+                default_mounter(),
+                Arc::new(SystemDriveProbe),
+            );
             (
-                Arc::new(LiveTelegramBackend::new(drive, has_cached_session)),
-                Some(mount),
+                Arc::new(LiveTelegramBackend::new(
+                    Arc::clone(&drive),
+                    has_cached_session,
+                )),
+                Some(VirtualDriveBundle { drive, vfs, mount }),
             )
         }
         Err(err) => {
@@ -157,10 +174,25 @@ fn run_daemon(args: &[String]) -> ExitCode {
         }
     };
 
-    let (backend, mount_mgr) = build_backend(account_dir);
+    let (backend, vfs_bundle) = build_backend(account_dir);
     let daemon = SyncDaemon::start(backend, DEFAULT_SYNC_TICK);
-    if let Some(mgr) = mount_mgr {
-        daemon.attach_mount_manager(mgr);
+    if let Some(bundle) = vfs_bundle {
+        let daemon_err = Arc::clone(&daemon);
+        let writeback = Arc::new(WritebackCoordinator::with_defaults(
+            Arc::new(TelegramWritebackSink::new(bundle.drive)),
+            Arc::new(move |entry| {
+                let _ = daemon_err.record_error(entry);
+            }),
+        ));
+        let vfs_for_release = Arc::clone(&bundle.vfs);
+        writeback.set_on_staging_released(Arc::new(move |drive_path| {
+            vfs_for_release.clear_active_staging(drive_path);
+        }));
+        bundle
+            .vfs
+            .set_write_observer(Arc::clone(&writeback) as Arc<dyn VfsWriteObserver>);
+        daemon.attach_writeback_coordinator(writeback);
+        daemon.attach_mount_manager(bundle.mount);
         if let Err(err) = daemon.set_drive_letter(None) {
             log::info!("arke-syncd startup virtual drive auto-mount skipped: {err}");
         }

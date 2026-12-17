@@ -555,6 +555,42 @@ impl MetadataStore {
         self.upsert_file(new_file, now_ms)
     }
 
+    /// Updates a file node's local `size` and `modified_at` immediately in SQLite (and FTS5)
+    /// while preserving its last-synced `sha256`, `telegram_message_id`, and `telegram_file_id`
+    /// until the debounced upload completes.
+    pub fn update_file_local_metadata(
+        &self,
+        path: &str,
+        size: u64,
+        modified_at: i64,
+    ) -> StoreResult<DriveNode> {
+        let canonical = normalize_non_root_path(path)?;
+        with_tx(&self.conn, |tx| {
+            let row: Option<(i64, i64, String, String)> = tx
+                .query_row(
+                    "SELECT id, is_folder, name, extension FROM nodes WHERE path = ?1",
+                    [&canonical],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((id, is_folder, name, ext)) = row else {
+                return Err(StoreError::NotFound(canonical));
+            };
+            if is_folder != 0 {
+                return Err(StoreError::InvalidOperation(format!(
+                    "cannot update file metadata on folder: {canonical}"
+                )));
+            }
+            tx.execute(
+                "UPDATE nodes SET size = ?1, modified_at = ?2 WHERE id = ?3",
+                params![size.cast_signed(), modified_at, id],
+            )?;
+            sync_fts_row_tx(tx, id, &name, &canonical, &ext, size, modified_at)?;
+            mark_dirty_tx(tx, modified_at)?;
+            query_node_tx(tx, &canonical)
+        })
+    }
+
     /// Renames or moves a file or folder (including all nested descendants) immediately in SQLite
     /// and updates FTS5 and dirty tracking.
     pub fn rename_or_move(&self, from_path: &str, to_path: &str, now_ms: i64) -> StoreResult<()> {
@@ -902,7 +938,7 @@ impl MetadataStore {
                     "SELECT telegram_message_id, telegram_file_id, size
                      FROM nodes
                      WHERE sha256 = ?1 AND is_folder = 0 AND telegram_message_id IS NOT NULL
-                           AND telegram_file_id IS NOT NULL
+                           AND telegram_message_id > 0 AND telegram_file_id IS NOT NULL
                      ORDER BY id ASC
                      LIMIT 1",
                     [&normalized],
@@ -925,7 +961,7 @@ impl MetadataStore {
                     "SELECT telegram_message_id, telegram_file_id, size
                      FROM trash_entries
                      WHERE sha256 = ?1 AND is_folder = 0 AND telegram_message_id IS NOT NULL
-                           AND telegram_file_id IS NOT NULL
+                           AND telegram_message_id > 0 AND telegram_file_id IS NOT NULL
                      ORDER BY deleted_at DESC
                      LIMIT 1",
                     [&normalized],

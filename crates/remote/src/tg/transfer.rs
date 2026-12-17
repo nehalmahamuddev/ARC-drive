@@ -540,6 +540,192 @@ impl TelegramDrive {
         Ok(())
     }
 
+    // ─── Local-first writable virtual drive mutations (sync via Manifest / Upload Queue) ──────
+
+    /// Returns the per-account local staging directory used for writable virtual drive edits.
+    pub fn vfs_staging_dir(&self) -> PathBuf {
+        self.config.account_dir.join("vfs_staging")
+    }
+
+    /// Creates a folder immediately in the local `Metadata Cache` (works offline and online;
+    /// flushes the `Manifest` best-effort when online and `Ready`).
+    pub fn vfs_mkdir(&self, drive_path: &str) -> RemoteResult<DriveNode> {
+        let now_ms = now_epoch_ms();
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        let node =
+            self.with_store(|store| Ok(store.metadata().create_folder(&canonical, now_ms)?))?;
+        self.best_effort_flush_manifest(now_ms);
+        Ok(node)
+    }
+
+    /// Creates or opens a file entry immediately in the local `Metadata Cache` for writable VFS
+    /// operations before debounced upload completes.
+    pub fn vfs_create_file(&self, drive_path: &str, create_new: bool) -> RemoteResult<DriveNode> {
+        let now_ms = now_epoch_ms();
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        let node = self.with_store(|store| {
+            if let Some(existing) = store.metadata().stat(&canonical)? {
+                if existing.is_folder || create_new {
+                    return Err(RemoteError::Exists);
+                }
+                return Ok(store
+                    .metadata()
+                    .update_file_local_metadata(&canonical, 0, now_ms)?);
+            }
+            let placeholder =
+                FileReference::new(&canonical, 0, now_ms, None, 0, "pending".to_owned(), None)?;
+            let _ = store.metadata().upsert_file(placeholder, now_ms)?;
+            store
+                .metadata()
+                .stat(&canonical)?
+                .ok_or(RemoteError::NotFound)
+        })?;
+        Ok(node)
+    }
+
+    /// Updates a file's local `size` and `modified_at` immediately in the `Metadata Cache` while
+    /// preserving its last-synced remote `sha256` for conflict detection and dirty checks.
+    pub fn vfs_update_file_metadata(
+        &self,
+        drive_path: &str,
+        size: u64,
+        modified_at_ms: i64,
+    ) -> RemoteResult<DriveNode> {
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        self.with_store(|store| {
+            Ok(store
+                .metadata()
+                .update_file_local_metadata(&canonical, size, modified_at_ms)?)
+        })
+    }
+
+    /// Renames or moves a file or folder subtree immediately in the local `Metadata Cache` (works
+    /// offline and online; flushes the `Manifest` best-effort when online and `Ready`).
+    pub fn vfs_rename(&self, from_path: &str, to_path: &str) -> RemoteResult<()> {
+        let now_ms = now_epoch_ms();
+        let from = normalize_non_root_path(from_path)?;
+        let to = normalize_non_root_path(to_path)?;
+        reject_virtual_trash_path(&from)?;
+        reject_virtual_trash_path(&to)?;
+        self.with_store(|store| {
+            store.metadata().rename_or_move(&from, &to, now_ms)?;
+            Ok(())
+        })?;
+        self.best_effort_flush_manifest(now_ms);
+        Ok(())
+    }
+
+    /// Moves a file or folder subtree into 30-day virtual `Trash` immediately in the local
+    /// `Metadata Cache` (never permanently deletes; flushes `Manifest` best-effort when ready).
+    pub fn vfs_move_to_trash(&self, drive_path: &str) -> RemoteResult<Vec<TrashEntry>> {
+        let now_ms = now_epoch_ms();
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        let trashed =
+            self.with_store(|store| Ok(store.metadata().move_to_trash(&canonical, now_ms)?))?;
+        self.best_effort_flush_manifest(now_ms);
+        Ok(trashed)
+    }
+
+    /// Looks up an existing active or `Trash` `File Reference` matching `sha256` so identical
+    /// uploads skip network byte transfer (ADR-0005).
+    pub fn find_dedup_target(
+        &self,
+        sha256: &str,
+    ) -> RemoteResult<Option<crate::tg_store::DedupMatch>> {
+        self.with_store(|store| Ok(store.metadata().find_dedup_target(sha256)?))
+    }
+
+    /// Upserts a [`FileReference`] directly into the local `Metadata Cache`, returning any
+    /// superseded `telegram_message_id` whose active+Trash ref-count hit zero.
+    pub fn upsert_file_reference(&self, file: FileReference) -> RemoteResult<Option<i64>> {
+        let now_ms = now_epoch_ms();
+        self.with_store(|store| Ok(store.metadata().upsert_file(file, now_ms)?))
+    }
+
+    /// Links `drive_path` to an existing deduplicated `File Reference` matching `sha256` without
+    /// uploading any bytes to Telegram when doing so will not orphan an uncleaned remote message.
+    ///
+    /// Returns `Ok(Some(telegram_message_id))` when linked immediately, or `Ok(None)` when no
+    /// dedup match exists (or when the file replaces a different remote message that should go
+    /// through the `Upload Queue` to clean up the superseded message).
+    pub fn vfs_link_dedup_file(
+        &self,
+        drive_path: &str,
+        local_path: &Path,
+        sha256: &str,
+        size: u64,
+        mtime_ms: i64,
+    ) -> RemoteResult<Option<i64>> {
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        let now_ms = now_epoch_ms();
+
+        let linked = self.with_store(|store| {
+            let Some(hit) = store.metadata().find_dedup_target(sha256)? else {
+                return Ok(None);
+            };
+            // If replacing an existing synced message that differs from the dedup target, let
+            // the Upload Queue handle it so the superseded message can be deleted if orphaned.
+            if let Some(existing) = store.metadata().stat(&canonical)?
+                && let Some(old_msg) = existing.telegram_message_id
+                && old_msg > 0
+                && old_msg != hit.telegram_message_id
+            {
+                return Ok(None);
+            }
+            let file_ref = FileReference::new(
+                &canonical,
+                size,
+                mtime_ms,
+                Some(sha256.to_owned()),
+                hit.telegram_message_id,
+                hit.telegram_file_id,
+                None,
+            )?;
+            let ext = (!file_ref.extension.is_empty()).then(|| file_ref.extension.clone());
+            let _ = store.metadata().upsert_file(file_ref, now_ms)?;
+            let _ = store.content_cache().put_file(
+                sha256,
+                CacheEntryKind::File,
+                ext.as_deref(),
+                local_path,
+                now_ms,
+            );
+            Ok(Some(hit.telegram_message_id))
+        })?;
+
+        if linked.is_some() {
+            self.best_effort_flush_manifest(now_ms);
+        }
+        Ok(linked)
+    }
+
+    /// Copies `local_path` into a durable per-account upload staging snapshot so subsequent edits
+    /// to a live VFS staging file never race with an in-flight `Upload Queue` transfer.
+    pub fn vfs_stage_upload_snapshot(&self, local_path: &Path) -> RemoteResult<PathBuf> {
+        let ext = local_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("bin");
+        let dest = self.next_staging_path(ext);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(local_path, &dest)?;
+        Ok(dest)
+    }
+
+    fn best_effort_flush_manifest(&self, now_ms: i64) {
+        if self.require_ready().is_ok() {
+            let _ = self.maybe_flush_manifest_at(now_ms);
+        }
+    }
+
     // ─── Durable Upload Queue, SHA-256 dedup, & live-edit save-back (ADR-0002/0003/0005) ─────
 
     /// Persists a new upload job into the durable SQLite Upload Queue (works offline and online).

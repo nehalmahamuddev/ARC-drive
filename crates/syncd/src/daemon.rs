@@ -3,9 +3,10 @@
 //! [`SyncDaemon`] owns the background sync loop, global Pause/Resume state, live [`DaemonStatus`]
 //! snapshots, subscriber broadcast fan-out, and graceful `Manifest` flush on shutdown.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arke_remote::tg::{QueueStepOutcome, TelegramDrive};
 use arke_remote::tg_ffi::AuthState;
@@ -13,7 +14,8 @@ use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::mount::{DriveLetter, MountManager};
-use crate::proto::{ConnectionState, DaemonEvent, DaemonStatus};
+use crate::proto::{ConnectionState, DaemonEvent, DaemonStatus, ErrorCategory, ErrorLogEntry};
+use crate::writeback::WritebackCoordinator;
 
 /// Default interval between background `Upload Queue` / `Manifest` sync ticks.
 pub const DEFAULT_SYNC_TICK: Duration = Duration::from_secs(5);
@@ -26,6 +28,12 @@ const REMOTE_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Short non-blocking TDLib poll window used to detect session readiness or remote revocation.
 const AUTH_POLL_SECS: f64 = 0.02;
+
+/// Faster poll cadence used while debounced VFS writes are waiting to settle.
+const WRITEBACK_POLL_TICK: Duration = Duration::from_millis(250);
+
+/// Maximum number of structured [`ErrorLogEntry`] items retained in memory by [`SyncDaemon`].
+const MAX_ERROR_LOG_ENTRIES: usize = 200;
 
 /// Typed domain error returned by [`SyncBackend`] operations.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -186,6 +194,23 @@ impl SyncBackend for LiveTelegramBackend {
         }
 
         let mut progressed = false;
+
+        // Pull remote Manifest updates BEFORE draining local Upload Queue so reconnects reconcile
+        // remote edits prior to pushing local changes.
+        if !paused.load(Ordering::SeqCst) && !self.drive.has_foreground_uploads() {
+            let should_pull = {
+                let last = self.last_remote_sync.lock();
+                last.is_none_or(|t| t.elapsed() >= REMOTE_SYNC_INTERVAL)
+            };
+            if should_pull {
+                self.drive
+                    .sync()
+                    .map_err(|err| SyncError::Backend(err.to_string()))?;
+                *self.last_remote_sync.lock() = Some(Instant::now());
+                progressed = true;
+            }
+        }
+
         loop {
             if paused.load(Ordering::SeqCst) || self.drive.has_foreground_uploads() {
                 break;
@@ -216,27 +241,15 @@ impl SyncBackend for LiveTelegramBackend {
             }
         }
 
-        if !paused.load(Ordering::SeqCst) && !self.drive.has_foreground_uploads() {
-            let should_pull = {
-                let last = self.last_remote_sync.lock();
-                last.is_none_or(|t| t.elapsed() >= REMOTE_SYNC_INTERVAL)
-            };
-            if should_pull {
-                self.drive
-                    .sync()
-                    .map_err(|err| SyncError::Backend(err.to_string()))?;
-                *self.last_remote_sync.lock() = Some(Instant::now());
-                progressed = true;
-            }
-
-            if self
+        if !paused.load(Ordering::SeqCst)
+            && !self.drive.has_foreground_uploads()
+            && self
                 .drive
                 .maybe_flush_manifest()
                 .map_err(|err| SyncError::Backend(err.to_string()))?
                 .is_some()
-            {
-                progressed = true;
-            }
+        {
+            progressed = true;
         }
 
         if progressed {
@@ -354,12 +367,15 @@ enum ErrorUpdate {
 struct DaemonInner {
     status: DaemonStatus,
     subscribers: Vec<flume::Sender<DaemonEvent>>,
+    next_error_id: u64,
+    error_logs: VecDeque<ErrorLogEntry>,
 }
 
 /// Owns the single-account background sync loop and broadcasts live status updates to IPC clients.
 pub struct SyncDaemon {
     backend: Arc<dyn SyncBackend>,
     mount: Mutex<Option<Arc<MountManager>>>,
+    writeback: Mutex<Option<Arc<WritebackCoordinator>>>,
     paused: AtomicBool,
     shutting_down: AtomicBool,
     inner: Mutex<DaemonInner>,
@@ -396,11 +412,14 @@ impl SyncDaemon {
         let daemon = Arc::new(Self {
             backend,
             mount: Mutex::new(None),
+            writeback: Mutex::new(None),
             paused: AtomicBool::new(initially_paused),
             shutting_down: AtomicBool::new(false),
             inner: Mutex::new(DaemonInner {
                 status: initial,
                 subscribers: Vec::new(),
+                next_error_id: 1,
+                error_logs: VecDeque::new(),
             }),
             cmd_tx,
         });
@@ -466,6 +485,50 @@ impl SyncDaemon {
         self.refresh_status(ErrorUpdate::Keep);
     }
 
+    /// Attaches a debounced VFS [`WritebackCoordinator`] driven by the daemon loop.
+    pub fn attach_writeback_coordinator(&self, coordinator: Arc<WritebackCoordinator>) {
+        *self.writeback.lock() = Some(coordinator);
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+    }
+
+    /// Records a structured [`ErrorLogEntry`] into the daemon's bounded Error Log and returns its
+    /// assigned monotonic entry ID.
+    pub fn record_error(&self, mut entry: ErrorLogEntry) -> u64 {
+        if entry.timestamp_ms == 0 {
+            entry.timestamp_ms = now_epoch_ms();
+        }
+        let message = entry.message.clone();
+        let assigned_id = {
+            let mut guard = self.inner.lock();
+            let id = guard.next_error_id;
+            guard.next_error_id = guard.next_error_id.saturating_add(1);
+            entry.id = id;
+            guard.error_logs.push_back(entry);
+            while guard.error_logs.len() > MAX_ERROR_LOG_ENTRIES {
+                let _ = guard.error_logs.pop_front();
+            }
+            drop(guard);
+            id
+        };
+        self.refresh_status(ErrorUpdate::Set(message));
+        assigned_id
+    }
+
+    /// Returns recorded Error Log entries ordered newest-first.
+    pub fn error_logs(&self) -> Vec<ErrorLogEntry> {
+        self.inner.lock().error_logs.iter().rev().cloned().collect()
+    }
+
+    /// Clears one Error Log entry by `id`, or clears all entries when `id` is `None`.
+    pub fn clear_error_log(&self, id: Option<u64>) {
+        let mut guard = self.inner.lock();
+        match id {
+            Some(target) => guard.error_logs.retain(|entry| entry.id != target),
+            None => guard.error_logs.clear(),
+        }
+        drop(guard);
+    }
+
     /// Mounts or cleanly remounts the virtual drive on `letter` (or auto-selects when `None`).
     pub fn set_drive_letter(&self, letter: Option<char>) -> Result<(), SyncError> {
         let parsed = letter
@@ -476,9 +539,17 @@ impl SyncDaemon {
             self.mount.lock().clone().ok_or_else(|| {
                 SyncError::Backend("virtual drive mounter not configured".to_owned())
             })?;
-        manager
-            .remount(parsed)
-            .map_err(|err| SyncError::Backend(err.to_string()))?;
+        if let Err(err) = manager.remount(parsed) {
+            let msg = err.to_string();
+            let _ = self.record_error(ErrorLogEntry {
+                id: 0,
+                timestamp_ms: now_epoch_ms(),
+                category: ErrorCategory::MountFailed,
+                path: None,
+                message: msg.clone(),
+            });
+            return Err(SyncError::Backend(msg));
+        }
         self.refresh_status(ErrorUpdate::Keep);
         Ok(())
     }
@@ -528,11 +599,27 @@ impl SyncDaemon {
         }
 
         loop {
-            match cmd_rx.recv_timeout(tick) {
+            let wait = if self
+                .writeback
+                .lock()
+                .as_ref()
+                .is_some_and(|wb| wb.pending_count() > 0)
+            {
+                tick.min(WRITEBACK_POLL_TICK)
+            } else {
+                tick
+            };
+            match cmd_rx.recv_timeout(wait) {
                 Ok(LoopCmd::Wake) | Err(flume::RecvTimeoutError::Timeout) => {
                     if self.shutting_down.load(Ordering::SeqCst) {
                         self.finish_shutdown();
                         return;
+                    }
+                    // Settle any debounced VFS writes into the durable Upload Queue even when
+                    // remote uploads are paused or offline so local edits are safely persisted.
+                    let wb = self.writeback.lock().clone();
+                    if let Some(wb) = wb {
+                        let _ = wb.flush_due();
                     }
                     if self.paused.load(Ordering::SeqCst) {
                         self.refresh_status(ErrorUpdate::Keep);
@@ -545,7 +632,19 @@ impl SyncDaemon {
                     }
                     match self.backend.tick_sync(&self.paused) {
                         Ok(_) => self.refresh_status(ErrorUpdate::Clear),
-                        Err(err) => self.refresh_status(ErrorUpdate::Set(err.to_string())),
+                        Err(err) => {
+                            let category = match &err {
+                                SyncError::FileTooLarge { .. } => ErrorCategory::FileTooLarge,
+                                SyncError::Backend(_) => ErrorCategory::SyncFailed,
+                            };
+                            let _ = self.record_error(ErrorLogEntry {
+                                id: 0,
+                                timestamp_ms: now_epoch_ms(),
+                                category,
+                                path: None,
+                                message: err.to_string(),
+                            });
+                        }
                     }
                 }
                 Ok(LoopCmd::Shutdown(done)) => {
@@ -579,6 +678,10 @@ impl SyncDaemon {
     }
 
     fn finish_shutdown(&self) {
+        let wb = self.writeback.lock().clone();
+        if let Some(wb) = wb {
+            let _ = wb.flush_due();
+        }
         if let Some(mgr) = self.mount.lock().clone()
             && let Err(err) = mgr.unmount()
         {
@@ -636,6 +739,14 @@ impl SyncDaemon {
             .subscribers
             .retain(|tx| tx.send(event.clone()).is_ok());
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -883,6 +994,80 @@ mod tests {
                 backend.trash_sweeps.load(Ordering::SeqCst) == 1
             }),
             "deferred startup Trash sweep must run as soon as session is ready"
+        );
+
+        daemon.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn daemon_drives_attached_writeback_coordinator_and_records_oversized_errors() {
+        use crate::writeback::{WritebackConfig, WritebackCoordinator, WritebackSink};
+
+        struct SmallLimitSink;
+        impl WritebackSink for SmallLimitSink {
+            fn max_file_size(&self) -> u64 {
+                16
+            }
+            fn is_premium(&self) -> bool {
+                false
+            }
+            fn current_remote_sha256(&self, _drive_path: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn link_dedup_if_available(
+                &self,
+                _drive_path: &str,
+                _local_path: &std::path::Path,
+                _sha256: &str,
+                _size: u64,
+                _mtime_ms: i64,
+            ) -> Result<Option<i64>, String> {
+                Ok(None)
+            }
+            fn enqueue_upload(
+                &self,
+                _local_path: &std::path::Path,
+                _target_drive_path: &str,
+                _is_live_edit: bool,
+                _keep_both: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let staged = tmp.path().join("too_big.bin");
+        std::fs::write(&staged, vec![1u8; 64]).expect("write");
+
+        let backend = MockBackend::connected(0);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(25),
+        );
+        let daemon_for_err = Arc::clone(&daemon);
+        let wb = Arc::new(WritebackCoordinator::new(
+            Arc::new(SmallLimitSink),
+            WritebackConfig {
+                debounce: Duration::from_millis(20),
+                pc_name: "TEST-PC".to_owned(),
+            },
+            Arc::new(|_| true),
+            Arc::new(move |entry| {
+                let _ = daemon_for_err.record_error(entry);
+            }),
+        ));
+        daemon.attach_writeback_coordinator(Arc::clone(&wb));
+        wb.record_modified_at("/Big/too_big.bin", &staged, None, Instant::now());
+        daemon.wake();
+
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                daemon
+                    .error_logs()
+                    .iter()
+                    .any(|e| e.category == ErrorCategory::FileTooLarge)
+            }),
+            "daemon loop must flush debounced writeback and surface FileTooLarge in Error Logs"
         );
 
         daemon.shutdown(Duration::from_secs(1));

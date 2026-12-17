@@ -1,21 +1,22 @@
-//! Feature-gated WinFsp `FileSystemContext` and `VolumeMounter` adapter over [`ReadOnlyVfs`].
+//! Feature-gated WinFsp `FileSystemContext` and `VolumeMounter` adapter over [`ArcDriveVfs`].
 //!
 //! Enabled via `cargo build -p arke-syncd --features winfsp` on Windows machines with WinFsp SDK,
 //! LLVM/libclang, and MSVC C++ Build Tools installed.
 
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{
     STATUS_ACCESS_DENIED, STATUS_FILE_IS_A_DIRECTORY, STATUS_MEDIA_WRITE_PROTECTED,
-    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_UNEXPECTED_IO_ERROR,
+    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_UNEXPECTED_IO_ERROR,
 };
 use windows::Win32::Security::GetSecurityDescriptorLength;
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA,
-    FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC,
-    WRITE_OWNER,
+    FILE_DELETE_CHILD, FILE_FLAGS_AND_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
 };
 use winfsp::U16CStr;
 use winfsp::filesystem::{
@@ -27,10 +28,19 @@ use winfsp::{FspError, Result as FspResult};
 
 use crate::mount::{DriveLetter, MountError, MountedVolume, VolumeMounter};
 use crate::sec::{SecurityDescriptor, current_user_sid};
-use crate::vfs::{AccessIntent, OpenHandle, ReadOnlyVfs, VfsError, VfsNodeInfo, build_vfs_sddl};
+use crate::vfs::{
+    AccessIntent, ArcDriveVfs, OpenHandle, VfsError, VfsNodeInfo, build_vfs_sddl_for_mode,
+    is_protected_path, normalize_vfs_path,
+};
 
 /// Windows FILETIME ticks (100 ns) between 1601-01-01 and Unix epoch 1970-01-01.
 const FILETIME_UNIX_EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
+
+/// Win32/NT `FILE_DIRECTORY_FILE` create option bit.
+const FILE_DIRECTORY_FILE_OPT: u32 = 0x0000_0001;
+
+/// WinFsp `FspCleanupDelete` cleanup flag bit.
+const FSP_CLEANUP_DELETE: u32 = 0x01;
 
 /// Bitmask of access rights that imply write, delete, or metadata mutation.
 const WRITE_RIGHTS_MASK: u32 = FILE_WRITE_DATA.0
@@ -50,6 +60,7 @@ fn map_vfs_error(err: VfsError) -> FspError {
         VfsError::NotADirectory(_) => FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY.0),
         VfsError::IsADirectory(_) => FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY.0),
         VfsError::InvalidPath(_) => FspError::NTSTATUS(STATUS_OBJECT_NAME_INVALID.0),
+        VfsError::AlreadyExists(_) => FspError::NTSTATUS(STATUS_OBJECT_NAME_COLLISION.0),
         VfsError::AccessDenied(_) => FspError::NTSTATUS(STATUS_ACCESS_DENIED.0),
         VfsError::ReadOnly(_) => FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED.0),
         VfsError::Backend(_) | VfsError::Io(_) => FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR.0),
@@ -87,22 +98,23 @@ fn write_sd_bytes(sd: &SecurityDescriptor, dst: Option<&mut [c_void]>) -> u64 {
     len as u64
 }
 
-/// Per-open handle holding VFS metadata/hydration state plus a persistent [`DirBuffer`] for
-/// paginated directory enumeration without re-querying `Metadata Cache` on every batch.
+/// Per-open handle holding VFS metadata/staging state, a pending-delete flag (honoring WinFsp's
+/// `set_delete` -> `cleanup` contract), and a persistent [`DirBuffer`] for directory enumeration.
 pub struct WinFspHandle {
     inner: OpenHandle,
+    delete_pending: AtomicBool,
     dir_buffer: DirBuffer,
 }
 
-/// Thin WinFsp [`FileSystemContext`] delegating all logic to [`ReadOnlyVfs`].
+/// Thin WinFsp [`FileSystemContext`] delegating all logic to [`ArcDriveVfs`].
 pub struct ArcDriveWinFspContext {
-    vfs: Arc<ReadOnlyVfs>,
+    vfs: Arc<ArcDriveVfs>,
     user_sid: String,
 }
 
 impl ArcDriveWinFspContext {
     /// Creates a new WinFsp context restricted to the current Windows user's SID.
-    pub fn new(vfs: Arc<ReadOnlyVfs>) -> Result<Self, MountError> {
+    pub fn new(vfs: Arc<ArcDriveVfs>) -> Result<Self, MountError> {
         let user_sid = current_user_sid().ok_or_else(|| {
             MountError::DriverUnavailable("cannot resolve current Windows user SID".to_owned())
         })?;
@@ -110,7 +122,8 @@ impl ArcDriveWinFspContext {
     }
 
     fn security_descriptor_for(&self, win_path: &str) -> FspResult<SecurityDescriptor> {
-        let sddl = build_vfs_sddl(&self.user_sid, win_path).map_err(map_vfs_error)?;
+        let sddl = build_vfs_sddl_for_mode(&self.user_sid, win_path, self.vfs.is_writable())
+            .map_err(map_vfs_error)?;
         SecurityDescriptor::from_sddl(&sddl).map_err(|err| {
             log::warn!("failed to parse VFS security descriptor for {win_path}: {err}");
             FspError::NTSTATUS(STATUS_ACCESS_DENIED.0)
@@ -143,7 +156,8 @@ impl FileSystemContext for ArcDriveWinFspContext {
         context: &Self::FileContext,
         security_descriptor: Option<&mut [c_void]>,
     ) -> FspResult<u64> {
-        let sd = self.security_descriptor_for(&context.inner.info().path)?;
+        let info = context.inner.info();
+        let sd = self.security_descriptor_for(&info.path)?;
         Ok(write_sd_bytes(&sd, security_descriptor))
     }
 
@@ -161,11 +175,60 @@ impl FileSystemContext for ArcDriveWinFspContext {
             AccessIntent::ReadData
         };
         let inner = self.vfs.open(&path, intent).map_err(map_vfs_error)?;
-        fill_file_info(inner.info(), file_info.as_mut());
+        let snapshot = inner.info();
+        fill_file_info(&snapshot, file_info.as_mut());
         Ok(WinFspHandle {
             inner,
+            delete_pending: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
         })
+    }
+
+    fn create(
+        &self,
+        file_name: &U16CStr,
+        create_options: u32,
+        _granted_access: FILE_ACCESS_RIGHTS,
+        _file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        _security_descriptor: Option<&[c_void]>,
+        _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
+        _extra_buffer_is_reparse_point: bool,
+        file_info: &mut OpenFileInfo,
+    ) -> FspResult<Self::FileContext> {
+        let path = file_name.to_string_lossy();
+        let inner = if (create_options & FILE_DIRECTORY_FILE_OPT) != 0 {
+            let _ = self.vfs.mkdir(&path).map_err(map_vfs_error)?;
+            self.vfs
+                .open(&path, AccessIntent::MetadataOnly)
+                .map_err(map_vfs_error)?
+        } else {
+            self.vfs.create_file(&path, true).map_err(map_vfs_error)?
+        };
+        let snapshot = inner.info();
+        fill_file_info(&snapshot, file_info.as_mut());
+        Ok(WinFspHandle {
+            inner,
+            delete_pending: AtomicBool::new(false),
+            dir_buffer: DirBuffer::new(),
+        })
+    }
+
+    fn overwrite(
+        &self,
+        context: &Self::FileContext,
+        _file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        _replace_file_attributes: bool,
+        _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
+        file_info: &mut FileInfo,
+    ) -> FspResult<()> {
+        let updated = self
+            .vfs
+            .truncate(&context.inner, 0)
+            .map_err(map_vfs_error)?;
+        fill_file_info(&updated, file_info);
+        Ok(())
     }
 
     fn close(&self, _context: Self::FileContext) {}
@@ -175,7 +238,8 @@ impl FileSystemContext for ArcDriveWinFspContext {
         context: &Self::FileContext,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        fill_file_info(context.inner.info(), file_info);
+        let snapshot = context.inner.info();
+        fill_file_info(&snapshot, file_info);
         Ok(())
     }
 
@@ -193,6 +257,113 @@ impl FileSystemContext for ArcDriveWinFspContext {
             .read_at(&context.inner, offset, buffer)
             .map_err(map_vfs_error)?;
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    fn write(
+        &self,
+        context: &Self::FileContext,
+        buffer: &[u8],
+        offset: u64,
+        write_to_eof: bool,
+        constrained_io: bool,
+        file_info: &mut FileInfo,
+    ) -> FspResult<u32> {
+        let current = context.inner.info();
+        let effective_offset = if write_to_eof { current.size } else { offset };
+        let slice = if constrained_io {
+            if effective_offset >= current.size {
+                fill_file_info(&current, file_info);
+                return Ok(0);
+            }
+            let max_len = usize::try_from(current.size.saturating_sub(effective_offset))
+                .unwrap_or(buffer.len())
+                .min(buffer.len());
+            &buffer[..max_len]
+        } else {
+            buffer
+        };
+        let written = self
+            .vfs
+            .write_at(&context.inner, effective_offset, slice)
+            .map_err(map_vfs_error)?;
+        let updated = context.inner.info();
+        fill_file_info(&updated, file_info);
+        Ok(u32::try_from(written).unwrap_or(u32::MAX))
+    }
+
+    fn set_file_size(
+        &self,
+        context: &Self::FileContext,
+        new_size: u64,
+        set_allocation_size: bool,
+        file_info: &mut FileInfo,
+    ) -> FspResult<()> {
+        let updated = if set_allocation_size {
+            let cur = context.inner.info();
+            if new_size < cur.size {
+                self.vfs
+                    .truncate(&context.inner, new_size)
+                    .map_err(map_vfs_error)?
+            } else {
+                cur
+            }
+        } else {
+            self.vfs
+                .truncate(&context.inner, new_size)
+                .map_err(map_vfs_error)?
+        };
+        fill_file_info(&updated, file_info);
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        context: &Self::FileContext,
+        file_name: &U16CStr,
+        new_file_name: &U16CStr,
+        _replace_if_exists: bool,
+    ) -> FspResult<()> {
+        let from = file_name.to_string_lossy();
+        let to = new_file_name.to_string_lossy();
+        self.vfs.rename(&from, &to).map_err(map_vfs_error)?;
+        if let Ok(canonical_to) = normalize_vfs_path(&to) {
+            context.inner.update_renamed_path(&canonical_to);
+        }
+        Ok(())
+    }
+
+    fn set_delete(
+        &self,
+        context: &Self::FileContext,
+        file_name: &U16CStr,
+        delete_file: bool,
+    ) -> FspResult<()> {
+        let path = file_name.to_string_lossy();
+        let canonical = normalize_vfs_path(&path).map_err(map_vfs_error)?;
+        if delete_file {
+            if is_protected_path(&canonical) {
+                return Err(map_vfs_error(VfsError::AccessDenied(canonical)));
+            }
+            if !self.vfs.is_writable() {
+                return Err(map_vfs_error(VfsError::ReadOnly(canonical)));
+            }
+        }
+        // Per WinFsp contract, never execute deletion inside `set_delete`; execute in `cleanup`.
+        context.delete_pending.store(delete_file, Ordering::Release);
+        Ok(())
+    }
+
+    fn cleanup(&self, context: &Self::FileContext, file_name: Option<&U16CStr>, flags: u32) {
+        let should_delete =
+            (flags & FSP_CLEANUP_DELETE) != 0 || context.delete_pending.load(Ordering::Acquire);
+        if should_delete {
+            let target = file_name
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_else(|| context.inner.info().path);
+            if let Err(err) = self.vfs.delete(&target) {
+                log::warn!("ARC Drive VFS soft-delete to Trash failed for {target}: {err}");
+            }
+        }
     }
 
     fn read_directory(
@@ -235,22 +406,23 @@ impl MountedVolume for WinFspMountedVolume {
     }
 }
 
-/// Production [`VolumeMounter`] that mounts [`ReadOnlyVfs`] via the WinFsp user-mode driver.
+/// Production [`VolumeMounter`] that mounts [`ArcDriveVfs`] via the WinFsp user-mode driver.
 pub struct WinFspMounter;
 
 impl VolumeMounter for WinFspMounter {
     fn mount(
         &self,
         letter: DriveLetter,
-        vfs: Arc<ReadOnlyVfs>,
+        vfs: Arc<ArcDriveVfs>,
     ) -> Result<Box<dyn MountedVolume>, MountError> {
         winfsp::winfsp_init_or_die();
+        let writable = vfs.is_writable();
         let ctx = ArcDriveWinFspContext::new(vfs)?;
         let mut params = VolumeParams::new();
         params
             .sector_size(4096)
             .sectors_per_allocation_unit(1)
-            .read_only_volume(true)
+            .read_only_volume(!writable)
             .filesystem_name("ARC Drive");
 
         let mut host = FileSystemHost::new(params, ctx).map_err(|err| MountError::MountFailed {

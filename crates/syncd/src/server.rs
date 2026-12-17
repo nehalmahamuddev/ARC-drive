@@ -174,6 +174,13 @@ impl IpcServer {
                 Request::UnmountDrive => {
                     write_reply(stream, &ack_or_error(self.daemon.unmount_drive()))?;
                 }
+                Request::ErrorLogs => {
+                    write_reply(stream, &Reply::ErrorLogs(self.daemon.error_logs()))?;
+                }
+                Request::ClearErrorLog { id } => {
+                    self.daemon.clear_error_log(id);
+                    write_reply(stream, &Reply::Ack)?;
+                }
                 Request::Shutdown => {
                     write_reply(stream, &Reply::Ack)?;
                     self.daemon.shutdown(SHUTDOWN_FLUSH_TIMEOUT);
@@ -910,6 +917,60 @@ mod tests {
         let _ = handle.join();
         assert_eq!(unmounts.load(Ordering::SeqCst), 2);
         assert_eq!(mgr.mounted_drive_letter(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn ipc_exposes_and_clears_daemon_error_logs() -> io::Result<()> {
+        use crate::proto::{ErrorCategory, ErrorLogEntry};
+
+        let ep = unique_endpoint("error_logs")?;
+        let backend = TestBackend::new(0);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+
+        let id1 = daemon.record_error(ErrorLogEntry {
+            id: 0,
+            timestamp_ms: 1_700_000_000_000,
+            category: ErrorCategory::FileTooLarge,
+            path: Some("/Videos/4k.mkv".to_owned()),
+            message: "Skipped '/Videos/4k.mkv': exceeds 2 GB limit".to_owned(),
+        });
+        let id2 = daemon.record_error(ErrorLogEntry {
+            id: 0,
+            timestamp_ms: 1_700_000_005_000,
+            category: ErrorCategory::Conflict,
+            path: Some("/Docs/spec.md".to_owned()),
+            message: "Conflict copy saved".to_owned(),
+        });
+        assert!(id2 > id1);
+
+        let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+        let logs = client.error_logs()?;
+        assert_eq!(logs.len(), 2);
+        // Newest-first ordering.
+        assert_eq!(logs[0].id, id2);
+        assert_eq!(logs[0].category, ErrorCategory::Conflict);
+        assert_eq!(logs[1].id, id1);
+        assert_eq!(logs[1].category, ErrorCategory::FileTooLarge);
+
+        // Clear single entry by ID.
+        client.clear_error_log(Some(id1))?;
+        let remaining = client.error_logs()?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, id2);
+
+        // Clear all entries.
+        client.clear_error_log(None)?;
+        assert!(client.error_logs()?.is_empty());
+
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
         Ok(())
     }
 }

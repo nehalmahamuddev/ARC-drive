@@ -65,6 +65,34 @@ pub struct DaemonStatus {
     pub last_error: Option<String>,
 }
 
+/// Classification of a daemon-recorded operational error or conflict surfaced in Error Logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorCategory {
+    /// File exceeded the ADR-0003 Telegram upload size limit (2 GB standard / 4 GB Premium).
+    FileTooLarge,
+    /// Simultaneous offline local and remote edits produced a preserved conflict copy.
+    Conflict,
+    /// Transient or terminal remote sync / `Upload Queue` failure.
+    SyncFailed,
+    /// Virtual drive mount or remount failure.
+    MountFailed,
+}
+
+/// One structured entry recorded in `arke-syncd`'s Error Log for user inspection and resolution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorLogEntry {
+    /// Monotonic daemon-assigned entry identifier (`0` before insertion into the daemon log).
+    pub id: u64,
+    /// Unix epoch timestamp in milliseconds when the error occurred.
+    pub timestamp_ms: i64,
+    /// Structured error classification.
+    pub category: ErrorCategory,
+    /// Canonical ARC Drive path involved, if applicable.
+    pub path: Option<String>,
+    /// Clear, user-readable diagnostic message.
+    pub message: String,
+}
+
 /// Push event delivered to clients that issued [`Request::Subscribe`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonEvent {
@@ -113,6 +141,13 @@ pub enum Request {
     },
     /// Cleanly unmount the active ARC Drive virtual volume without deleting cloud data.
     UnmountDrive,
+    /// Query structured daemon Error Log entries (oversized files, conflicts, sync failures).
+    ErrorLogs,
+    /// Clear a specific Error Log entry by `id`, or all entries when `id` is `None`.
+    ClearErrorLog {
+        /// Specific entry ID to remove, or `None` to clear the entire Error Log.
+        id: Option<u64>,
+    },
     /// Request a graceful daemon shutdown (flushes pending `Manifest` changes before exiting).
     Shutdown,
 }
@@ -127,6 +162,8 @@ pub enum Reply {
     },
     /// Response to [`Request::Status`].
     Status(DaemonStatus),
+    /// Response to [`Request::ErrorLogs`] (newest-first).
+    ErrorLogs(Vec<ErrorLogEntry>),
     /// Live notification pushed to a [`Request::Subscribe`] client.
     Event(DaemonEvent),
     /// Acknowledgement for state-mutating requests (`Pause`, `Resume`, `Shutdown`).
@@ -232,6 +269,9 @@ mod tests {
             Request::SetDriveLetter { letter: Some('G') },
             Request::SetDriveLetter { letter: None },
             Request::UnmountDrive,
+            Request::ErrorLogs,
+            Request::ClearErrorLog { id: Some(42) },
+            Request::ClearErrorLog { id: None },
             Request::Shutdown,
         ];
         for req in requests {
@@ -254,6 +294,13 @@ mod tests {
         let replies = [
             Reply::Hello { version: VERSION },
             Reply::Status(snapshot.clone()),
+            Reply::ErrorLogs(vec![ErrorLogEntry {
+                id: 1,
+                timestamp_ms: 1_700_000_000_000,
+                category: ErrorCategory::FileTooLarge,
+                path: Some("/Videos/clip.mkv".to_owned()),
+                message: "exceeds 2 GB limit".to_owned(),
+            }]),
             Reply::Event(DaemonEvent::StatusChanged(snapshot)),
             Reply::Event(DaemonEvent::ShuttingDown),
             Reply::Ack,
