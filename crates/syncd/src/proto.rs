@@ -63,6 +63,12 @@ pub struct DaemonStatus {
     pub mounted_drive: Option<String>,
     /// Most recent transient or terminal sync error, if any.
     pub last_error: Option<String>,
+    /// Active roots currently paused by the unmount or mass-delete protection guard.
+    #[serde(default)]
+    pub paused_roots: Vec<PausedRootInfo>,
+    /// Pending mass-delete confirmation alerts awaiting explicit user approval or rejection.
+    #[serde(default)]
+    pub pending_alerts: Vec<MassDeleteAlert>,
 }
 
 /// Classification of a daemon-recorded operational error or conflict surfaced in Error Logs.
@@ -76,6 +82,86 @@ pub enum ErrorCategory {
     SyncFailed,
     /// Virtual drive mount or remount failure.
     MountFailed,
+    /// Unmount, external drive disconnect, or abnormal mass-delete burst paused a sync root.
+    SafetyGuard,
+}
+
+/// Scope protected by the unmount and mass-delete protection guard.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum GuardScope {
+    /// The mounted WinFsp ARC Drive virtual volume.
+    VirtualDrive,
+    /// One selective local sync folder mapped to an ARC Drive remote root.
+    LocalFolder {
+        /// Absolute local folder path on this machine.
+        local_path: String,
+        /// Canonical ARC Drive remote root path.
+        remote_path: String,
+    },
+}
+
+/// Direction of a held bulk deletion awaiting user confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PendingDeleteDirection {
+    /// Local deletions waiting to move remote items into 30-day virtual `Trash`.
+    LocalToRemoteTrash,
+    /// Remote deletions waiting to remove unmodified local files on disk.
+    RemoteToLocalDisk,
+}
+
+/// Reason a specific sync root is currently paused by the safety guard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RootPauseReason {
+    /// The WinFsp virtual drive volume was unmounted.
+    VolumeUnmounted,
+    /// The external or local volume hosting a synced folder disconnected or became unavailable.
+    VolumeDisconnected,
+    /// An abnormal burst of deletions exceeded safety thresholds and awaits user confirmation.
+    MassDeletePending {
+        /// Identifier of the corresponding [`MassDeleteAlert`].
+        alert_id: u64,
+    },
+}
+
+/// Live summary of one sync root paused by the unmount / mass-delete protection guard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PausedRootInfo {
+    /// Protected sync scope (virtual drive or local sync folder).
+    pub scope: GuardScope,
+    /// Why synchronization is paused for this scope.
+    pub reason: RootPauseReason,
+    /// Clear user-readable status message.
+    pub message: String,
+}
+
+/// Actionable confirmation alert recorded when a mass-delete burst pauses a sync root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MassDeleteAlert {
+    /// Monotonic daemon-assigned alert identifier.
+    pub id: u64,
+    /// Unix epoch timestamp in milliseconds when the alert was raised.
+    pub timestamp_ms: i64,
+    /// Protected sync scope whose sync is paused pending confirmation.
+    pub scope: GuardScope,
+    /// Whether the held deletions target 30-day virtual `Trash` or local disk.
+    pub direction: PendingDeleteDirection,
+    /// Number of items in the triggering deletion burst.
+    pub affected_count: usize,
+    /// Total tracked items in the root before the burst.
+    pub total_items: usize,
+    /// Up to five representative paths included in the batch deletion.
+    pub sample_paths: Vec<String>,
+    /// Clear user-readable diagnostic message explaining why sync was paused.
+    pub message: String,
+}
+
+/// Explicit user decision on a pending [`MassDeleteAlert`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MassDeleteDecision {
+    /// Approve the bulk deletion and resume propagation (to 30-day virtual `Trash` or local disk).
+    Approve,
+    /// Reject the bulk deletion, restore affected items, and resume normal sync.
+    RejectAndRestore,
 }
 
 /// One structured entry recorded in `arke-syncd`'s Error Log for user inspection and resolution.
@@ -173,6 +259,15 @@ pub enum Request {
         /// User-defined Settings exclusion patterns merged with built-in rules and `.arkeignore`.
         exclude_patterns: Vec<String>,
     },
+    /// Query pending mass-delete confirmation alerts awaiting user approval or rejection.
+    MassDeleteAlerts,
+    /// Explicitly approve or reject/restore a pending [`MassDeleteAlert`].
+    ResolveMassDelete {
+        /// Identifier of the alert to resolve.
+        alert_id: u64,
+        /// User's explicit approval or rejection/restore choice.
+        decision: MassDeleteDecision,
+    },
     /// Request a graceful daemon shutdown (flushes pending `Manifest` changes before exiting).
     Shutdown,
 }
@@ -196,6 +291,8 @@ pub enum Reply {
         /// Global Settings exclusion patterns.
         exclude_patterns: Vec<String>,
     },
+    /// Response to [`Request::MassDeleteAlerts`].
+    MassDeleteAlerts(Vec<MassDeleteAlert>),
     /// Live notification pushed to a [`Request::Subscribe`] client.
     Event(DaemonEvent),
     /// Acknowledgement for state-mutating requests (`Pause`, `Resume`, `Shutdown`).
@@ -313,6 +410,11 @@ mod tests {
                 }],
                 exclude_patterns: vec!["node_modules/".to_owned(), "*.log".to_owned()],
             },
+            Request::MassDeleteAlerts,
+            Request::ResolveMassDelete {
+                alert_id: 7,
+                decision: MassDeleteDecision::RejectAndRestore,
+            },
             Request::Shutdown,
         ];
         for req in requests {
@@ -330,6 +432,21 @@ mod tests {
             pending_uploads: 7,
             mounted_drive: Some(r"A:\".to_owned()),
             last_error: Some("transient timeout".to_owned()),
+            paused_roots: vec![PausedRootInfo {
+                scope: GuardScope::VirtualDrive,
+                reason: RootPauseReason::VolumeUnmounted,
+                message: "Virtual drive unmounted".to_owned(),
+            }],
+            pending_alerts: vec![MassDeleteAlert {
+                id: 1,
+                timestamp_ms: 1_700_000_000_000,
+                scope: GuardScope::VirtualDrive,
+                direction: PendingDeleteDirection::LocalToRemoteTrash,
+                affected_count: 105,
+                total_items: 150,
+                sample_paths: vec!["/Docs/a.txt".to_owned()],
+                message: "Paused after 105 deletions".to_owned(),
+            }],
         };
 
         let replies = [
@@ -350,6 +467,7 @@ mod tests {
                 }],
                 exclude_patterns: vec!["*.log".to_owned()],
             },
+            Reply::MassDeleteAlerts(snapshot.pending_alerts.clone()),
             Reply::Event(DaemonEvent::StatusChanged(snapshot)),
             Reply::Event(DaemonEvent::ShuttingDown),
             Reply::Ack,

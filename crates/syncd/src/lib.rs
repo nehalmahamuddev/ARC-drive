@@ -14,6 +14,7 @@
 pub mod client;
 pub mod daemon;
 pub mod folder_sync;
+pub mod guard;
 pub mod ignore;
 pub mod mount;
 pub mod proto;

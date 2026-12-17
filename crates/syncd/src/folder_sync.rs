@@ -26,11 +26,15 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::guard::{GuardCheck, SafetyGuard, SystemVolumeProbe, VolumePresenceProbe};
 use crate::ignore::{
     IgnoreMatcher, local_paths_overlap, normalize_local_path_key, remote_paths_overlap,
     resolve_remote_folder_path,
 };
-use crate::proto::{ErrorCategory, ErrorLogEntry, SyncFolderConfig};
+use crate::proto::{
+    ErrorCategory, ErrorLogEntry, GuardScope, MassDeleteDecision, PendingDeleteDirection,
+    RootPauseReason, SyncFolderConfig,
+};
 use crate::writeback::{
     DEFAULT_WRITEBACK_DEBOUNCE, ErrorLogReporter, UnlockChecker, conflict_copy_path,
     default_pc_name, format_utc_date_yyyy_mm_dd, is_file_unlocked, validate_writeback_size,
@@ -160,6 +164,12 @@ pub trait FolderSyncBackend: Send + Sync + 'static {
     /// Moves a remote file or folder into 30-day virtual `Trash` (never permanent delete).
     fn move_remote_to_trash(&self, drive_path: &str) -> Result<(), String>;
 
+    /// Restores the most recent virtual `Trash` entry whose original path matches `drive_path`
+    /// (used when rejecting a guarded mass-delete burst).
+    fn restore_remote_from_trash(&self, _drive_path: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Downloads `drive_path` into `dest_local_path` (served from `Content Cache` or Telegram).
     fn download_remote_file(&self, drive_path: &str, dest_local_path: &Path) -> Result<(), String>;
 }
@@ -269,6 +279,13 @@ impl FolderSyncBackend for TelegramFolderSyncBackend {
             .map_err(|err| err.to_string())
     }
 
+    fn restore_remote_from_trash(&self, drive_path: &str) -> Result<bool, String> {
+        self.drive
+            .vfs_restore_from_trash_by_path(drive_path)
+            .map(|count| count > 0)
+            .map_err(|err| err.to_string())
+    }
+
     fn download_remote_file(&self, drive_path: &str, dest_local_path: &Path) -> Result<(), String> {
         let cached = self
             .drive
@@ -350,6 +367,8 @@ pub struct LocalFolderSyncManager {
     options: FolderSyncOptions,
     unlock_checker: UnlockChecker,
     error_reporter: ErrorLogReporter,
+    safety_guard: Mutex<Arc<SafetyGuard>>,
+    volume_probe: Mutex<Arc<dyn VolumePresenceProbe>>,
     state: Mutex<ManagerState>,
 }
 
@@ -372,12 +391,15 @@ impl LocalFolderSyncManager {
             .as_deref()
             .and_then(load_json_file::<PersistedConfig>)
             .unwrap_or_default();
+        let default_guard = SafetyGuard::with_defaults(Some(Arc::clone(&error_reporter)));
 
         let mgr = Self {
             backend,
             options,
             unlock_checker,
             error_reporter,
+            safety_guard: Mutex::new(default_guard),
+            volume_probe: Mutex::new(Arc::new(SystemVolumeProbe)),
             state: Mutex::new(ManagerState {
                 folders: Vec::new(),
                 exclude_patterns: Vec::new(),
@@ -413,6 +435,23 @@ impl LocalFolderSyncManager {
             Arc::new(is_file_unlocked),
             error_reporter,
         )
+    }
+
+    /// Installs a shared [`SafetyGuard`] used to coordinate unmount, drive-disconnect, and
+    /// mass-delete alerts with `SyncDaemon`.
+    pub fn set_safety_guard(&self, guard: Arc<SafetyGuard>) {
+        *self.safety_guard.lock() = guard;
+    }
+
+    /// Returns the active [`SafetyGuard`] attached to this folder sync manager.
+    pub fn safety_guard(&self) -> Arc<SafetyGuard> {
+        Arc::clone(&self.safety_guard.lock())
+    }
+
+    /// Installs a custom [`VolumePresenceProbe`] (primarily for deterministic external-drive
+    /// disconnect/reconnect tests).
+    pub fn set_volume_probe(&self, probe: Arc<dyn VolumePresenceProbe>) {
+        *self.volume_probe.lock() = probe;
     }
 
     /// Registers a wake callback invoked immediately by live filesystem watchers so the daemon
@@ -506,11 +545,15 @@ impl LocalFolderSyncManager {
         guard.folders = new_runtimes;
         guard.exclude_patterns.clone_from(&exclude_patterns);
         let state_snapshot = guard.persisted_baselines.clone();
+        let active_scopes: Vec<GuardScope> = validated.iter().map(folder_scope).collect();
         let persisted_cfg = PersistedConfig {
             folders: validated,
             exclude_patterns,
         };
         drop(guard);
+
+        self.safety_guard()
+            .prune_removed_local_scopes(&active_scopes);
 
         if let Some(path) = self.options.config_path.as_deref()
             && let Err(err) = save_json_atomic(path, &persisted_cfg)
@@ -570,13 +613,66 @@ impl LocalFolderSyncManager {
             epoch_ms,
             remote_allowed,
         };
+        let safety_guard = self.safety_guard();
+        let volume_probe = Arc::clone(&self.volume_probe.lock());
+        let wake_cb = guard.wake_callback.clone();
+
         for rt in &mut guard.folders {
             if !rt.config.enabled {
                 continue;
             }
-            if !rt.local_root.is_dir() {
+            let scope = folder_scope(&rt.config);
+            if !volume_probe.is_root_available(&rt.local_root) {
+                // External drive disconnected or folder missing: pause immediately without
+                // propagating any deletions to Manifest or Trash!
+                rt.pending_local.clear();
+                rt.watcher = None;
+                rt.watch_rx = None;
+                let _ = safety_guard.pause_for_volume(
+                    scope,
+                    RootPauseReason::VolumeDisconnected,
+                    format!(
+                        "Paused sync for '{}': volume or folder is disconnected/unavailable. Reconnect to resume.",
+                        rt.config.local_path
+                    ),
+                    epoch_ms,
+                );
                 continue;
             }
+
+            if let Some(reason) = safety_guard.pause_reason(&scope) {
+                match reason {
+                    RootPauseReason::VolumeDisconnected | RootPauseReason::VolumeUnmounted => {
+                        // Verify the reconnected volume matches previously tracked content (not
+                        // an empty mount stub or unrelated drive) before resuming normal sync.
+                        let tracked_files = rt.baseline.values().filter(|b| !b.is_folder).count();
+                        let baseline_verified = tracked_files == 0
+                            || rt
+                                .baseline
+                                .keys()
+                                .any(|rel| join_rel(&rt.local_root, rel).exists());
+                        if !baseline_verified {
+                            // Keep paused safely until the expected volume returns (or the user
+                            // explicitly reconfigures the folder).
+                            continue;
+                        }
+                        if safety_guard.resume_verified_volume(&scope)
+                            && self.options.watch_fs
+                            && rt.watcher.is_none()
+                        {
+                            let (watcher, watch_rx) =
+                                start_folder_watcher(&rt.local_root, wake_cb.clone());
+                            rt.watcher = watcher;
+                            rt.watch_rx = watch_rx;
+                        }
+                    }
+                    RootPauseReason::MassDeletePending { .. } => {
+                        // Remain paused until user explicitly approves or rejects/restores.
+                        continue;
+                    }
+                }
+            }
+
             let (folder_report, changed_baseline) =
                 self.reconcile_folder(rt, &exclude_patterns, ctx);
             accumulate_report(&mut total, folder_report);
@@ -674,6 +770,19 @@ impl LocalFolderSyncManager {
             baseline_dirty = true;
         }
 
+        // 6.5. Mass-delete protection guard (both local->Trash and remote->local directions):
+        //      if abnormal deletion threshold (>50% of root or >100 items in 5s) trips, pause
+        //      this root immediately BEFORE propagating any deletions.
+        if !self.check_folder_deletion_guard(
+            rt,
+            &local_items,
+            &remote_items,
+            &handled_by_rename,
+            ctx,
+        ) {
+            return (report, baseline_dirty);
+        }
+
         // 7. Reconcile all non-folder file paths across union of local, remote, and baseline.
         let all_file_rels = collect_all_file_rels(&local_items, &remote_items, &rt.baseline);
 
@@ -693,6 +802,371 @@ impl LocalFolderSyncManager {
             self.reconcile_folders_delete(rt, &local_items, &remote_items, ctx, &mut report);
 
         (report, baseline_dirty)
+    }
+
+    /// Evaluates candidate local-to-Trash and remote-to-local file deletions against
+    /// [`SafetyGuard`]. Returns `true` when safe to proceed, or `false` if the root was paused.
+    fn check_folder_deletion_guard(
+        &self,
+        rt: &FolderRuntime,
+        local_items: &BTreeMap<String, LocalStat>,
+        remote_items: &BTreeMap<String, RemoteItem>,
+        handled_by_rename: &BTreeSet<String>,
+        ctx: SyncTickContext,
+    ) -> bool {
+        let safety_guard = self.safety_guard();
+        let scope = folder_scope(&rt.config);
+        let total_tracked_files = rt.baseline.values().filter(|b| !b.is_folder).count();
+        let (local_deletes, remote_deletes) =
+            self.collect_candidate_deletes(rt, local_items, remote_items, handled_by_rename, ctx);
+
+        // Check whether EITHER direction would trip BEFORE recording the other direction into
+        // `burst_history`, so unpropagated deletions never pollute burst counters.
+        if !remote_deletes.is_empty()
+            && safety_guard.would_exceed(
+                &scope,
+                PendingDeleteDirection::RemoteToLocalDisk,
+                remote_deletes.len(),
+                total_tracked_files,
+                ctx.now,
+            )
+        {
+            let count = remote_deletes.len();
+            let _ = safety_guard.check_or_record_deletions(
+                &scope,
+                PendingDeleteDirection::RemoteToLocalDisk,
+                remote_deletes,
+                count,
+                total_tracked_files,
+                ctx.now,
+                ctx.epoch_ms,
+            );
+            return false;
+        }
+
+        if !local_deletes.is_empty() {
+            let count = local_deletes.len();
+            if !matches!(
+                safety_guard.check_or_record_deletions(
+                    &scope,
+                    PendingDeleteDirection::LocalToRemoteTrash,
+                    local_deletes,
+                    count,
+                    total_tracked_files,
+                    ctx.now,
+                    ctx.epoch_ms,
+                ),
+                GuardCheck::Allow
+            ) {
+                return false;
+            }
+        }
+
+        if !remote_deletes.is_empty() {
+            let count = remote_deletes.len();
+            if !matches!(
+                safety_guard.check_or_record_deletions(
+                    &scope,
+                    PendingDeleteDirection::RemoteToLocalDisk,
+                    remote_deletes,
+                    count,
+                    total_tracked_files,
+                    ctx.now,
+                    ctx.epoch_ms,
+                ),
+                GuardCheck::Allow
+            ) {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn collect_candidate_deletes(
+        &self,
+        rt: &FolderRuntime,
+        local_items: &BTreeMap<String, LocalStat>,
+        remote_items: &BTreeMap<String, RemoteItem>,
+        handled_by_rename: &BTreeSet<String>,
+        ctx: SyncTickContext,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut local_deletes = Vec::new();
+        for (rel, base) in &rt.baseline {
+            if base.is_folder
+                || handled_by_rename.contains(rel)
+                || local_items.contains_key(rel)
+                || !self.is_debounced(rt, rel, ctx.now)
+            {
+                continue;
+            }
+            let Some(rem) = remote_items.get(rel) else {
+                continue;
+            };
+            let expected_base = base
+                .sha256
+                .as_deref()
+                .or(base.pending_upload_sha.as_deref());
+            if expected_base.is_some()
+                && rem.sha256.is_some()
+                && expected_base != rem.sha256.as_deref()
+            {
+                continue;
+            }
+            local_deletes.push(rel.clone());
+        }
+
+        let mut remote_deletes = Vec::new();
+        if ctx.remote_allowed && self.backend.is_remote_ready() {
+            for (rel, base) in &rt.baseline {
+                if base.is_folder
+                    || base.pending_upload_sha.is_some()
+                    || handled_by_rename.contains(rel)
+                    || remote_items.contains_key(rel)
+                    || !local_items.contains_key(rel)
+                {
+                    continue;
+                }
+                let abs = join_rel(&rt.local_root, rel);
+                if !(self.unlock_checker)(&abs) {
+                    continue;
+                }
+                if let Ok(sha) = hash_file(&abs)
+                    && base.sha256.as_deref() == Some(sha.as_str())
+                {
+                    remote_deletes.push(rel.clone());
+                }
+            }
+        }
+        (local_deletes, remote_deletes)
+    }
+
+    /// Applies an explicit user [`MassDeleteDecision`] for a pending [`GuardScope::LocalFolder`]
+    /// alert: either approving propagation to 30-day virtual `Trash`/local disk, or rejecting and
+    /// restoring affected files before resuming normal sync.
+    pub fn resolve_mass_delete(
+        &self,
+        alert_id: u64,
+        decision: MassDeleteDecision,
+    ) -> Result<(), FolderSyncError> {
+        let safety_guard = self.safety_guard();
+        let batch = safety_guard.get_pending_batch(alert_id).ok_or_else(|| {
+            FolderSyncError::SyncFailed(format!("mass-delete alert #{alert_id} not found"))
+        })?;
+        let GuardScope::LocalFolder {
+            ref local_path,
+            ref remote_path,
+        } = batch.alert.scope
+        else {
+            return Err(FolderSyncError::InvalidConfig(format!(
+                "alert #{alert_id} does not belong to a local sync folder"
+            )));
+        };
+
+        let mut guard = self.state.lock();
+        let rt = guard
+            .folders
+            .iter_mut()
+            .find(|f| f.config.local_path == *local_path && f.config.remote_path == *remote_path)
+            .ok_or_else(|| {
+                FolderSyncError::SyncFailed(format!(
+                    "sync folder '{local_path}' is no longer configured"
+                ))
+            })?;
+
+        let epoch_ms = now_epoch_ms();
+        match batch.alert.direction {
+            PendingDeleteDirection::LocalToRemoteTrash => {
+                self.resolve_local_to_trash_batch(rt, &batch, decision, epoch_ms)?;
+            }
+            PendingDeleteDirection::RemoteToLocalDisk => {
+                self.resolve_remote_to_local_batch(rt, &batch, decision, epoch_ms)?;
+            }
+        }
+
+        let state_snapshot = {
+            let state = &mut *guard;
+            for folder_rt in &state.folders {
+                state.persisted_baselines.folders.insert(
+                    folder_baseline_key(&folder_rt.config),
+                    folder_rt.baseline.clone(),
+                );
+            }
+            state.persisted_baselines.clone()
+        };
+        drop(guard);
+
+        if let Some(path) = self.options.state_path.as_deref()
+            && let Err(err) = save_json_atomic(path, &state_snapshot)
+        {
+            log::warn!("arke-syncd failed to persist resolved folder sync state: {err}");
+        }
+        let _ = safety_guard.finish_alert(alert_id);
+        Ok(())
+    }
+
+    fn resolve_local_to_trash_batch(
+        &self,
+        rt: &mut FolderRuntime,
+        batch: &crate::guard::PendingDeleteBatch,
+        decision: MassDeleteDecision,
+        epoch_ms: i64,
+    ) -> Result<(), FolderSyncError> {
+        match decision {
+            MassDeleteDecision::Approve => {
+                for rel in &batch.held_paths {
+                    let drive_path = join_remote(&rt.config.remote_path, rel);
+                    self.backend
+                        .move_remote_to_trash(&drive_path)
+                        .map_err(FolderSyncError::SyncFailed)?;
+                    rt.baseline.remove(rel);
+                    rt.pending_local.remove(rel);
+                }
+            }
+            MassDeleteDecision::RejectAndRestore => {
+                for rel in &batch.burst_propagated_paths {
+                    let drive_path = join_remote(&rt.config.remote_path, rel);
+                    if let Err(err) = self.backend.restore_remote_from_trash(&drive_path) {
+                        log::warn!("failed to restore '{drive_path}' from Trash: {err}");
+                    }
+                }
+                for rel in batch
+                    .burst_propagated_paths
+                    .iter()
+                    .chain(batch.held_paths.iter())
+                {
+                    let drive_path = join_remote(&rt.config.remote_path, rel);
+                    let abs_path = join_rel(&rt.local_root, rel);
+                    self.backend
+                        .download_remote_file(&drive_path, &abs_path)
+                        .map_err(FolderSyncError::SyncFailed)?;
+                    let meta = fs::metadata(&abs_path).ok();
+                    let size = meta.as_ref().map_or(0, fs::Metadata::len);
+                    let mtime_ms = meta
+                        .as_ref()
+                        .and_then(metadata_mtime_ms)
+                        .unwrap_or(epoch_ms);
+                    let sha = hash_file(&abs_path).ok();
+                    rt.baseline.insert(
+                        rel.clone(),
+                        BaselineEntry {
+                            is_folder: false,
+                            sha256: sha,
+                            pending_upload_sha: None,
+                            size,
+                            local_mtime_ms: mtime_ms,
+                            remote_mtime_ms: mtime_ms,
+                        },
+                    );
+                    rt.last_observed.insert(
+                        rel.clone(),
+                        LocalStat {
+                            is_folder: false,
+                            size,
+                            mtime_ms,
+                        },
+                    );
+                    rt.pending_local.remove(rel);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_remote_to_local_batch(
+        &self,
+        rt: &mut FolderRuntime,
+        batch: &crate::guard::PendingDeleteBatch,
+        decision: MassDeleteDecision,
+        epoch_ms: i64,
+    ) -> Result<(), FolderSyncError> {
+        match decision {
+            MassDeleteDecision::Approve => {
+                for rel in &batch.held_paths {
+                    let abs_path = join_rel(&rt.local_root, rel);
+                    if abs_path.exists() {
+                        fs::remove_file(&abs_path)
+                            .map_err(|e| FolderSyncError::SyncFailed(e.to_string()))?;
+                    }
+                    rt.baseline.remove(rel);
+                    rt.last_observed.remove(rel);
+                    rt.pending_local.remove(rel);
+                }
+            }
+            MassDeleteDecision::RejectAndRestore => {
+                // Recover any files already deleted locally earlier in the same 5-second burst
+                // from ARC Drive's virtual Trash and re-download them locally.
+                for rel in &batch.burst_propagated_paths {
+                    let drive_path = join_remote(&rt.config.remote_path, rel);
+                    let abs_path = join_rel(&rt.local_root, rel);
+                    if self
+                        .backend
+                        .restore_remote_from_trash(&drive_path)
+                        .unwrap_or(false)
+                        && self
+                            .backend
+                            .download_remote_file(&drive_path, &abs_path)
+                            .is_ok()
+                    {
+                        let meta = fs::metadata(&abs_path).ok();
+                        let size = meta.as_ref().map_or(0, fs::Metadata::len);
+                        let mtime_ms = meta
+                            .as_ref()
+                            .and_then(metadata_mtime_ms)
+                            .unwrap_or(epoch_ms);
+                        let sha = hash_file(&abs_path).ok();
+                        rt.baseline.insert(
+                            rel.clone(),
+                            BaselineEntry {
+                                is_folder: false,
+                                sha256: sha,
+                                pending_upload_sha: None,
+                                size,
+                                local_mtime_ms: mtime_ms,
+                                remote_mtime_ms: mtime_ms,
+                            },
+                        );
+                        rt.last_observed.insert(
+                            rel.clone(),
+                            LocalStat {
+                                is_folder: false,
+                                size,
+                                mtime_ms,
+                            },
+                        );
+                    }
+                }
+                for rel in &batch.held_paths {
+                    let abs_path = join_rel(&rt.local_root, rel);
+                    let drive_path = join_remote(&rt.config.remote_path, rel);
+                    if !abs_path.is_file() {
+                        continue;
+                    }
+                    let meta = fs::metadata(&abs_path)
+                        .map_err(|e| FolderSyncError::SyncFailed(e.to_string()))?;
+                    let size = meta.len();
+                    let mtime_ms = metadata_mtime_ms(&meta).unwrap_or(epoch_ms);
+                    let sha = hash_file(&abs_path)
+                        .map_err(|e| FolderSyncError::SyncFailed(e.to_string()))?;
+                    self.backend
+                        .enqueue_upload(&abs_path, &drive_path, false, false)
+                        .map_err(FolderSyncError::SyncFailed)?;
+                    rt.baseline.insert(
+                        rel.clone(),
+                        BaselineEntry {
+                            is_folder: false,
+                            sha256: None,
+                            pending_upload_sha: Some(sha),
+                            size,
+                            local_mtime_ms: mtime_ms,
+                            remote_mtime_ms: mtime_ms,
+                        },
+                    );
+                    rt.pending_local.remove(rel);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn reconcile_folders_create(
@@ -1746,6 +2220,13 @@ fn accumulate_report(total: &mut FolderSyncReport, part: FolderSyncReport) {
     total.deferred += part.deferred;
 }
 
+fn folder_scope(cfg: &SyncFolderConfig) -> GuardScope {
+    GuardScope::LocalFolder {
+        local_path: cfg.local_path.clone(),
+        remote_path: cfg.remote_path.clone(),
+    }
+}
+
 fn folder_baseline_key(cfg: &SyncFolderConfig) -> String {
     format!(
         "{}|{}",
@@ -2092,6 +2573,7 @@ mod tests {
         online: AtomicBool,
         next_msg_id: Mutex<i64>,
         nodes: Mutex<BTreeMap<String, StoredRemote>>,
+        trashed_nodes: Mutex<BTreeMap<String, StoredRemote>>,
         trash: Mutex<Vec<String>>,
         uploads: Mutex<Vec<(String, Vec<u8>, bool)>>,
         renames: Mutex<Vec<(String, String)>>,
@@ -2107,6 +2589,7 @@ mod tests {
                 online: AtomicBool::new(true),
                 next_msg_id: Mutex::new(100),
                 nodes: Mutex::new(BTreeMap::new()),
+                trashed_nodes: Mutex::new(BTreeMap::new()),
                 trash: Mutex::new(Vec::new()),
                 uploads: Mutex::new(Vec::new()),
                 renames: Mutex::new(Vec::new()),
@@ -2256,10 +2739,29 @@ mod tests {
         fn move_remote_to_trash(&self, drive_path: &str) -> Result<(), String> {
             let prefix = format!("{drive_path}/");
             let mut guard = self.nodes.lock();
+            let removed: Vec<(String, StoredRemote)> = guard
+                .iter()
+                .filter(|(k, _)| *k == drive_path || k.starts_with(&prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             guard.retain(|k, _| k != drive_path && !k.starts_with(&prefix));
             drop(guard);
+            let mut trashed = self.trashed_nodes.lock();
+            for (k, v) in removed {
+                trashed.insert(k, v);
+            }
+            drop(trashed);
             self.trash.lock().push(drive_path.to_owned());
             Ok(())
+        }
+
+        fn restore_remote_from_trash(&self, drive_path: &str) -> Result<bool, String> {
+            let maybe = self.trashed_nodes.lock().remove(drive_path);
+            let Some(node) = maybe else {
+                return Ok(false);
+            };
+            self.nodes.lock().insert(drive_path.to_owned(), node);
+            Ok(true)
         }
 
         fn download_remote_file(
@@ -2850,5 +3352,163 @@ mod tests {
             b"v4-local"
         );
         assert_eq!(fs::read(sub.join("plan.md")).unwrap(), b"v4-remote");
+    }
+
+    #[test]
+    fn external_drive_disconnect_pauses_without_deleting_and_reconnect_resumes_cleanly() {
+        struct ToggleVolumeProbe(Arc<AtomicBool>);
+        impl VolumePresenceProbe for ToggleVolumeProbe {
+            fn is_root_available(&self, local_root: &Path) -> bool {
+                self.0.load(Ordering::SeqCst) && local_root.is_dir()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let usb_folder = dir.path().join("ExternalPhotos");
+        fs::create_dir_all(&usb_folder).unwrap();
+
+        let backend = InMemoryFolderBackend::new(2_000 * 1024 * 1024, false);
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let mgr = make_manager(
+            Arc::clone(&backend),
+            Arc::clone(&unlocked),
+            Arc::clone(&errors),
+            None,
+        );
+        let mounted = Arc::new(AtomicBool::new(true));
+        mgr.set_volume_probe(Arc::new(ToggleVolumeProbe(Arc::clone(&mounted))));
+        mgr.set_config(
+            vec![SyncFolderConfig {
+                local_path: usb_folder.display().to_string(),
+                remote_path: "/Computers/DEVBOX/ExternalPhotos".to_owned(),
+                enabled: true,
+            }],
+            vec![],
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        for i in 1..=4 {
+            fs::write(usb_folder.join(format!("img{i}.jpg")), format!("img-{i}")).unwrap();
+        }
+        let _ = mgr.sync_once_at(t0, 1_797_465_600_000, true);
+        let r_init = mgr.sync_once_at(t0 + Duration::from_secs(3), 1_797_465_603_000, true);
+        assert_eq!(r_init.uploaded, 4);
+
+        // Unplug external drive: sync pauses immediately and ZERO files are deleted/trashed!
+        mounted.store(false, Ordering::SeqCst);
+        let r_disc = mgr.sync_once_at(t0 + Duration::from_secs(5), 1_797_465_605_000, true);
+        assert_eq!(r_disc.trashed_remote, 0);
+        assert!(backend.trash.lock().is_empty());
+        let paused = mgr.safety_guard().paused_roots();
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[0].reason, RootPauseReason::VolumeDisconnected);
+        assert!(
+            errors
+                .lock()
+                .iter()
+                .any(|e| e.category == ErrorCategory::SafetyGuard)
+        );
+
+        // Reconnect external drive with files intact: resumes normal sync cleanly!
+        mounted.store(true, Ordering::SeqCst);
+        fs::write(usb_folder.join("img5.jpg"), b"img-5").unwrap();
+        let _ = mgr.sync_once_at(t0 + Duration::from_secs(10), 1_797_465_610_000, true);
+        assert!(mgr.safety_guard().paused_roots().is_empty());
+        let r_resumed = mgr.sync_once_at(t0 + Duration::from_secs(13), 1_797_465_613_000, true);
+        assert_eq!(r_resumed.uploaded, 1);
+        assert_eq!(
+            backend.remote_bytes("/Computers/DEVBOX/ExternalPhotos/img5.jpg"),
+            Some(b"img-5".to_vec())
+        );
+    }
+
+    #[test]
+    fn local_and_remote_mass_delete_bursts_pause_and_support_approve_or_reject_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_root = dir.path().join("Projects");
+        fs::create_dir_all(&local_root).unwrap();
+
+        let backend = InMemoryFolderBackend::new(2_000 * 1024 * 1024, false);
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let mgr = make_manager(
+            Arc::clone(&backend),
+            Arc::clone(&unlocked),
+            Arc::clone(&errors),
+            None,
+        );
+        mgr.set_config(
+            vec![SyncFolderConfig {
+                local_path: local_root.display().to_string(),
+                remote_path: "/Computers/DEVBOX/Projects".to_owned(),
+                enabled: true,
+            }],
+            vec![],
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        for i in 1..=6 {
+            fs::write(local_root.join(format!("f{i}.txt")), format!("body-{i}")).unwrap();
+        }
+        let _ = mgr.sync_once_at(t0, 1_797_465_600_000, true);
+        let _ = mgr.sync_once_at(t0 + Duration::from_secs(3), 1_797_465_603_000, true);
+        // Promote baselines.
+        let _ = mgr.sync_once_at(t0 + Duration::from_secs(4), 1_797_465_604_000, true);
+
+        // 1. Delete 4 of 6 local files (66% > 50% in one burst) -> pauses and holds deletions!
+        for i in 1..=4 {
+            fs::remove_file(local_root.join(format!("f{i}.txt"))).unwrap();
+        }
+        let _ = mgr.sync_once_at(t0 + Duration::from_secs(6), 1_797_465_606_000, true);
+        let r_held = mgr.sync_once_at(t0 + Duration::from_secs(9), 1_797_465_609_000, true);
+        assert_eq!(r_held.trashed_remote, 0);
+        assert!(backend.trash.lock().is_empty());
+
+        let alerts = mgr.safety_guard().pending_alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].direction,
+            PendingDeleteDirection::LocalToRemoteTrash
+        );
+        assert_eq!(alerts[0].affected_count, 4);
+
+        // Reject & Restore downloads all 4 files back locally and resumes sync!
+        mgr.resolve_mass_delete(alerts[0].id, MassDeleteDecision::RejectAndRestore)
+            .unwrap();
+        assert!(mgr.safety_guard().pending_alerts().is_empty());
+        for i in 1..=4 {
+            assert_eq!(
+                fs::read(local_root.join(format!("f{i}.txt"))).unwrap(),
+                format!("body-{i}").into_bytes()
+            );
+        }
+
+        // 2. Delete 4 of 6 files remotely -> pauses before deleting local files!
+        for i in 1..=4 {
+            backend.remove_remote(&format!("/Computers/DEVBOX/Projects/f{i}.txt"));
+        }
+        let r_rem_held = mgr.sync_once_at(t0 + Duration::from_secs(12), 1_797_465_612_000, true);
+        assert_eq!(r_rem_held.deleted_local, 0);
+        for i in 1..=4 {
+            assert!(local_root.join(format!("f{i}.txt")).exists());
+        }
+        let rem_alert_id = mgr.safety_guard().pending_alerts()[0].id;
+        assert_eq!(
+            mgr.safety_guard().pending_alerts()[0].direction,
+            PendingDeleteDirection::RemoteToLocalDisk
+        );
+
+        // Approve remote deletion -> propagates local removals and resumes!
+        mgr.resolve_mass_delete(rem_alert_id, MassDeleteDecision::Approve)
+            .unwrap();
+        assert!(mgr.safety_guard().pending_alerts().is_empty());
+        for i in 1..=4 {
+            assert!(!local_root.join(format!("f{i}.txt")).exists());
+        }
+        assert!(local_root.join("f5.txt").exists());
+        assert!(local_root.join("f6.txt").exists());
     }
 }

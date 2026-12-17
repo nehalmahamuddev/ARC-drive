@@ -873,7 +873,8 @@ impl SettingsPanel {
                 | Stores::HOTKEY
                 | Stores::SEARCH_HISTORY
                 | Stores::GLOBAL_SEARCH
-                | Stores::FOLDER_VIEWS,
+                | Stores::FOLDER_VIEWS
+                | Stores::SYNCD,
             cx,
         ));
         let shortcuts = shortcuts::Page::new(window, cx);

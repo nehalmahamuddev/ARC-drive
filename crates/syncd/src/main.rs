@@ -192,6 +192,7 @@ fn run_daemon(args: &[String]) -> ExitCode {
         bundle
             .vfs
             .set_write_observer(Arc::clone(&writeback) as Arc<dyn VfsWriteObserver>);
+        daemon.attach_vfs(bundle.vfs);
         daemon.attach_writeback_coordinator(writeback);
 
         let daemon_err_fs = Arc::clone(&daemon);

@@ -4,8 +4,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::proto::{
-    self, DaemonEvent, DaemonStatus, ErrorLogEntry, Reply, Request, SyncFolderConfig, VERSION,
-    check_version, read_reply, write_request,
+    self, DaemonEvent, DaemonStatus, ErrorLogEntry, MassDeleteAlert, MassDeleteDecision, Reply,
+    Request, SyncFolderConfig, VERSION, check_version, read_reply, write_request,
 };
 
 #[cfg(windows)]
@@ -249,6 +249,28 @@ impl SyncClient {
             folders,
             exclude_patterns,
         })
+    }
+
+    /// Queries pending mass-delete confirmation alerts awaiting user approval or rejection.
+    pub fn mass_delete_alerts(&mut self) -> io::Result<Vec<MassDeleteAlert>> {
+        write_request(&mut self.stream, &Request::MassDeleteAlerts)?;
+        match read_reply(&mut self.stream)? {
+            Reply::MassDeleteAlerts(alerts) => Ok(alerts),
+            Reply::Error(msg) => Err(io::Error::other(msg)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected reply to MassDeleteAlerts: {other:?}"),
+            )),
+        }
+    }
+
+    /// Explicitly approves or rejects/restores a pending mass-delete confirmation alert.
+    pub fn resolve_mass_delete(
+        &mut self,
+        alert_id: u64,
+        decision: MassDeleteDecision,
+    ) -> io::Result<()> {
+        self.send_ack(Request::ResolveMassDelete { alert_id, decision })
     }
 
     /// Requests a graceful shutdown of `arke-syncd`.

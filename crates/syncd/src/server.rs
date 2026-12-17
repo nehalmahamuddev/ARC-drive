@@ -212,6 +212,18 @@ impl IpcServer {
                     &ack_or_error(self.daemon.set_sync_folders(folders, exclude_patterns)),
                 )?;
             }
+            Request::MassDeleteAlerts => {
+                write_reply(
+                    stream,
+                    &Reply::MassDeleteAlerts(self.daemon.mass_delete_alerts()),
+                )?;
+            }
+            Request::ResolveMassDelete { alert_id, decision } => {
+                write_reply(
+                    stream,
+                    &ack_or_error(self.daemon.resolve_mass_delete(alert_id, decision)),
+                )?;
+            }
             Request::Shutdown => {
                 write_reply(stream, &Reply::Ack)?;
                 self.daemon.shutdown(SHUTDOWN_FLUSH_TIMEOUT);
@@ -1151,6 +1163,151 @@ mod tests {
             saw_upload,
             "expected daemon loop to sync readme.md under /Computers/LAPTOP-01/Projects"
         );
+
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+        Ok(())
+    }
+
+    struct GuardProbe(Arc<std::sync::atomic::AtomicU32>);
+    impl crate::mount::DriveProbe for GuardProbe {
+        fn in_use_mask(&self) -> u32 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct GuardVol {
+        letter: crate::mount::DriveLetter,
+        mask: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl crate::mount::MountedVolume for GuardVol {
+        fn drive_letter(&self) -> crate::mount::DriveLetter {
+            self.letter
+        }
+
+        fn unmount(self: Box<Self>) -> Result<(), crate::mount::MountError> {
+            self.mask.fetch_and(!self.letter.bit(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct GuardMounter(Arc<std::sync::atomic::AtomicU32>);
+    impl crate::mount::VolumeMounter for GuardMounter {
+        fn mount(
+            &self,
+            letter: crate::mount::DriveLetter,
+            _vfs: Arc<crate::vfs::ArcDriveVfs>,
+        ) -> Result<Box<dyn crate::mount::MountedVolume>, crate::mount::MountError> {
+            self.0.fetch_or(letter.bit(), Ordering::SeqCst);
+            Ok(Box::new(GuardVol {
+                letter,
+                mask: Arc::clone(&self.0),
+            }))
+        }
+    }
+
+    #[test]
+    fn ipc_surfaces_unmount_pause_and_resolves_mass_delete_alerts() -> io::Result<()> {
+        use std::sync::atomic::AtomicU32;
+
+        use crate::mount::MountManager;
+        use crate::proto::{GuardScope, MassDeleteDecision, RootPauseReason};
+        use crate::vfs::{ArcDriveVfs, TelegramVfsBackend};
+
+        let tmp = tempfile::tempdir()?;
+        let drive = Arc::new(
+            arke_remote::tg::TelegramDrive::with_transport(
+                Arc::new(arke_remote::tg_ffi::MockTdJson::new()),
+                arke_remote::tg_ffi::TdClientConfig {
+                    request_timeout: Duration::from_millis(200),
+                    receive_poll_secs: 0.01,
+                },
+                arke_remote::tg::TelegramDriveConfig::new(tmp.path().join("acct")),
+            )
+            .map_err(io::Error::other)?,
+        );
+        for i in 1..=6 {
+            let path = format!("/Docs/doc{i}.txt");
+            let sha = arke_remote::tg_store::hash_bytes(path.as_bytes());
+            drive
+                .upsert_file_reference(
+                    arke_remote::tg_store::FileReference::new(
+                        &path,
+                        path.len() as u64,
+                        1_700_000_000_000,
+                        Some(sha),
+                        i,
+                        format!("f{i}"),
+                        None,
+                    )
+                    .map_err(io::Error::other)?,
+                )
+                .map_err(io::Error::other)?;
+        }
+
+        let ep = unique_endpoint("safety_guard")?;
+        let backend = TestBackend::new(0);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(40),
+        );
+        let vfs = ArcDriveVfs::new_writable(
+            Arc::new(TelegramVfsBackend::new(Arc::clone(&drive))),
+            drive.vfs_staging_dir(),
+        );
+        let mask = Arc::new(AtomicU32::new(1 << (b'C' - b'A')));
+        let mount = MountManager::new(
+            Arc::clone(&vfs),
+            Arc::new(GuardMounter(Arc::clone(&mask))),
+            Arc::new(GuardProbe(Arc::clone(&mask))),
+        );
+        daemon.attach_vfs(Arc::clone(&vfs));
+        daemon.attach_mount_manager(mount);
+
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+        let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+
+        // 1. Mount then unmount virtual drive -> pauses VirtualDrive without deleting any files!
+        client.set_drive_letter(Some('G'))?;
+        assert!(client.status()?.paused_roots.is_empty());
+        client.unmount_drive()?;
+        let st_unmounted = client.status()?;
+        assert_eq!(st_unmounted.paused_roots.len(), 1);
+        assert_eq!(st_unmounted.paused_roots[0].scope, GuardScope::VirtualDrive);
+        assert_eq!(
+            st_unmounted.paused_roots[0].reason,
+            RootPauseReason::VolumeUnmounted
+        );
+        assert!(drive.stat_node("/Docs/doc1.txt").unwrap().is_some());
+
+        // Remounting resumes cleanly.
+        client.set_drive_letter(Some('G'))?;
+        assert!(client.status()?.paused_roots.is_empty());
+
+        // 2. Mass-delete burst (>50% of 6 files) -> surfaces alert over IPC & supports RejectAndRestore.
+        vfs.delete(r"\Docs\doc1.txt").unwrap();
+        vfs.delete(r"\Docs\doc2.txt").unwrap();
+        vfs.delete(r"\Docs\doc3.txt").unwrap();
+        assert!(vfs.delete(r"\Docs\doc4.txt").is_err());
+
+        let alerts = client.mass_delete_alerts()?;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(client.status()?.pending_alerts.len(), 1);
+
+        client.resolve_mass_delete(alerts[0].id, MassDeleteDecision::RejectAndRestore)?;
+        assert!(client.mass_delete_alerts()?.is_empty());
+        assert!(client.status()?.paused_roots.is_empty());
+        for i in 1..=6 {
+            assert!(
+                drive
+                    .stat_node(&format!("/Docs/doc{i}.txt"))
+                    .unwrap()
+                    .is_some()
+            );
+        }
 
         server.stop();
         daemon.shutdown(Duration::from_secs(1));

@@ -637,6 +637,50 @@ impl TelegramDrive {
         Ok(trashed)
     }
 
+    /// Restores the most recent virtual `Trash` entries matching `drive_path` (including all
+    /// trashed descendants when `drive_path` was a folder) immediately in the local `Metadata
+    /// Cache` (works offline and online; flushes `Manifest` best-effort when ready).
+    pub fn vfs_restore_from_trash_by_path(&self, drive_path: &str) -> RemoteResult<usize> {
+        let now_ms = now_epoch_ms();
+        let canonical = normalize_non_root_path(drive_path)?;
+        reject_virtual_trash_path(&canonical)?;
+        let prefix = format!("{canonical}/");
+        let restored_count = self.with_store(|store| {
+            let entries = store.metadata().list_trash()?;
+            let mut latest_by_path: std::collections::BTreeMap<String, TrashEntry> =
+                std::collections::BTreeMap::new();
+            for entry in entries {
+                if entry.original_path == canonical || entry.original_path.starts_with(&prefix) {
+                    let replace = latest_by_path
+                        .get(&entry.original_path)
+                        .is_none_or(|prev| entry.deleted_at >= prev.deleted_at);
+                    if replace {
+                        latest_by_path.insert(entry.original_path.clone(), entry);
+                    }
+                }
+            }
+            // Restore shallowest-first (folders before nested files).
+            let mut ordered: Vec<TrashEntry> = latest_by_path.into_values().collect();
+            ordered.sort_by(|a, b| {
+                b.is_folder
+                    .cmp(&a.is_folder)
+                    .then_with(|| a.original_path.len().cmp(&b.original_path.len()))
+            });
+            let mut count = 0usize;
+            for entry in ordered {
+                let _ = store
+                    .metadata()
+                    .restore_from_trash(&entry.id, None, now_ms)?;
+                count += 1;
+            }
+            Ok(count)
+        })?;
+        if restored_count > 0 {
+            self.best_effort_flush_manifest(now_ms);
+        }
+        Ok(restored_count)
+    }
+
     /// Looks up an existing active or `Trash` `File Reference` matching `sha256` so identical
     /// uploads skip network byte transfer (ADR-0005).
     pub fn find_dedup_target(

@@ -308,7 +308,83 @@ pub(super) fn arc_drive_sync_folders(p: &Page<'_>, cx: &mut Context<SettingsPane
         }
     }
 
+    rows.extend(arc_drive_guard_rows(cx));
+
     div().flex().flex_col().children(rows).into_any_element()
+}
+
+/// Live safety-guard alerts (mass-delete confirmation prompts with Approve / Reject & restore)
+/// and paused-root banners (WinFsp unmount / external drive disconnect) from `arke-syncd`.
+fn arc_drive_guard_rows(cx: &App) -> Vec<AnyElement> {
+    let Some(status) = crate::tg_bridge::TgRuntime::syncd_store(cx)
+        .and_then(|store| store.read(cx).status().cloned())
+    else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for (ix, alert) in status.pending_alerts.iter().enumerate() {
+        let alert_id = alert.id;
+        let desc_text = if alert.sample_paths.is_empty() {
+            alert.message.clone()
+        } else {
+            format!("{} ({})", alert.message, alert.sample_paths.join(", "))
+        };
+        let reject_btn = guard_decision_button(
+            ("arc-drive-guard-reject", ix),
+            t!("settings.arc_drive_guard_reject").into_owned(),
+            alert_id,
+            arke_syncd::proto::MassDeleteDecision::RejectAndRestore,
+        );
+        let approve_btn = guard_decision_button(
+            ("arc-drive-guard-approve", ix),
+            t!("settings.arc_drive_guard_approve").into_owned(),
+            alert_id,
+            arke_syncd::proto::MassDeleteDecision::Approve,
+        );
+        rows.push(row(
+            Icon::Trash,
+            SharedString::from(t!("settings.arc_drive_guard_paused_title").into_owned()),
+            Some(row_desc(Cow::Owned(desc_text))),
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::s_8())
+                .child(reject_btn)
+                .child(approve_btn)
+                .into_any_element(),
+        ));
+    }
+
+    for paused in &status.paused_roots {
+        if matches!(
+            paused.reason,
+            arke_syncd::proto::RootPauseReason::MassDeletePending { .. }
+        ) {
+            continue;
+        }
+        rows.push(row(
+            Icon::Drive,
+            SharedString::from(t!("settings.arc_drive_guard_paused_title").into_owned()),
+            Some(row_desc(Cow::Owned(paused.message.clone()))),
+            div().into_any_element(),
+        ));
+    }
+    rows
+}
+
+fn guard_decision_button(
+    id: (&'static str, usize),
+    label: String,
+    alert_id: u64,
+    decision: arke_syncd::proto::MassDeleteDecision,
+) -> gpui::Stateful<gpui::Div> {
+    crate::components::Button::new(id, label)
+        .in_row()
+        .key_stop()
+        .into_div()
+        .on_click(move |_: &ClickEvent, _, cx: &mut App| {
+            crate::tg_bridge::TgRuntime::resolve_mass_delete(alert_id, decision, cx);
+        })
 }
 
 /// User-defined Settings exclusion patterns merged with built-in ignore rules and `.arkeignore`.

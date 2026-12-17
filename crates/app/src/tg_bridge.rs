@@ -1636,6 +1636,22 @@ impl TgRuntime {
         });
     }
 
+    /// Returns the reactive `arke-syncd` status store entity, if initialized.
+    pub(crate) fn syncd_store(cx: &App) -> Option<Entity<crate::syncd_bridge::SyncDaemonStore>> {
+        cx.try_global::<Self>().map(|rt| rt.syncd.store())
+    }
+
+    /// Sends an explicit approve or reject/restore decision for a pending mass-delete alert.
+    pub(crate) fn resolve_mass_delete(
+        alert_id: u64,
+        decision: arke_syncd::proto::MassDeleteDecision,
+        cx: &App,
+    ) {
+        if let Some(rt) = cx.try_global::<Self>() {
+            rt.syncd.resolve_mass_delete(alert_id, decision);
+        }
+    }
+
     /// Returns the reactive [`TgSessionStore`] entity for observation by views.
     pub(crate) fn session(cx: &App) -> Option<Entity<TgSessionStore>> {
         cx.try_global::<Self>().map(|rt| rt.session.clone())

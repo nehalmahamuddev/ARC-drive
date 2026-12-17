@@ -51,6 +51,8 @@ impl Stores {
     pub(crate) const ADMIN_PROGRAMS: Self = Self(1 << 13);
     /// The Google Drive-style ARC Drive floating upload tray (`upload_tray`).
     pub(crate) const UPLOADS: Self = Self(1 << 14);
+    /// Live `arke-syncd` daemon status (mounted drive, paused roots, mass-delete alerts).
+    pub(crate) const SYNCD: Self = Self(1 << 15);
 
     const fn has(self, part: Self) -> bool {
         self.0 & part.0 == part.0
@@ -129,6 +131,11 @@ pub(crate) fn follow<V: 'static>(stores: Stores, cx: &mut Context<V>) -> Vec<Sub
     }
     if stores.has(Stores::UPLOADS) {
         watch.push(cx.observe_global::<crate::upload_tray::UploadTrayStore>(|_, cx| cx.notify()));
+    }
+    if stores.has(Stores::SYNCD)
+        && let Some(store) = crate::tg_bridge::TgRuntime::syncd_store(cx)
+    {
+        watch.push(cx.observe(&store, |_, _, cx| cx.notify()));
     }
     watch
 }

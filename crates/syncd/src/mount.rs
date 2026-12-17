@@ -209,6 +209,15 @@ impl MountManager {
         self.active.lock().as_ref().map(|vol| vol.drive_letter())
     }
 
+    /// Returns `true` when a virtual volume is actively mounted AND still visible on the host
+    /// drive probe (returns `false` if unmounted or unexpectedly disconnected).
+    pub fn is_mounted_healthy(&self) -> bool {
+        let Some(letter) = self.mounted_drive_letter() else {
+            return false;
+        };
+        (self.probe.in_use_mask() & letter.bit()) != 0
+    }
+
     /// Mounts ARC Drive on `preferred` (or auto-selects a free drive letter when `None`).
     ///
     /// Delegates to [`Self::remount`] so already-mounted drives transition cleanly.

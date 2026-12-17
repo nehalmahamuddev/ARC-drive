@@ -7,7 +7,7 @@ use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arke_core::EntryKind;
 use arke_remote::RemoteError;
@@ -15,6 +15,9 @@ use arke_remote::tg::{TRASH_PATH, TelegramDrive};
 use arke_remote::tg_store::{DriveNode, normalize_path};
 use parking_lot::{Mutex, RwLock};
 use thiserror::Error;
+
+use crate::guard::{GuardCheck, SafetyGuard};
+use crate::proto::{GuardScope, MassDeleteDecision, PendingDeleteDirection};
 
 /// Feature-gated thin WinFsp `FileSystemContext` / `FileSystemHost` adapter.
 #[cfg(all(windows, feature = "winfsp"))]
@@ -296,6 +299,23 @@ pub trait VfsBackend: Send + Sync + 'static {
     fn move_to_trash(&self, drive_path: &str) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly(drive_path.to_owned()))
     }
+
+    /// Restores the most recent virtual `Trash` entry whose `original_path` matches `drive_path`.
+    fn restore_from_trash_by_path(&self, _drive_path: &str) -> Result<bool, VfsError> {
+        Ok(false)
+    }
+
+    /// Returns total count of active files currently tracked in `Metadata Cache` (used by the
+    /// mass-delete ratio protection guard).
+    fn total_active_items(&self) -> usize {
+        0
+    }
+
+    /// Returns the number of active files represented by `drive_path` (1 for a file, or the number
+    /// of active descendant files when deleting a folder subtree).
+    fn subtree_item_count(&self, _drive_path: &str) -> usize {
+        1
+    }
 }
 
 /// Production [`VfsBackend`] backed directly by a live [`TelegramDrive`].
@@ -462,6 +482,33 @@ impl VfsBackend for TelegramVfsBackend {
             .map(|_| ())
             .map_err(|err| map_remote_error(drive_path, err))
     }
+
+    fn restore_from_trash_by_path(&self, drive_path: &str) -> Result<bool, VfsError> {
+        self.drive
+            .vfs_restore_from_trash_by_path(drive_path)
+            .map(|count| count > 0)
+            .map_err(|err| map_remote_error(drive_path, err))
+    }
+
+    fn total_active_items(&self) -> usize {
+        self.drive
+            .storage_stats()
+            .ok()
+            .and_then(|s| usize::try_from(s.drive_files).ok())
+            .unwrap_or(0)
+    }
+
+    fn subtree_item_count(&self, drive_path: &str) -> usize {
+        let Ok(Some(node)) = self.drive.stat_node(drive_path) else {
+            return 1;
+        };
+        if !node.is_folder {
+            return 1;
+        }
+        self.drive.list_subtree(drive_path).ok().map_or(1, |nodes| {
+            nodes.iter().filter(|n| !n.is_folder).count().max(1)
+        })
+    }
 }
 
 /// Normalizes a Windows VFS path (e.g. `r"\Docs\readme.txt"`) into a canonical ARC Drive path
@@ -548,6 +595,7 @@ pub struct ArcDriveVfs {
     staging_seq: AtomicU64,
     active_staging: RwLock<HashMap<String, ActiveStaging>>,
     observer: RwLock<Option<Arc<dyn VfsWriteObserver>>>,
+    safety_guard: RwLock<Option<Arc<SafetyGuard>>>,
 }
 
 impl ArcDriveVfs {
@@ -560,6 +608,7 @@ impl ArcDriveVfs {
             staging_seq: AtomicU64::new(0),
             active_staging: RwLock::new(HashMap::new()),
             observer: RwLock::new(None),
+            safety_guard: RwLock::new(None),
         })
     }
 
@@ -573,6 +622,7 @@ impl ArcDriveVfs {
             staging_seq: AtomicU64::new(0),
             active_staging: RwLock::new(HashMap::new()),
             observer: RwLock::new(None),
+            safety_guard: RwLock::new(None),
         })
     }
 
@@ -584,6 +634,12 @@ impl ArcDriveVfs {
     /// Attaches a [`VfsWriteObserver`] notified on local writes, renames, and soft-deletes.
     pub fn set_write_observer(&self, observer: Arc<dyn VfsWriteObserver>) {
         *self.observer.write() = Some(observer);
+    }
+
+    /// Attaches a shared [`SafetyGuard`] that blocks abnormal mass-delete bursts and unmount
+    /// deletions inside the virtual drive.
+    pub fn set_safety_guard(&self, guard: Arc<SafetyGuard>) {
+        *self.safety_guard.write() = Some(guard);
     }
 
     /// Returns metadata for `win_path` directly from `Metadata Cache` without hydrating bytes.
@@ -813,7 +869,8 @@ impl ArcDriveVfs {
         Ok(())
     }
 
-    /// Soft-deletes a file or folder into 30-day virtual `Trash` instead of permanent deletion.
+    /// Soft-deletes a file or folder into 30-day virtual `Trash` instead of permanent deletion,
+    /// consulting the attached [`SafetyGuard`] to pause on unmount or abnormal mass-delete bursts.
     pub fn delete(&self, win_path: &str) -> Result<(), VfsError> {
         let canonical = normalize_vfs_path(win_path)?;
         self.require_writable_target(&canonical)?;
@@ -822,7 +879,75 @@ impl ArcDriveVfs {
                 "cannot delete root directory".to_owned(),
             ));
         }
-        self.backend.move_to_trash(&canonical)?;
+
+        let guard = self.safety_guard.read().clone();
+        if let Some(guard) = guard {
+            let weight = self.backend.subtree_item_count(&canonical).max(1);
+            let total = self.backend.total_active_items().max(weight);
+            match guard.check_or_record_deletions(
+                &GuardScope::VirtualDrive,
+                PendingDeleteDirection::LocalToRemoteTrash,
+                vec![canonical.clone()],
+                weight,
+                total,
+                Instant::now(),
+                now_epoch_ms(),
+            ) {
+                GuardCheck::Allow => {}
+                GuardCheck::Paused(_) | GuardCheck::Triggered(_) => {
+                    return Err(VfsError::AccessDenied(format!(
+                        "ARC Drive virtual volume sync paused by safety guard while deleting '{canonical}'"
+                    )));
+                }
+            }
+        }
+
+        self.execute_delete_unchecked(&canonical)
+    }
+
+    /// Applies an explicit user [`MassDeleteDecision`] for a pending [`GuardScope::VirtualDrive`]
+    /// alert: either completing propagation of held deletions to 30-day virtual `Trash`, or
+    /// restoring every item trashed during the blocked 5-second burst.
+    pub fn resolve_mass_delete(
+        &self,
+        alert_id: u64,
+        decision: MassDeleteDecision,
+    ) -> Result<(), VfsError> {
+        let guard = self
+            .safety_guard
+            .read()
+            .clone()
+            .ok_or_else(|| VfsError::Backend("safety guard not attached to VFS".to_owned()))?;
+        let batch = guard
+            .get_pending_batch(alert_id)
+            .ok_or_else(|| VfsError::NotFound(format!("mass-delete alert #{alert_id}")))?;
+        if batch.alert.scope != GuardScope::VirtualDrive {
+            return Err(VfsError::InvalidPath(format!(
+                "alert #{alert_id} does not belong to VirtualDrive"
+            )));
+        }
+
+        match decision {
+            MassDeleteDecision::Approve => {
+                for path in &batch.held_paths {
+                    match self.execute_delete_unchecked(path) {
+                        Ok(()) | Err(VfsError::NotFound(_)) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            MassDeleteDecision::RejectAndRestore => {
+                for path in batch.burst_propagated_paths.iter().rev() {
+                    let _ = self.backend.restore_from_trash_by_path(path)?;
+                }
+            }
+        }
+        let _ = guard.finish_alert(alert_id);
+        Ok(())
+    }
+
+    fn execute_delete_unchecked(&self, canonical: &str) -> Result<(), VfsError> {
+        self.backend.move_to_trash(canonical)?;
 
         // Discard any local staged edits for the trashed path or subtree.
         {
@@ -830,7 +955,7 @@ impl ArcDriveVfs {
             let prefix = format!("{canonical}/");
             let removed_keys: Vec<String> = staging
                 .keys()
-                .filter(|k| *k == &canonical || k.starts_with(&prefix))
+                .filter(|k| *k == canonical || k.starts_with(&prefix))
                 .cloned()
                 .collect();
             for key in removed_keys {
@@ -841,7 +966,7 @@ impl ArcDriveVfs {
         }
         let observer = self.observer.read().clone();
         if let Some(obs) = observer {
-            obs.on_path_deleted(&canonical);
+            obs.on_path_deleted(canonical);
         }
         Ok(())
     }
@@ -1476,5 +1601,89 @@ mod tests {
             .expect("open r2");
         let n2 = vfs.read_at(&r2, 0, &mut buf).expect("read remote");
         assert_eq!(n2, 0);
+    }
+
+    #[test]
+    fn vfs_mass_delete_burst_pauses_and_supports_reject_restore_and_approve() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let drive = Arc::new(
+            TelegramDrive::with_transport(
+                Arc::new(arke_remote::tg_ffi::MockTdJson::new()),
+                arke_remote::tg_ffi::TdClientConfig {
+                    request_timeout: std::time::Duration::from_millis(200),
+                    receive_poll_secs: 0.01,
+                },
+                arke_remote::tg::TelegramDriveConfig::new(tmp.path().join("acct")),
+            )
+            .expect("drive"),
+        );
+
+        // Seed 6 active files in Metadata Cache.
+        for i in 1..=6 {
+            let path = format!("/Docs/f{i}.txt");
+            let sha = arke_remote::tg_store::hash_bytes(path.as_bytes());
+            drive
+                .upsert_file_reference(
+                    arke_remote::tg_store::FileReference::new(
+                        &path,
+                        path.len() as u64,
+                        1_700_000_000_000,
+                        Some(sha),
+                        i,
+                        format!("file_{i}"),
+                        None,
+                    )
+                    .expect("file ref"),
+                )
+                .expect("upsert");
+        }
+
+        let guard = SafetyGuard::with_defaults(None);
+        let backend = Arc::new(TelegramVfsBackend::new(Arc::clone(&drive)));
+        let vfs = ArcDriveVfs::new_writable(backend, drive.vfs_staging_dir());
+        vfs.set_safety_guard(Arc::clone(&guard));
+
+        // Deleting 3 of 6 files (50%) is within <= 50%, 4th delete (66% > 50% in 5s) trips guard!
+        vfs.delete(r"\Docs\f1.txt").expect("f1");
+        vfs.delete(r"\Docs\f2.txt").expect("f2");
+        vfs.delete(r"\Docs\f3.txt").expect("f3");
+        let err = vfs
+            .delete(r"\Docs\f4.txt")
+            .expect_err("4th delete (>50%) must be blocked");
+        assert!(matches!(err, VfsError::AccessDenied(_)));
+
+        let alerts = guard.pending_alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].affected_count, 4);
+        assert_eq!(alerts[0].total_items, 6);
+        assert!(drive.stat_node("/Docs/f4.txt").unwrap().is_some());
+
+        // Reject & Restore recovers f1..f3 back out of Trash AND keeps f4 intact!
+        vfs.resolve_mass_delete(alerts[0].id, MassDeleteDecision::RejectAndRestore)
+            .expect("reject and restore");
+        assert!(guard.pending_alerts().is_empty());
+        for i in 1..=6 {
+            assert!(
+                drive
+                    .stat_node(&format!("/Docs/f{i}.txt"))
+                    .unwrap()
+                    .is_some(),
+                "expected /Docs/f{i}.txt restored"
+            );
+        }
+
+        // Trip guard again by deleting a folder containing all 6 files (100% > 50%), then Approve!
+        let err2 = vfs
+            .delete(r"\Docs")
+            .expect_err("deleting folder with 6/6 files must trip guard");
+        assert!(matches!(err2, VfsError::AccessDenied(_)));
+        let folder_alert_id = guard.pending_alerts()[0].id;
+        assert!(drive.stat_node("/Docs/f1.txt").unwrap().is_some());
+
+        vfs.resolve_mass_delete(folder_alert_id, MassDeleteDecision::Approve)
+            .expect("approve");
+        assert!(guard.pending_alerts().is_empty());
+        assert!(drive.stat_node("/Docs/f1.txt").unwrap().is_none());
+        assert!(!drive.list_trash().unwrap().is_empty());
     }
 }

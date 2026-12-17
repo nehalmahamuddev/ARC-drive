@@ -14,10 +14,13 @@ use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::folder_sync::LocalFolderSyncManager;
+use crate::guard::SafetyGuard;
 use crate::mount::{DriveLetter, MountManager};
 use crate::proto::{
-    ConnectionState, DaemonEvent, DaemonStatus, ErrorCategory, ErrorLogEntry, SyncFolderConfig,
+    ConnectionState, DaemonEvent, DaemonStatus, ErrorCategory, ErrorLogEntry, GuardScope,
+    MassDeleteAlert, MassDeleteDecision, RootPauseReason, SyncFolderConfig,
 };
+use crate::vfs::ArcDriveVfs;
 use crate::writeback::WritebackCoordinator;
 
 /// Default interval between background `Upload Queue` / `Manifest` sync ticks.
@@ -377,6 +380,8 @@ struct DaemonInner {
 /// Owns the single-account background sync loop and broadcasts live status updates to IPC clients.
 pub struct SyncDaemon {
     backend: Arc<dyn SyncBackend>,
+    safety_guard: Arc<SafetyGuard>,
+    vfs: Mutex<Option<Arc<ArcDriveVfs>>>,
     mount: Mutex<Option<Arc<MountManager>>>,
     writeback: Mutex<Option<Arc<WritebackCoordinator>>>,
     folder_sync: Mutex<Option<Arc<LocalFolderSyncManager>>>,
@@ -411,10 +416,15 @@ impl SyncDaemon {
             pending_uploads: backend.pending_uploads(),
             mounted_drive: None,
             last_error: None,
+            paused_roots: Vec::new(),
+            pending_alerts: Vec::new(),
         };
         let (cmd_tx, cmd_rx) = flume::unbounded();
+        let safety_guard = SafetyGuard::with_defaults(None);
         let daemon = Arc::new(Self {
             backend,
+            safety_guard: Arc::clone(&safety_guard),
+            vfs: Mutex::new(None),
             mount: Mutex::new(None),
             writeback: Mutex::new(None),
             folder_sync: Mutex::new(None),
@@ -428,6 +438,13 @@ impl SyncDaemon {
             }),
             cmd_tx,
         });
+
+        let weak_daemon = Arc::downgrade(&daemon);
+        safety_guard.set_error_reporter(Arc::new(move |entry| {
+            if let Some(d) = weak_daemon.upgrade() {
+                let _ = d.record_error(entry);
+            }
+        }));
 
         let worker = Arc::clone(&daemon);
         arke_platform::spawn_thread("arke-syncd-loop", move || {
@@ -484,6 +501,17 @@ impl SyncDaemon {
         self.backend.free_up_space(drive_path)
     }
 
+    /// Returns the shared unmount and mass-delete [`SafetyGuard`] owned by this daemon.
+    pub fn safety_guard(&self) -> Arc<SafetyGuard> {
+        Arc::clone(&self.safety_guard)
+    }
+
+    /// Attaches the mounted [`ArcDriveVfs`] so mass-delete protection and resolution route into it.
+    pub fn attach_vfs(&self, vfs: Arc<ArcDriveVfs>) {
+        vfs.set_safety_guard(Arc::clone(&self.safety_guard));
+        *self.vfs.lock() = Some(vfs);
+    }
+
     /// Attaches a virtual drive [`MountManager`] to this daemon and refreshes status.
     pub fn attach_mount_manager(&self, manager: Arc<MountManager>) {
         *self.mount.lock() = Some(manager);
@@ -498,6 +526,7 @@ impl SyncDaemon {
 
     /// Attaches a selective local folder [`LocalFolderSyncManager`] driven by the daemon loop.
     pub fn attach_folder_sync_manager(&self, manager: Arc<LocalFolderSyncManager>) {
+        manager.set_safety_guard(Arc::clone(&self.safety_guard));
         let cmd_tx = self.cmd_tx.clone();
         manager.set_wake_callback(Arc::new(move || {
             let _ = cmd_tx.send(LoopCmd::Wake);
@@ -505,6 +534,46 @@ impl SyncDaemon {
         *self.folder_sync.lock() = Some(manager);
         self.sync_mounted_drive_to_folder_sync();
         let _ = self.cmd_tx.send(LoopCmd::Wake);
+    }
+
+    /// Returns all pending mass-delete confirmation alerts across virtual drive and local folders.
+    pub fn mass_delete_alerts(&self) -> Vec<MassDeleteAlert> {
+        self.safety_guard.pending_alerts()
+    }
+
+    /// Explicitly approves or rejects/restores a pending [`MassDeleteAlert`] and resumes sync.
+    pub fn resolve_mass_delete(
+        &self,
+        alert_id: u64,
+        decision: MassDeleteDecision,
+    ) -> Result<(), SyncError> {
+        let batch = self
+            .safety_guard
+            .get_pending_batch(alert_id)
+            .ok_or_else(|| {
+                SyncError::Backend(format!("mass-delete alert #{alert_id} not found"))
+            })?;
+
+        match batch.alert.scope {
+            GuardScope::VirtualDrive => {
+                let vfs = self.vfs.lock().clone().ok_or_else(|| {
+                    SyncError::Backend("virtual drive VFS not attached".to_owned())
+                })?;
+                vfs.resolve_mass_delete(alert_id, decision)
+                    .map_err(|err| SyncError::Backend(err.to_string()))?;
+            }
+            GuardScope::LocalFolder { .. } => {
+                let folder_sync = self.folder_sync.lock().clone().ok_or_else(|| {
+                    SyncError::Backend("local folder sync manager not configured".to_owned())
+                })?;
+                folder_sync
+                    .resolve_mass_delete(alert_id, decision)
+                    .map_err(|err| SyncError::Backend(err.to_string()))?;
+            }
+        }
+        self.refresh_status(ErrorUpdate::Keep);
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+        Ok(())
     }
 
     /// Replaces the configured selective local sync folders and global Settings exclusion patterns.
@@ -588,17 +657,34 @@ impl SyncDaemon {
             });
             return Err(SyncError::Backend(msg));
         }
+        let _ = self
+            .safety_guard
+            .resume_verified_volume(&GuardScope::VirtualDrive);
         self.sync_mounted_drive_to_folder_sync();
         self.refresh_status(ErrorUpdate::Keep);
         Ok(())
     }
 
-    /// Cleanly unmounts the virtual drive without touching cloud data or `Trash`.
+    /// Cleanly unmounts the virtual drive without touching cloud data or `Trash`, immediately
+    /// pausing virtual drive sync under the unmount protection guard.
     pub fn unmount_drive(&self) -> Result<(), SyncError> {
         let manager = self.mount.lock().clone();
+        let was_mounted = manager
+            .as_ref()
+            .and_then(|m| m.mounted_drive_letter())
+            .is_some();
         if let Some(mgr) = manager {
             mgr.unmount()
                 .map_err(|err| SyncError::Backend(err.to_string()))?;
+        }
+        if was_mounted {
+            let _ = self.safety_guard.pause_for_volume(
+                GuardScope::VirtualDrive,
+                RootPauseReason::VolumeUnmounted,
+                "ARC Drive virtual volume unmounted; sync paused without modifying Manifest or Trash."
+                    .to_owned(),
+                now_epoch_ms(),
+            );
         }
         self.sync_mounted_drive_to_folder_sync();
         self.refresh_status(ErrorUpdate::Keep);
@@ -673,11 +759,21 @@ impl SyncDaemon {
                         self.finish_shutdown();
                         return;
                     }
-                    // Settle any debounced VFS writes into the durable Upload Queue even when
-                    // remote uploads are paused or offline so local edits are safely persisted.
-                    let wb = self.writeback.lock().clone();
-                    if let Some(wb) = wb {
-                        let _ = wb.flush_due();
+                    // Verify virtual volume health: an unexpected external unmount/disconnect
+                    // pauses virtual-drive sync immediately without deleting Manifest or Trash.
+                    self.check_virtual_drive_health();
+
+                    // Settle any debounced VFS writes into the durable Upload Queue when the
+                    // virtual volume is not paused by the safety guard.
+                    if self
+                        .safety_guard
+                        .pause_reason(&GuardScope::VirtualDrive)
+                        .is_none()
+                    {
+                        let wb = self.writeback.lock().clone();
+                        if let Some(wb) = wb {
+                            let _ = wb.flush_due();
+                        }
                     }
                     if self.paused.load(Ordering::SeqCst) {
                         self.refresh_status(ErrorUpdate::Keep);
@@ -722,6 +818,31 @@ impl SyncDaemon {
                     self.finish_shutdown();
                     return;
                 }
+            }
+        }
+    }
+
+    fn check_virtual_drive_health(&self) {
+        let mount = self.mount.lock().clone();
+        let Some(mgr) = mount else {
+            return;
+        };
+        if mgr.mounted_drive_letter().is_some() {
+            if mgr.is_mounted_healthy() {
+                if self
+                    .safety_guard
+                    .resume_verified_volume(&GuardScope::VirtualDrive)
+                {
+                    self.refresh_status(ErrorUpdate::Keep);
+                }
+            } else {
+                let _ = self.safety_guard.pause_for_volume(
+                    GuardScope::VirtualDrive,
+                    RootPauseReason::VolumeDisconnected,
+                    "ARC Drive virtual volume disconnected unexpectedly; sync paused safely."
+                        .to_owned(),
+                    now_epoch_ms(),
+                );
             }
         }
     }
@@ -787,6 +908,8 @@ impl SyncDaemon {
                 pending_uploads,
                 mounted_drive,
                 last_error,
+                paused_roots: self.safety_guard.paused_roots(),
+                pending_alerts: self.safety_guard.pending_alerts(),
             };
             if guard.status == next {
                 drop(guard);

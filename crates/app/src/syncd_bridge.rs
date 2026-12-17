@@ -12,7 +12,7 @@ use std::time::Duration;
 use arke_syncd::client::{
     DEFAULT_CONNECT_TIMEOUT, SubscriptionMessage, SyncClient, default_endpoint,
 };
-use arke_syncd::proto::{DaemonEvent, DaemonStatus, SyncFolderConfig};
+use arke_syncd::proto::{DaemonEvent, DaemonStatus, MassDeleteDecision, SyncFolderConfig};
 use gpui::{App, AppContext as _, Context, Entity};
 use parking_lot::Mutex;
 
@@ -35,6 +35,11 @@ impl SyncDaemonStore {
             status: None,
             revision: 0,
         }
+    }
+
+    /// Returns the most recent live [`DaemonStatus`] received from `arke-syncd`, if connected.
+    pub(crate) const fn status(&self) -> Option<&DaemonStatus> {
+        self.status.as_ref()
     }
 
     fn apply_update(&mut self, update: BridgeUpdate, cx: &mut Context<Self>) {
@@ -67,7 +72,7 @@ enum BridgeUpdate {
 /// Non-blocking IPC handle owned by [`crate::tg_bridge::TgRuntime`].
 pub(crate) struct SyncDaemonBridge {
     endpoint: String,
-    _store: Entity<SyncDaemonStore>,
+    store: Entity<SyncDaemonStore>,
     detached: Arc<AtomicBool>,
 }
 
@@ -115,9 +120,14 @@ impl SyncDaemonBridge {
 
         Self {
             endpoint,
-            _store: store,
+            store,
             detached,
         }
+    }
+
+    /// Returns the reactive [`SyncDaemonStore`] entity updated live by the subscription loop.
+    pub(crate) fn store(&self) -> Entity<SyncDaemonStore> {
+        self.store.clone()
     }
 
     /// Sends an updated `Content Cache` byte budget to `arke-syncd` off the UI thread.
@@ -142,6 +152,14 @@ impl SyncDaemonBridge {
     ) {
         self.send_ipc("syncd-ipc-sync-folders", "set_sync_folders", move |c| {
             c.set_sync_folders(folders, exclude_patterns)
+        });
+    }
+
+    /// Sends an explicit user approval or rejection/restore decision for a pending mass-delete
+    /// confirmation alert to `arke-syncd` off the UI thread.
+    pub(crate) fn resolve_mass_delete(&self, alert_id: u64, decision: MassDeleteDecision) {
+        self.send_ipc("syncd-ipc-resolve-alert", "resolve_mass_delete", move |c| {
+            c.resolve_mass_delete(alert_id, decision)
         });
     }
 

@@ -3510,6 +3510,42 @@ settings.arc_drive_ignore_add:
   fr: Ajouter un motif
   ko: 패턴 추가
   th: เพิ่มรูปแบบ
+settings.arc_drive_guard_paused_title:
+  en: Sync paused for safety
+  zh-TW: 已為安全暫停同步
+  zh-CN: 已为安全暂停同步
+  de: Synchronisierung aus Sicherheitsgründen angehalten
+  es: Sincronización en pausa por seguridad
+  pt-BR: Sincronização pausada por segurança
+  ja: 安全のため同期を一時停止中
+  ru: Синхронизация приостановлена для защиты данных
+  fr: Synchronisation mise en pause par sécurité
+  ko: 안전을 위해 동기화 일시 중지됨
+  th: หยุดการซิงค์ชั่วคราวเพื่อความปลอดภัย
+settings.arc_drive_guard_approve:
+  en: Approve deletion
+  zh-TW: 核准刪除
+  zh-CN: 批准删除
+  de: Löschung bestätigen
+  es: Aprobar eliminación
+  pt-BR: Aprovar exclusão
+  ja: 削除を承認
+  ru: Подтвердить удаление
+  fr: Approuver la suppression
+  ko: 삭제 승인
+  th: อนุมัติการลบ
+settings.arc_drive_guard_reject:
+  en: Reject & restore
+  zh-TW: 拒絕並還原
+  zh-CN: 拒绝并还原
+  de: Ablehnen & wiederherstellen
+  es: Rechazar y restaurar
+  pt-BR: Rejeitar e restaurar
+  ja: 拒否して復元
+  ru: Отклонить и восстановить
+  fr: Refuser et restaurer
+  ko: 거부 및 복원
+  th: ปฏิเสธและกู้คืน
 settings.about_tagline:
   en: Personal desktop cloud drive powered by Telegram
   zh-TW: 由 Telegram 驅動的個人桌面雲端硬碟
