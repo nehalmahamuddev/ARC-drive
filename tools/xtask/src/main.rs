@@ -2410,5 +2410,13 @@ mod tests {
             "CustomMessage('KeepSettings'), mbConfirmation",
             "if not StopSyncDaemonCleanly(True)",
         );
+        // Inno Setup treats any `[...]` at the start of a line inside `[Code]` as a new section
+        // tag even inside `{ ... }` comments.
+        if let Some((_, code)) = iss.split_once("\n[Code]") {
+            assert!(
+                !code.lines().any(|line| line.trim_start().starts_with('[')),
+                "installer/arke.iss [Code] section must not have lines starting with `[`"
+            );
+        }
     }
 }

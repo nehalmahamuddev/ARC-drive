@@ -372,7 +372,7 @@ impl FileSystemContext for ArcDriveWinFspContext {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> FspResult<u32> {
-        if let Ok(mut lock) = context.dir_buffer.acquire(marker.is_none(), None) {
+        if let Ok(lock) = context.dir_buffer.acquire(marker.is_none(), None) {
             let entries = self
                 .vfs
                 .list_directory(&context.inner.info().path)

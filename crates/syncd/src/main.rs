@@ -27,7 +27,9 @@ use arke_syncd::folder_sync::{LocalFolderSyncManager, TelegramFolderSyncBackend}
 use arke_syncd::lifecycle::{
     DEFAULT_GRACEFUL_STOP_TIMEOUT, StopOutcome, graceful_stop_daemon, load_configured_drive_letter,
 };
-use arke_syncd::mount::{MountManager, SystemDriveProbe, UnavailableWinFspMounter, VolumeMounter};
+#[cfg(not(all(windows, feature = "winfsp")))]
+use arke_syncd::mount::UnavailableWinFspMounter;
+use arke_syncd::mount::{MountManager, SystemDriveProbe, VolumeMounter};
 use arke_syncd::proto::ConnectionState;
 use arke_syncd::server::IpcServer;
 use arke_syncd::smart_sync::{SmartSyncManager, TelegramSmartSyncBackend};

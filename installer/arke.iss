@@ -380,8 +380,8 @@ begin
   UnregisterShellExtension(False, False);
 end;
 
-{ Installs the WinFsp driver and registers the Shell Extension once the files are in place; the
-  [Run] entry that follows starts arke-syncd. }
+{ Installs the WinFsp driver and registers the Shell Extension once the files are in place;
+  the Run entry that follows starts arke-syncd. }
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
