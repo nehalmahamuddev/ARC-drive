@@ -183,6 +183,12 @@ pub(crate) struct SettingsPanel {
     hot_shown: RefCell<Vec<(std::path::PathBuf, u32)>>,
     /// The Search page's box that finds a folder to leave out.
     exclude_box: exclude_box::ExcludeBox,
+    /// ARC Drive selective sync local folder path input.
+    pub(super) sync_local_input: Entity<TextInput>,
+    /// ARC Drive selective sync optional custom remote path input.
+    pub(super) sync_remote_input: Entity<TextInput>,
+    /// ARC Drive selective sync additional ignore pattern input.
+    pub(super) sync_ignore_input: Entity<TextInput>,
     /// Settings import path input; the last export/import result is in `backup`.
     import_input: Entity<TextInput>,
     /// Path input for adding an "Open with" app.
@@ -786,6 +792,26 @@ impl SettingsPanel {
         let app_input =
             cx.new(|cx| TextInput::new(t!("openwith.placeholder").to_string(), cx).key_stop());
         subscriptions.push(cx.subscribe_in(&app_input, window, Self::on_app_input));
+        let sync_local_input = cx.new(|cx| {
+            TextInput::new(
+                t!("settings.arc_drive_sync_local_placeholder").to_string(),
+                cx,
+            )
+            .key_stop()
+        });
+        subscriptions.push(cx.subscribe_in(&sync_local_input, window, Self::on_sync_folder_input));
+        let sync_remote_input = cx.new(|cx| {
+            TextInput::new(
+                t!("settings.arc_drive_sync_remote_placeholder").to_string(),
+                cx,
+            )
+            .key_stop()
+        });
+        subscriptions.push(cx.subscribe_in(&sync_remote_input, window, Self::on_sync_folder_input));
+        let sync_ignore_input = cx.new(|cx| {
+            TextInput::new(t!("settings.arc_drive_ignore_placeholder").to_string(), cx).key_stop()
+        });
+        subscriptions.push(cx.subscribe_in(&sync_ignore_input, window, Self::on_sync_ignore_input));
         let route_input = cx.new(|cx| {
             let mut input =
                 TextInput::new(t!("update.route_placeholder").to_string(), cx).key_stop();
@@ -897,6 +923,9 @@ impl SettingsPanel {
             index_watch: None,
             hot_shown: RefCell::default(),
             exclude_box: exclude_box::ExcludeBox::new(window, cx),
+            sync_local_input,
+            sync_remote_input,
+            sync_ignore_input,
             import_input,
             app_input,
             menu_rows: super::menuprefs::RowKeys::default(),

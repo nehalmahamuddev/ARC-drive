@@ -383,7 +383,9 @@ fn init_or_refresh_with_lock_retry(drive: &TelegramDrive) -> arke_remote::Remote
             drive.refresh_auth_state()
         };
         match res {
-            Err(err) if attempt + 1 < MAX_LOCK_ATTEMPTS && is_tdlib_lock_error(&err.to_string()) => {
+            Err(err)
+                if attempt + 1 < MAX_LOCK_ATTEMPTS && is_tdlib_lock_error(&err.to_string()) =>
+            {
                 log::info!(
                     "ARC Drive: TDLib database locked (attempt {}/{}), retrying shortly",
                     attempt + 1,
@@ -429,8 +431,12 @@ fn provision_tdlib_library(target_dir: &Path) -> Result<PathBuf, String> {
         ));
     };
 
-    std::fs::create_dir_all(target_dir)
-        .map_err(|err| format!("Could not create TDLib directory {}: {err}", target_dir.display()))?;
+    std::fs::create_dir_all(target_dir).map_err(|err| {
+        format!(
+            "Could not create TDLib directory {}: {err}",
+            target_dir.display()
+        )
+    })?;
 
     let final_lib = target_dir.join(TDJSON_LIB_NAME);
     if final_lib.is_file()
@@ -863,9 +869,9 @@ impl TgCoordinator {
                 self.deactivate_signed_out(had_marker, false);
                 self.status()
             }
-            Err(
-                RemoteError::Unreachable(reason) | RemoteError::NoSuchHost(reason),
-            ) => self.enter_offline_state(Some(reason), &drive),
+            Err(RemoteError::Unreachable(reason) | RemoteError::NoSuchHost(reason)) => {
+                self.enter_offline_state(Some(reason), &drive)
+            }
             Err(err @ (RemoteError::Timeout | RemoteError::Lost)) => {
                 self.enter_offline_state(Some(err.to_string()), &drive)
             }
@@ -1214,9 +1220,10 @@ impl LiveTgAuthBridge {
         let drive = match self.coordinator.ensure_drive_loaded(allow_auto_download) {
             Ok(drive) => drive,
             Err(reason) => {
-                self.coordinator.set_status(TgSessionStatus::LibraryMissing {
-                    reason: reason.clone(),
-                });
+                self.coordinator
+                    .set_status(TgSessionStatus::LibraryMissing {
+                        reason: reason.clone(),
+                    });
                 return Ok(TgAuthState::LibraryMissing {
                     reason: Some(reason),
                 });
@@ -1233,7 +1240,9 @@ impl LiveTgAuthBridge {
         match state {
             Ok(state) => self.map_auth_state(&drive, state),
             Err(RemoteError::Unreachable(reason) | RemoteError::NoSuchHost(reason)) => {
-                let status = self.coordinator.enter_offline_state(Some(reason.clone()), &drive);
+                let status = self
+                    .coordinator
+                    .enter_offline_state(Some(reason.clone()), &drive);
                 if matches!(status, TgSessionStatus::Offline { .. }) {
                     Ok(TgAuthState::Offline {
                         reason: Some(reason),
@@ -1556,17 +1565,23 @@ impl TgRuntime {
             Arc::new(LiveTgAuthBridge::from_coordinator(Arc::clone(&coordinator)));
 
         let settings_sub = crate::settings::SettingsStore::try_global(cx).map(|settings_entity| {
+            let pc_name = arke_syncd::writeback::default_pc_name();
             let initial = &settings_entity.read(cx).settings;
             let mut last_budget_bytes = initial.arc_drive_cache_max_bytes();
             let mut last_drive_letter = initial.arc_drive_letter_normalized();
+            let mut last_sync_folders = initial.arc_drive_sync_folder_configs(&pc_name);
+            let mut last_ignore_patterns = initial.arc_drive_ignore_patterns.clone();
             // Push persisted Settings at startup so `arke-syncd` converges even if changed offline.
             syncd.set_cache_budget(last_budget_bytes);
             syncd.set_drive_letter(last_drive_letter);
+            syncd.set_sync_folders(last_sync_folders.clone(), last_ignore_patterns.clone());
             let coordinator_for_budget = Arc::clone(&coordinator);
             cx.observe(&settings_entity, move |entity, cx| {
                 let s = &entity.read(cx).settings;
                 let next_bytes = s.arc_drive_cache_max_bytes();
                 let next_letter = s.arc_drive_letter_normalized();
+                let next_folders = s.arc_drive_sync_folder_configs(&pc_name);
+                let next_patterns = s.arc_drive_ignore_patterns.clone();
                 if next_bytes != last_budget_bytes {
                     last_budget_bytes = next_bytes;
                     if let Some(rt) = cx.try_global::<Self>() {
@@ -1584,6 +1599,13 @@ impl TgRuntime {
                     last_drive_letter = next_letter;
                     if let Some(rt) = cx.try_global::<Self>() {
                         rt.syncd.set_drive_letter(next_letter);
+                    }
+                }
+                if next_folders != last_sync_folders || next_patterns != last_ignore_patterns {
+                    last_sync_folders.clone_from(&next_folders);
+                    last_ignore_patterns.clone_from(&next_patterns);
+                    if let Some(rt) = cx.try_global::<Self>() {
+                        rt.syncd.set_sync_folders(next_folders, next_patterns);
                     }
                 }
             })
@@ -1621,10 +1643,10 @@ impl TgRuntime {
 
     /// Current [`TgSessionStatus`], or `SignedOut` when [`TgRuntime`] was not initialized (tests).
     pub(crate) fn status(cx: &App) -> TgSessionStatus {
-        cx.try_global::<Self>().map_or(
-            TgSessionStatus::SignedOut { expired: false },
-            |rt| rt.session.read(cx).status().clone(),
-        )
+        cx.try_global::<Self>()
+            .map_or(TgSessionStatus::SignedOut { expired: false }, |rt| {
+                rt.session.read(cx).status().clone()
+            })
     }
 
     /// Returns `true` only when TDLib has verified an active `AuthState::Ready` session.
@@ -1666,7 +1688,8 @@ impl TgRuntime {
 
     /// Returns the active [`TelegramDrive`], if TDLib loaded.
     pub(crate) fn drive(cx: &App) -> Option<Arc<TelegramDrive>> {
-        cx.try_global::<Self>().and_then(|rt| rt.coordinator.drive())
+        cx.try_global::<Self>()
+            .and_then(|rt| rt.coordinator.drive())
     }
 
     /// Wakes the background upload/manifest worker immediately (e.g., after live-edit save-back

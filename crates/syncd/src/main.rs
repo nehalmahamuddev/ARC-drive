@@ -18,6 +18,7 @@ use arke_syncd::client::{DEFAULT_CONNECT_TIMEOUT, SyncClient, default_endpoint};
 use arke_syncd::daemon::{
     DEFAULT_SYNC_TICK, IdleBackend, LiveTelegramBackend, SyncBackend, SyncDaemon,
 };
+use arke_syncd::folder_sync::{LocalFolderSyncManager, TelegramFolderSyncBackend};
 use arke_syncd::mount::{MountManager, SystemDriveProbe, UnavailableWinFspMounter, VolumeMounter};
 use arke_syncd::proto::ConnectionState;
 use arke_syncd::server::IpcServer;
@@ -174,14 +175,14 @@ fn run_daemon(args: &[String]) -> ExitCode {
         }
     };
 
-    let (backend, vfs_bundle) = build_backend(account_dir);
+    let (backend, vfs_bundle) = build_backend(account_dir.clone());
     let daemon = SyncDaemon::start(backend, DEFAULT_SYNC_TICK);
     if let Some(bundle) = vfs_bundle {
-        let daemon_err = Arc::clone(&daemon);
+        let daemon_err_wb = Arc::clone(&daemon);
         let writeback = Arc::new(WritebackCoordinator::with_defaults(
-            Arc::new(TelegramWritebackSink::new(bundle.drive)),
+            Arc::new(TelegramWritebackSink::new(Arc::clone(&bundle.drive))),
             Arc::new(move |entry| {
-                let _ = daemon_err.record_error(entry);
+                let _ = daemon_err_wb.record_error(entry);
             }),
         ));
         let vfs_for_release = Arc::clone(&bundle.vfs);
@@ -192,6 +193,17 @@ fn run_daemon(args: &[String]) -> ExitCode {
             .vfs
             .set_write_observer(Arc::clone(&writeback) as Arc<dyn VfsWriteObserver>);
         daemon.attach_writeback_coordinator(writeback);
+
+        let daemon_err_fs = Arc::clone(&daemon);
+        let folder_sync = Arc::new(LocalFolderSyncManager::with_defaults(
+            Arc::new(TelegramFolderSyncBackend::new(bundle.drive)),
+            Some(account_dir.join("folder_sync_state.json")),
+            Some(account_dir.join("sync_folders.json")),
+            Arc::new(move |entry| {
+                let _ = daemon_err_fs.record_error(entry);
+            }),
+        ));
+        daemon.attach_folder_sync_manager(folder_sync);
         daemon.attach_mount_manager(bundle.mount);
         if let Err(err) = daemon.set_drive_letter(None) {
             log::info!("arke-syncd startup virtual drive auto-mount skipped: {err}");

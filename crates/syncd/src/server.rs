@@ -135,63 +135,95 @@ impl IpcServer {
                 Err(err) => return Err(err),
             };
 
-            match req {
-                Request::Hello { .. } => {
-                    write_reply(stream, &Reply::Error("duplicate Hello".to_owned()))?;
-                }
-                Request::Status => {
-                    write_reply(stream, &Reply::Status(self.daemon.status()))?;
-                }
-                Request::Pause => {
-                    self.daemon.pause();
-                    write_reply(stream, &Reply::Ack)?;
-                }
-                Request::Resume => {
-                    self.daemon.resume();
-                    write_reply(stream, &Reply::Ack)?;
-                }
-                Request::SetCacheBudget { max_bytes } => {
-                    write_reply(
-                        stream,
-                        &ack_or_error(self.daemon.set_cache_budget(max_bytes)),
-                    )?;
-                }
-                Request::PinToDevice { drive_path } => {
-                    write_reply(
-                        stream,
-                        &ack_or_error(self.daemon.pin_to_device(&drive_path)),
-                    )?;
-                }
-                Request::FreeUpSpace { drive_path } => {
-                    write_reply(
-                        stream,
-                        &ack_or_error(self.daemon.free_up_space(&drive_path)),
-                    )?;
-                }
-                Request::SetDriveLetter { letter } => {
-                    write_reply(stream, &ack_or_error(self.daemon.set_drive_letter(letter)))?;
-                }
-                Request::UnmountDrive => {
-                    write_reply(stream, &ack_or_error(self.daemon.unmount_drive()))?;
-                }
-                Request::ErrorLogs => {
-                    write_reply(stream, &Reply::ErrorLogs(self.daemon.error_logs()))?;
-                }
-                Request::ClearErrorLog { id } => {
-                    self.daemon.clear_error_log(id);
-                    write_reply(stream, &Reply::Ack)?;
-                }
-                Request::Shutdown => {
-                    write_reply(stream, &Reply::Ack)?;
-                    self.daemon.shutdown(SHUTDOWN_FLUSH_TIMEOUT);
-                    self.stop();
-                    return Ok(());
-                }
-                Request::Subscribe => {
-                    return self.serve_subscription(stream);
-                }
+            if self.dispatch_request(stream, req)? {
+                return Ok(());
             }
         }
+    }
+
+    /// Handles one post-handshake [`Request`]; returns `Ok(true)` when the connection should end.
+    fn dispatch_request<S: ClientStream>(
+        self: &Arc<Self>,
+        stream: &mut S,
+        req: Request,
+    ) -> io::Result<bool> {
+        match req {
+            Request::Hello { .. } => {
+                write_reply(stream, &Reply::Error("duplicate Hello".to_owned()))?;
+            }
+            Request::Status => {
+                write_reply(stream, &Reply::Status(self.daemon.status()))?;
+            }
+            Request::Pause => {
+                self.daemon.pause();
+                write_reply(stream, &Reply::Ack)?;
+            }
+            Request::Resume => {
+                self.daemon.resume();
+                write_reply(stream, &Reply::Ack)?;
+            }
+            Request::SetCacheBudget { max_bytes } => {
+                write_reply(
+                    stream,
+                    &ack_or_error(self.daemon.set_cache_budget(max_bytes)),
+                )?;
+            }
+            Request::PinToDevice { drive_path } => {
+                write_reply(
+                    stream,
+                    &ack_or_error(self.daemon.pin_to_device(&drive_path)),
+                )?;
+            }
+            Request::FreeUpSpace { drive_path } => {
+                write_reply(
+                    stream,
+                    &ack_or_error(self.daemon.free_up_space(&drive_path)),
+                )?;
+            }
+            Request::SetDriveLetter { letter } => {
+                write_reply(stream, &ack_or_error(self.daemon.set_drive_letter(letter)))?;
+            }
+            Request::UnmountDrive => {
+                write_reply(stream, &ack_or_error(self.daemon.unmount_drive()))?;
+            }
+            Request::ErrorLogs => {
+                write_reply(stream, &Reply::ErrorLogs(self.daemon.error_logs()))?;
+            }
+            Request::ClearErrorLog { id } => {
+                self.daemon.clear_error_log(id);
+                write_reply(stream, &Reply::Ack)?;
+            }
+            Request::SyncFolders => {
+                let (folders, exclude_patterns) = self.daemon.sync_folders();
+                write_reply(
+                    stream,
+                    &Reply::SyncFolders {
+                        folders,
+                        exclude_patterns,
+                    },
+                )?;
+            }
+            Request::SetSyncFolders {
+                folders,
+                exclude_patterns,
+            } => {
+                write_reply(
+                    stream,
+                    &ack_or_error(self.daemon.set_sync_folders(folders, exclude_patterns)),
+                )?;
+            }
+            Request::Shutdown => {
+                write_reply(stream, &Reply::Ack)?;
+                self.daemon.shutdown(SHUTDOWN_FLUSH_TIMEOUT);
+                self.stop();
+                return Ok(true);
+            }
+            Request::Subscribe => {
+                self.serve_subscription(stream)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn serve_subscription<S: ClientStream>(&self, stream: &mut S) -> io::Result<()> {
@@ -967,6 +999,158 @@ mod tests {
         // Clear all entries.
         client.clear_error_log(None)?;
         assert!(client.error_logs()?.is_empty());
+
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+        Ok(())
+    }
+
+    struct MiniFolderBackend {
+        uploaded: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl crate::folder_sync::FolderSyncBackend for MiniFolderBackend {
+        fn max_file_size(&self) -> u64 {
+            2_000 * 1024 * 1024
+        }
+
+        fn is_premium(&self) -> bool {
+            false
+        }
+
+        fn is_remote_ready(&self) -> bool {
+            true
+        }
+
+        fn list_remote_subtree(
+            &self,
+            _remote_root: &str,
+        ) -> Result<Vec<crate::folder_sync::RemoteItem>, String> {
+            Ok(Vec::new())
+        }
+
+        fn ensure_remote_folder(&self, _drive_path: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn link_dedup_if_available(
+            &self,
+            _drive_path: &str,
+            _local_path: &std::path::Path,
+            _sha256: &str,
+            _size: u64,
+            _mtime_ms: i64,
+        ) -> Result<Option<i64>, String> {
+            Ok(None)
+        }
+
+        fn enqueue_upload(
+            &self,
+            _local_path: &std::path::Path,
+            target_drive_path: &str,
+            _is_live_edit: bool,
+            _keep_both: bool,
+        ) -> Result<(), String> {
+            self.uploaded.lock().push(target_drive_path.to_owned());
+            Ok(())
+        }
+
+        fn rename_remote(
+            &self,
+            _from_drive_path: &str,
+            _to_drive_path: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn move_remote_to_trash(&self, _drive_path: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn download_remote_file(
+            &self,
+            _drive_path: &str,
+            _dest_local_path: &std::path::Path,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ipc_configures_queries_and_drives_selective_local_sync_folders() -> io::Result<()> {
+        use std::time::Instant;
+
+        use crate::folder_sync::{FolderSyncBackend, FolderSyncOptions, LocalFolderSyncManager};
+        use crate::proto::SyncFolderConfig;
+
+        let dir = tempfile::tempdir()?;
+        let projects = dir.path().join("Projects");
+        std::fs::create_dir_all(&projects)?;
+        std::fs::write(projects.join("readme.md"), b"hello")?;
+
+        let ep = unique_endpoint("sync_folders")?;
+        let backend = TestBackend::new(0);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(30),
+        );
+        let folder_backend = Arc::new(MiniFolderBackend {
+            uploaded: parking_lot::Mutex::new(Vec::new()),
+        });
+        let daemon_err = Arc::clone(&daemon);
+        let folder_sync = Arc::new(LocalFolderSyncManager::new(
+            Arc::clone(&folder_backend) as Arc<dyn FolderSyncBackend>,
+            FolderSyncOptions {
+                debounce: Duration::from_millis(40),
+                pc_name: "LAPTOP-01".to_owned(),
+                state_path: Some(dir.path().join("state.json")),
+                config_path: Some(dir.path().join("cfg.json")),
+                watch_fs: false,
+            },
+            Arc::new(|_| true),
+            Arc::new(move |entry| {
+                let _ = daemon_err.record_error(entry);
+            }),
+        ));
+        daemon.attach_folder_sync_manager(folder_sync);
+
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+
+        let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+        client.set_sync_folders(
+            vec![SyncFolderConfig {
+                local_path: projects.display().to_string(),
+                remote_path: String::new(),
+                enabled: true,
+            }],
+            vec!["*.log".to_owned()],
+        )?;
+
+        let (folders, patterns) = client.sync_folders()?;
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].remote_path, "/Computers/LAPTOP-01/Projects");
+        assert_eq!(patterns, vec!["*.log".to_owned()]);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_upload = false;
+        while Instant::now() < deadline {
+            if folder_backend
+                .uploaded
+                .lock()
+                .iter()
+                .any(|p| p == "/Computers/LAPTOP-01/Projects/readme.md")
+            {
+                saw_upload = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_upload,
+            "expected daemon loop to sync readme.md under /Computers/LAPTOP-01/Projects"
+        );
 
         server.stop();
         daemon.shutdown(Duration::from_secs(1));

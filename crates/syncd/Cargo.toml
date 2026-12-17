@@ -26,6 +26,7 @@ arke-remote.workspace = true
 env_logger.workspace = true
 flume.workspace = true
 log.workspace = true
+notify.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

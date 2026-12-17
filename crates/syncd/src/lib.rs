@@ -13,6 +13,8 @@
 
 pub mod client;
 pub mod daemon;
+pub mod folder_sync;
+pub mod ignore;
 pub mod mount;
 pub mod proto;
 pub mod sec;

@@ -304,6 +304,32 @@ impl MetadataStore {
         })
     }
 
+    /// Lists all active descendant files and folders strictly beneath `prefix_path` from the
+    /// offline SQLite `Metadata Cache`, ordered shallowest-first (folders before files at equal depth).
+    pub fn list_subtree(&self, prefix_path: &str) -> StoreResult<Vec<DriveNode>> {
+        let canonical = normalize_path(prefix_path)?;
+        let like_pattern = if canonical == ROOT_PATH {
+            "/%".to_owned()
+        } else {
+            format!("{}/%", escape_like(&canonical))
+        };
+        with_conn(&self.conn, |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT path, parent_path, name, is_folder, size, modified_at, created_at,
+                        sha256, telegram_message_id, telegram_file_id, mime_type, extension, entry_version
+                 FROM nodes
+                 WHERE path LIKE ?1 ESCAPE '\\'
+                 ORDER BY is_folder DESC, length(path) ASC, path ASC",
+            )?;
+            let rows = stmt.query_map([like_pattern], row_to_node)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     /// Computes total stored bytes and item counts for ARC Drive, Inbox, and Trash.
     pub fn storage_stats(&self) -> StoreResult<ArcDriveStorageStats> {
         with_conn(&self.conn, |conn| {

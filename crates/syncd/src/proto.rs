@@ -93,6 +93,22 @@ pub struct ErrorLogEntry {
     pub message: String,
 }
 
+/// Configuration for one user-connected local folder synced two-way with ARC Drive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncFolderConfig {
+    /// Absolute local folder path on this machine (e.g. `D:\Projects`).
+    pub local_path: String,
+    /// Canonical ARC Drive remote root (e.g. `"/Computers/MY-PC/Projects"` or `"/Work/Projects"`).
+    pub remote_path: String,
+    /// Whether two-way synchronization is currently active for this folder.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Push event delivered to clients that issued [`Request::Subscribe`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonEvent {
@@ -148,6 +164,15 @@ pub enum Request {
         /// Specific entry ID to remove, or `None` to clear the entire Error Log.
         id: Option<u64>,
     },
+    /// Query configured selective local sync folders and global exclusion patterns.
+    SyncFolders,
+    /// Replace configured selective local sync folders and global exclusion patterns.
+    SetSyncFolders {
+        /// Local folders connected for two-way sync with ARC Drive.
+        folders: Vec<SyncFolderConfig>,
+        /// User-defined Settings exclusion patterns merged with built-in rules and `.arkeignore`.
+        exclude_patterns: Vec<String>,
+    },
     /// Request a graceful daemon shutdown (flushes pending `Manifest` changes before exiting).
     Shutdown,
 }
@@ -164,6 +189,13 @@ pub enum Reply {
     Status(DaemonStatus),
     /// Response to [`Request::ErrorLogs`] (newest-first).
     ErrorLogs(Vec<ErrorLogEntry>),
+    /// Response to [`Request::SyncFolders`].
+    SyncFolders {
+        /// Configured local sync folders.
+        folders: Vec<SyncFolderConfig>,
+        /// Global Settings exclusion patterns.
+        exclude_patterns: Vec<String>,
+    },
     /// Live notification pushed to a [`Request::Subscribe`] client.
     Event(DaemonEvent),
     /// Acknowledgement for state-mutating requests (`Pause`, `Resume`, `Shutdown`).
@@ -272,6 +304,15 @@ mod tests {
             Request::ErrorLogs,
             Request::ClearErrorLog { id: Some(42) },
             Request::ClearErrorLog { id: None },
+            Request::SyncFolders,
+            Request::SetSyncFolders {
+                folders: vec![SyncFolderConfig {
+                    local_path: r"D:\Projects".to_owned(),
+                    remote_path: "/Computers/WORKSTATION/Projects".to_owned(),
+                    enabled: true,
+                }],
+                exclude_patterns: vec!["node_modules/".to_owned(), "*.log".to_owned()],
+            },
             Request::Shutdown,
         ];
         for req in requests {
@@ -301,6 +342,14 @@ mod tests {
                 path: Some("/Videos/clip.mkv".to_owned()),
                 message: "exceeds 2 GB limit".to_owned(),
             }]),
+            Reply::SyncFolders {
+                folders: vec![SyncFolderConfig {
+                    local_path: r"D:\Projects".to_owned(),
+                    remote_path: "/Computers/WORKSTATION/Projects".to_owned(),
+                    enabled: true,
+                }],
+                exclude_patterns: vec!["*.log".to_owned()],
+            },
             Reply::Event(DaemonEvent::StatusChanged(snapshot)),
             Reply::Event(DaemonEvent::ShuttingDown),
             Reply::Ack,

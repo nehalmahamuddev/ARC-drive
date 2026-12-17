@@ -4,8 +4,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::proto::{
-    self, DaemonEvent, DaemonStatus, ErrorLogEntry, Reply, Request, VERSION, check_version,
-    read_reply, write_request,
+    self, DaemonEvent, DaemonStatus, ErrorLogEntry, Reply, Request, SyncFolderConfig, VERSION,
+    check_version, read_reply, write_request,
 };
 
 #[cfg(windows)]
@@ -221,6 +221,34 @@ impl SyncClient {
     /// Clears a single Error Log entry by `id`, or all entries when `id` is `None`.
     pub fn clear_error_log(&mut self, id: Option<u64>) -> io::Result<()> {
         self.send_ack(Request::ClearErrorLog { id })
+    }
+
+    /// Queries configured selective local sync folders and global Settings exclusion patterns.
+    pub fn sync_folders(&mut self) -> io::Result<(Vec<SyncFolderConfig>, Vec<String>)> {
+        write_request(&mut self.stream, &Request::SyncFolders)?;
+        match read_reply(&mut self.stream)? {
+            Reply::SyncFolders {
+                folders,
+                exclude_patterns,
+            } => Ok((folders, exclude_patterns)),
+            Reply::Error(msg) => Err(io::Error::other(msg)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected reply to SyncFolders: {other:?}"),
+            )),
+        }
+    }
+
+    /// Replaces configured selective local sync folders and global Settings exclusion patterns.
+    pub fn set_sync_folders(
+        &mut self,
+        folders: Vec<SyncFolderConfig>,
+        exclude_patterns: Vec<String>,
+    ) -> io::Result<()> {
+        self.send_ack(Request::SetSyncFolders {
+            folders,
+            exclude_patterns,
+        })
     }
 
     /// Requests a graceful shutdown of `arke-syncd`.

@@ -130,23 +130,35 @@ pub fn validate_writeback_size(size: u64, is_premium: bool) -> Result<(), String
 }
 
 /// Checks whether `path` is unlocked and safe to read for upload enqueueing.
+///
+/// Read-only files (such as `.git/objects/*`) are probed with read-only exclusive sharing on
+/// Windows so they are not falsely treated as permanently locked by another process.
 pub fn is_file_unlocked(path: &Path) -> bool {
-    if !path.is_file() {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
         return false;
     }
+    let readonly = meta.permissions().readonly();
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(path)
-            .is_ok()
+        let mut opts = OpenOptions::new();
+        opts.read(true).share_mode(0);
+        if !readonly {
+            opts.write(true);
+        }
+        opts.open(path).is_ok()
     }
     #[cfg(not(windows))]
     {
-        OpenOptions::new().read(true).write(true).open(path).is_ok()
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if !readonly {
+            opts.write(true);
+        }
+        opts.open(path).is_ok()
     }
 }
 

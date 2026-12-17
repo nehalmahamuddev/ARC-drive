@@ -13,8 +13,11 @@ use arke_remote::tg_ffi::AuthState;
 use parking_lot::Mutex;
 use thiserror::Error;
 
+use crate::folder_sync::LocalFolderSyncManager;
 use crate::mount::{DriveLetter, MountManager};
-use crate::proto::{ConnectionState, DaemonEvent, DaemonStatus, ErrorCategory, ErrorLogEntry};
+use crate::proto::{
+    ConnectionState, DaemonEvent, DaemonStatus, ErrorCategory, ErrorLogEntry, SyncFolderConfig,
+};
 use crate::writeback::WritebackCoordinator;
 
 /// Default interval between background `Upload Queue` / `Manifest` sync ticks.
@@ -376,6 +379,7 @@ pub struct SyncDaemon {
     backend: Arc<dyn SyncBackend>,
     mount: Mutex<Option<Arc<MountManager>>>,
     writeback: Mutex<Option<Arc<WritebackCoordinator>>>,
+    folder_sync: Mutex<Option<Arc<LocalFolderSyncManager>>>,
     paused: AtomicBool,
     shutting_down: AtomicBool,
     inner: Mutex<DaemonInner>,
@@ -413,6 +417,7 @@ impl SyncDaemon {
             backend,
             mount: Mutex::new(None),
             writeback: Mutex::new(None),
+            folder_sync: Mutex::new(None),
             paused: AtomicBool::new(initially_paused),
             shutting_down: AtomicBool::new(false),
             inner: Mutex::new(DaemonInner {
@@ -491,6 +496,39 @@ impl SyncDaemon {
         let _ = self.cmd_tx.send(LoopCmd::Wake);
     }
 
+    /// Attaches a selective local folder [`LocalFolderSyncManager`] driven by the daemon loop.
+    pub fn attach_folder_sync_manager(&self, manager: Arc<LocalFolderSyncManager>) {
+        let cmd_tx = self.cmd_tx.clone();
+        manager.set_wake_callback(Arc::new(move || {
+            let _ = cmd_tx.send(LoopCmd::Wake);
+        }));
+        *self.folder_sync.lock() = Some(manager);
+        self.sync_mounted_drive_to_folder_sync();
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+    }
+
+    /// Replaces the configured selective local sync folders and global Settings exclusion patterns.
+    pub fn set_sync_folders(
+        &self,
+        folders: Vec<SyncFolderConfig>,
+        exclude_patterns: Vec<String>,
+    ) -> Result<(), SyncError> {
+        let manager = self.folder_sync.lock().clone().ok_or_else(|| {
+            SyncError::Backend("selective local folder sync manager not configured".to_owned())
+        })?;
+        manager
+            .set_config(folders, exclude_patterns)
+            .map_err(|err| SyncError::Backend(err.to_string()))?;
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+        Ok(())
+    }
+
+    /// Returns the currently configured selective local sync folders and global exclusion patterns.
+    pub fn sync_folders(&self) -> (Vec<SyncFolderConfig>, Vec<String>) {
+        let manager = self.folder_sync.lock().clone();
+        manager.map_or_else(|| (Vec::new(), Vec::new()), |m| m.config())
+    }
+
     /// Records a structured [`ErrorLogEntry`] into the daemon's bounded Error Log and returns its
     /// assigned monotonic entry ID.
     pub fn record_error(&self, mut entry: ErrorLogEntry) -> u64 {
@@ -550,6 +588,7 @@ impl SyncDaemon {
             });
             return Err(SyncError::Backend(msg));
         }
+        self.sync_mounted_drive_to_folder_sync();
         self.refresh_status(ErrorUpdate::Keep);
         Ok(())
     }
@@ -561,8 +600,22 @@ impl SyncDaemon {
             mgr.unmount()
                 .map_err(|err| SyncError::Backend(err.to_string()))?;
         }
+        self.sync_mounted_drive_to_folder_sync();
         self.refresh_status(ErrorUpdate::Keep);
         Ok(())
+    }
+
+    fn sync_mounted_drive_to_folder_sync(&self) {
+        let mounted = self
+            .mount
+            .lock()
+            .as_ref()
+            .and_then(|mgr| mgr.mounted_drive_letter())
+            .map(DriveLetter::root_path);
+        let folder_sync = self.folder_sync.lock().clone();
+        if let Some(fs_mgr) = folder_sync {
+            fs_mgr.set_mounted_virtual_drive(mounted);
+        }
     }
 
     /// Subscribes to live [`DaemonEvent`] transitions. Disconnected receivers are pruned
@@ -599,12 +652,17 @@ impl SyncDaemon {
         }
 
         loop {
-            let wait = if self
+            let has_pending_writeback = self
                 .writeback
                 .lock()
                 .as_ref()
-                .is_some_and(|wb| wb.pending_count() > 0)
-            {
+                .is_some_and(|wb| wb.pending_count() > 0);
+            let has_pending_folders = self
+                .folder_sync
+                .lock()
+                .as_ref()
+                .is_some_and(|fs_mgr| fs_mgr.has_pending_local());
+            let wait = if has_pending_writeback || has_pending_folders {
                 tick.min(WRITEBACK_POLL_TICK)
             } else {
                 tick
@@ -630,7 +688,15 @@ impl SyncDaemon {
                     if due_for_sweep {
                         self.run_trash_sweep(&mut last_trash_sweep);
                     }
-                    match self.backend.tick_sync(&self.paused) {
+                    let tick_res = self.backend.tick_sync(&self.paused);
+                    let fs_mgr = self.folder_sync.lock().clone();
+                    if let Some(fs_mgr) = fs_mgr {
+                        let report = fs_mgr.sync_once(true);
+                        if report.uploaded > 0 {
+                            let _ = self.backend.tick_sync(&self.paused);
+                        }
+                    }
+                    match tick_res {
                         Ok(_) => self.refresh_status(ErrorUpdate::Clear),
                         Err(err) => {
                             let category = match &err {
@@ -681,6 +747,10 @@ impl SyncDaemon {
         let wb = self.writeback.lock().clone();
         if let Some(wb) = wb {
             let _ = wb.flush_due();
+        }
+        let fs_mgr = self.folder_sync.lock().clone();
+        if let Some(fs_mgr) = fs_mgr {
+            let _ = fs_mgr.sync_once(false);
         }
         if let Some(mgr) = self.mount.lock().clone()
             && let Err(err) = mgr.unmount()

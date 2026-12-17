@@ -1031,12 +1031,32 @@ pub(super) static ROWS: &[Row] = &[
         "settings.arc_drive_letter",
         tabs_sidebar::arc_drive_letter,
     )
-    .words(&["arc drive", "virtual drive", "mount", "drive letter", "winfsp"])
+    .words(&[
+        "arc drive",
+        "virtual drive",
+        "mount",
+        "drive letter",
+        "winfsp",
+    ])
     .holds(plain!(arc_drive_letter, |s| {
         tabs_sidebar::format_drive_letter(s.arc_drive_letter_normalized())
     })),
     Row::new(
         (P::SidebarHome, G::Sidebar, 20),
+        "arc-drive-sync-folders",
+        "settings.arc_drive_sync_folders",
+        tabs_sidebar::arc_drive_sync_folders,
+    )
+    .words(&["arc drive", "sync", "local folder", "computers", "two-way"]),
+    Row::new(
+        (P::SidebarHome, G::Sidebar, 21),
+        "arc-drive-ignore-patterns",
+        "settings.arc_drive_ignore_patterns",
+        tabs_sidebar::arc_drive_ignore_patterns,
+    )
+    .words(&["arc drive", "ignore", "exclude", "arkeignore", "sync"]),
+    Row::new(
+        (P::SidebarHome, G::Sidebar, 30),
         "sidebar-follow",
         "settings.sidebar_follow",
         tabs_sidebar::sidebar_follow,

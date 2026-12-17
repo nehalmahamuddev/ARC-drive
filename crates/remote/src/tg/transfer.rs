@@ -106,6 +106,13 @@ impl TelegramDrive {
         self.with_store(|store| Ok(store.metadata().stat(&canonical)?))
     }
 
+    /// Lists all active descendant files and folders beneath `drive_path` from the offline
+    /// SQLite `Metadata Cache`.
+    pub fn list_subtree(&self, drive_path: &str) -> RemoteResult<Vec<DriveNode>> {
+        let canonical = normalize_drive_path(drive_path)?;
+        self.with_store(|store| Ok(store.metadata().list_subtree(&canonical)?))
+    }
+
     /// Searches the local SQLite FTS5 index offline (ADR-0002).
     pub fn search(&self, query: &SearchQuery) -> RemoteResult<Vec<DriveNode>> {
         self.with_store(|store| Ok(store.metadata().search(query)?))

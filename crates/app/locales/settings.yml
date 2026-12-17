@@ -3366,6 +3366,150 @@ settings.arc_drive_letter_auto:
   fr: Automatique
   ko: 자동
   th: อัตโนมัติ
+settings.arc_drive_sync_folders:
+  en: Synced local folders
+  zh-TW: 同步本機資料夾
+  zh-CN: 同步本地文件夹
+  de: Synchronisierte lokale Ordner
+  es: Carpetas locales sincronizadas
+  pt-BR: Pastas locais sincronizadas
+  ja: 同期するローカル フォルダー
+  ru: Синхронизируемые локальные папки
+  fr: Dossiers locaux synchronisés
+  ko: 동기화된 로컬 폴더
+  th: โฟลเดอร์ในเครื่องที่ซิงค์
+settings.arc_drive_sync_folders_desc:
+  en: "Two-way sync local folders to Computers/<PC-Name>/<Folder> or a custom ARC Drive path"
+  zh-TW: "將本機資料夾雙向同步至 Computers/<PC-Name>/<Folder> 或自訂 ARC Drive 路徑"
+  zh-CN: "将本地文件夹双向同步至 Computers/<PC-Name>/<Folder> 或自定义 ARC Drive 路径"
+  de: "Lokale Ordner bidirektional mit Computers/<PC-Name>/<Folder> oder einem eigenen ARC Drive-Pfad synchronisieren"
+  es: "Sincronización bidireccional de carpetas locales con Computers/<PC-Name>/<Folder> o una ruta personalizada de ARC Drive"
+  pt-BR: "Sincronize pastas locais nos dois sentidos com Computers/<PC-Name>/<Folder> ou um caminho personalizado do ARC Drive"
+  ja: "ローカル フォルダーを Computers/<PC-Name>/<Folder> または任意の ARC Drive パスと双方向同期します"
+  ru: "Двусторонняя синхронизация локальных папок с Computers/<PC-Name>/<Folder> или выбранным путем в ARC Drive"
+  fr: "Synchronisation bidirectionnelle des dossiers locaux avec Computers/<PC-Name>/<Folder> ou un chemin ARC Drive personnalisé"
+  ko: "로컬 폴더를 Computers/<PC-Name>/<Folder> 또는 사용자 지정 ARC Drive 경로와 양방향 동기화합니다"
+  th: "ซิงค์โฟลเดอร์ในเครื่องแบบสองทางกับ Computers/<PC-Name>/<Folder> หรือพาธ ARC Drive ที่กำหนดเอง"
+settings.arc_drive_sync_local_placeholder:
+  en: "Local folder path (e.g. D:\\Projects)"
+  zh-TW: "本機資料夾路徑（例如 D:\\Projects）"
+  zh-CN: "本地文件夹路径（例如 D:\\Projects）"
+  de: "Lokaler Ordnerpfad (z. B. D:\\Projects)"
+  es: "Ruta de carpeta local (p. ej., D:\\Projects)"
+  pt-BR: "Caminho da pasta local (ex.: D:\\Projects)"
+  ja: "ローカル フォルダーのパス (例: D:\\Projects)"
+  ru: "Путь к локальной папке (например, D:\\Projects)"
+  fr: "Chemin du dossier local (ex. D:\\Projects)"
+  ko: "로컬 폴더 경로(예: D:\\Projects)"
+  th: "พาธโฟลเดอร์ในเครื่อง (เช่น D:\\Projects)"
+settings.arc_drive_sync_remote_placeholder:
+  en: "Remote path (blank = Computers/<PC>/<Folder>)"
+  zh-TW: "遠端路徑（留空 = Computers/<PC>/<Folder>）"
+  zh-CN: "远程路径（留空 = Computers/<PC>/<Folder>）"
+  de: "Remote-Pfad (leer = Computers/<PC>/<Folder>)"
+  es: "Ruta remota (vacío = Computers/<PC>/<Folder>)"
+  pt-BR: "Caminho remoto (vazio = Computers/<PC>/<Folder>)"
+  ja: "リモート パス (空欄 = Computers/<PC>/<Folder>)"
+  ru: "Удаленный путь (пусто = Computers/<PC>/<Folder>)"
+  fr: "Chemin distant (vide = Computers/<PC>/<Folder>)"
+  ko: "원격 경로(비워 두면 Computers/<PC>/<Folder>)"
+  th: "พาธระยะไกล (เว้นว่าง = Computers/<PC>/<Folder>)"
+settings.arc_drive_sync_add:
+  en: Add folder
+  zh-TW: 新增資料夾
+  zh-CN: 添加文件夹
+  de: Ordner hinzufügen
+  es: Añadir carpeta
+  pt-BR: Adicionar pasta
+  ja: フォルダーを追加
+  ru: Добавить папку
+  fr: Ajouter un dossier
+  ko: 폴더 추가
+  th: เพิ่มโฟลเดอร์
+settings.arc_drive_sync_remove:
+  en: Remove
+  zh-TW: 移除
+  zh-CN: 移除
+  de: Entfernen
+  es: Quitar
+  pt-BR: Remover
+  ja: 削除
+  ru: Удалить
+  fr: Supprimer
+  ko: 제거
+  th: ลบ
+settings.arc_drive_sync_edit:
+  en: Edit
+  zh-TW: 編輯
+  zh-CN: 编辑
+  de: Bearbeiten
+  es: Editar
+  pt-BR: Editar
+  ja: 編集
+  ru: Изменить
+  fr: Modifier
+  ko: 편집
+  th: แก้ไข
+settings.arc_drive_sync_empty:
+  en: No local folders connected yet
+  zh-TW: 尚未連接本機資料夾
+  zh-CN: 尚未连接本地文件夹
+  de: Noch keine lokalen Ordner verbunden
+  es: Aún no hay carpetas locales conectadas
+  pt-BR: Nenhuma pasta local conectada ainda
+  ja: 接続されたローカル フォルダーはまだありません
+  ru: Локальные папки пока не подключены
+  fr: Aucun dossier local connecté pour le moment
+  ko: 아직 연결된 로컬 폴더가 없습니다
+  th: ยังไม่ได้เชื่อมต่อโฟลเดอร์ในเครื่อง
+settings.arc_drive_ignore_patterns:
+  en: Sync ignore patterns
+  zh-TW: 同步忽略規則
+  zh-CN: 同步忽略规则
+  de: Synchronisierungs-Ausschlussmuster
+  es: Patrones ignorados al sincronizar
+  pt-BR: Padrões ignorados na sincronização
+  ja: 同期の除外パターン
+  ru: Шаблоны исключения синхронизации
+  fr: Motifs ignorés lors de la synchronisation
+  ko: 동기화 제외 패턴
+  th: รูปแบบที่ละเว้นในการซิงค์
+settings.arc_drive_ignore_patterns_desc:
+  en: "Additional glob patterns skipped in synced folders (temp/lock/OS files and .arkeignore are always applied)"
+  zh-TW: "同步資料夾中額外略過的萬用字元模式（暫存/鎖定/系統檔與 .arkeignore 會一律自動套用）"
+  zh-CN: "同步文件夹中额外跳过的通配符模式（临时/锁定/系统文件和 .arkeignore 始终自动应用）"
+  de: "Zusätzliche Glob-Muster, die in synchronisierten Ordnern übersprungen werden (Temp-/Sperr-/Systemdateien und .arkeignore gelten immer)"
+  es: "Patrones glob adicionales omitidos en carpetas sincronizadas (archivos temporales/bloqueo/SO y .arkeignore siempre se aplican)"
+  pt-BR: "Padrões glob adicionais ignorados em pastas sincronizadas (arquivos temporários/bloqueio/SO e .arkeignore são sempre aplicados)"
+  ja: "同期フォルダーで追加除外するグロブ パターン（一時・ロック・OS ファイルと .arkeignore は常に適用されます）"
+  ru: "Дополнительные шаблоны исключения для синхронизируемых папок (временные, служебные файлы и .arkeignore применяются всегда)"
+  fr: "Motifs glob supplémentaires ignorés dans les dossiers synchronisés (fichiers temporaires/verrous/système et .arkeignore toujours appliqués)"
+  ko: "동기화 폴더에서 추가로 건너뛸 글롭 패턴(임시/잠금/OS 파일 및 .arkeignore는 항상 적용됨)"
+  th: "รูปแบบ glob เพิ่มเติมที่ข้ามในโฟลเดอร์ที่ซิงค์ (ไฟล์ชั่วคราว/ล็อก/ระบบและ .arkeignore ถูกใช้งานเสมอ)"
+settings.arc_drive_ignore_placeholder:
+  en: "Pattern (e.g. node_modules/ or *.log)"
+  zh-TW: "規則（例如 node_modules/ 或 *.log）"
+  zh-CN: "规则（例如 node_modules/ 或 *.log）"
+  de: "Muster (z. B. node_modules/ oder *.log)"
+  es: "Patrón (p. ej., node_modules/ o *.log)"
+  pt-BR: "Padrão (ex.: node_modules/ ou *.log)"
+  ja: "パターン (例: node_modules/ または *.log)"
+  ru: "Шаблон (например, node_modules/ или *.log)"
+  fr: "Motif (ex. node_modules/ ou *.log)"
+  ko: "패턴(예: node_modules/ 또는 *.log)"
+  th: "รูปแบบ (เช่น node_modules/ หรือ *.log)"
+settings.arc_drive_ignore_add:
+  en: Add pattern
+  zh-TW: 新增規則
+  zh-CN: 添加规则
+  de: Muster hinzufügen
+  es: Añadir patrón
+  pt-BR: Adicionar padrão
+  ja: パターンを追加
+  ru: Добавить шаблон
+  fr: Ajouter un motif
+  ko: 패턴 추가
+  th: เพิ่มรูปแบบ
 settings.about_tagline:
   en: Personal desktop cloud drive powered by Telegram
   zh-TW: 由 Telegram 驅動的個人桌面雲端硬碟

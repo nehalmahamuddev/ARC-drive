@@ -69,6 +69,24 @@ pub(crate) const ARC_DRIVE_LETTER_OPTIONS: [Option<char>; 26] = [
     Some('Z'),
 ];
 
+/// One local Windows folder connected for continuous two-way sync with ARC Drive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ArcDriveSyncFolder {
+    /// Absolute local folder path on this machine (e.g. `D:\Projects`).
+    pub(crate) local_path: PathBuf,
+    /// Optional custom ARC Drive remote path (e.g. `"/Work/Projects"`). When `None`, defaults to
+    /// `"/Computers/<PC-Name>/<Folder>"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_path: Option<String>,
+    /// Whether two-way synchronization is currently active for this folder.
+    #[serde(default = "default_true")]
+    pub(crate) enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Where a pin ended up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PinPlace {
@@ -1001,6 +1019,11 @@ pub(crate) struct Settings {
     /// Preferred Windows virtual drive letter (`A`–`Z`, excluding `C`), or `None` to auto-select
     /// the first free drive letter (`A:\` or next available).
     pub(crate) arc_drive_letter: Option<char>,
+    /// Selective local folders connected for two-way sync with ARC Drive (`Computers/<PC-Name>/<Folder>`
+    /// by default, or a custom ARC Drive remote path).
+    pub(crate) arc_drive_sync_folders: Vec<ArcDriveSyncFolder>,
+    /// User-defined Settings exclusion patterns merged with built-in ignore rules and `.arkeignore`.
+    pub(crate) arc_drive_ignore_patterns: Vec<String>,
     /// Network locations added to global search by the user. One index each; the last index is used when offline.
     pub(crate) search_network: Vec<PathBuf>,
     /// Also add network drives and recently opened shares to global search automatically.
@@ -1349,6 +1372,8 @@ impl Default for Settings {
             enable_local_drives: true,
             arc_drive_cache_max_gb: DEFAULT_ARC_DRIVE_CACHE_MAX_GB,
             arc_drive_letter: None,
+            arc_drive_sync_folders: Vec::new(),
+            arc_drive_ignore_patterns: Vec::new(),
             net_places: Vec::new(),
             net_places_removed: Vec::new(),
             remote_places: Vec::new(),
@@ -1633,6 +1658,135 @@ impl Settings {
         self.arc_drive_letter
             .map(|ch| ch.to_ascii_uppercase())
             .filter(|ch| ch.is_ascii_uppercase() && *ch != 'C')
+    }
+
+    /// Adds or updates a selective local sync folder after validating its absolute local path,
+    /// ARC Drive remote path (`None`/blank defaults to `/Computers/<PC-Name>/<Folder>`), and
+    /// ensuring no overlap with existing sync folders or the configured virtual drive letter.
+    pub(crate) fn add_arc_drive_sync_folder(
+        &mut self,
+        local_path: PathBuf,
+        custom_remote: Option<String>,
+        pc_name: &str,
+    ) -> bool {
+        let custom_clean = custom_remote
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let Ok(resolved_remote) = arke_syncd::ignore::resolve_remote_folder_path(
+            &local_path,
+            custom_clean.as_deref(),
+            pc_name,
+        ) else {
+            return false;
+        };
+
+        let local_str = local_path.display().to_string();
+        if let Some(letter) = self.arc_drive_letter_normalized() {
+            let vdrive_root = format!("{letter}:\\");
+            if arke_syncd::ignore::local_paths_overlap(&local_str, &vdrive_root) {
+                return false;
+            }
+        }
+
+        // Check overlap against all OTHER configured folders (allowing in-place remote-path edit
+        // for the exact same local_path).
+        for existing in &self.arc_drive_sync_folders {
+            if arke_core::path::same(&existing.local_path, &local_path) {
+                continue;
+            }
+            let existing_local = existing.local_path.display().to_string();
+            if arke_syncd::ignore::local_paths_overlap(&local_str, &existing_local) {
+                return false;
+            }
+            if let Ok(existing_remote) = arke_syncd::ignore::resolve_remote_folder_path(
+                &existing.local_path,
+                existing.remote_path.as_deref(),
+                pc_name,
+            ) && arke_syncd::ignore::remote_paths_overlap(&resolved_remote, &existing_remote)
+            {
+                return false;
+            }
+        }
+
+        let stored_remote = custom_clean.map(|_| resolved_remote);
+        if let Some(existing) = self
+            .arc_drive_sync_folders
+            .iter_mut()
+            .find(|f| arke_core::path::same(&f.local_path, &local_path))
+        {
+            existing.remote_path = stored_remote;
+            existing.enabled = true;
+            return true;
+        }
+        self.arc_drive_sync_folders.push(ArcDriveSyncFolder {
+            local_path,
+            remote_path: stored_remote,
+            enabled: true,
+        });
+        true
+    }
+
+    /// Removes a configured selective local sync folder matching `local_path`.
+    pub(crate) fn remove_arc_drive_sync_folder(&mut self, local_path: &Path) {
+        self.arc_drive_sync_folders
+            .retain(|f| !arke_core::path::same(&f.local_path, local_path));
+    }
+
+    /// Toggles `enabled` on a configured selective local sync folder matching `local_path`.
+    pub(crate) fn toggle_arc_drive_sync_folder(&mut self, local_path: &Path) {
+        if let Some(folder) = self
+            .arc_drive_sync_folders
+            .iter_mut()
+            .find(|f| arke_core::path::same(&f.local_path, local_path))
+        {
+            folder.enabled = !folder.enabled;
+        }
+    }
+
+    /// Adds a user-defined Settings sync ignore pattern (deduplicated, trimmed).
+    pub(crate) fn add_arc_drive_ignore_pattern(&mut self, raw: &str) -> bool {
+        let pat = raw.trim();
+        if pat.is_empty() || pat.starts_with('#') {
+            return false;
+        }
+        if self
+            .arc_drive_ignore_patterns
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(pat))
+        {
+            return false;
+        }
+        self.arc_drive_ignore_patterns.push(pat.to_owned());
+        true
+    }
+
+    /// Removes a user-defined Settings sync ignore pattern.
+    pub(crate) fn remove_arc_drive_ignore_pattern(&mut self, pattern: &str) {
+        self.arc_drive_ignore_patterns.retain(|p| p != pattern);
+    }
+
+    /// Projects persisted Settings sync folders into `arke-syncd` IPC [`arke_syncd::proto::SyncFolderConfig`]
+    /// entries, resolving default `/Computers/<PC-Name>/<Folder>` paths for entries without a custom path.
+    pub(crate) fn arc_drive_sync_folder_configs(
+        &self,
+        pc_name: &str,
+    ) -> Vec<arke_syncd::proto::SyncFolderConfig> {
+        self.arc_drive_sync_folders
+            .iter()
+            .filter_map(|folder| {
+                let remote_path = arke_syncd::ignore::resolve_remote_folder_path(
+                    &folder.local_path,
+                    folder.remote_path.as_deref(),
+                    pc_name,
+                )
+                .ok()?;
+                Some(arke_syncd::proto::SyncFolderConfig {
+                    local_path: folder.local_path.display().to_string(),
+                    remote_path,
+                    enabled: folder.enabled,
+                })
+            })
+            .collect()
     }
 
     /// Tiles currently visible in the sidebar (hides local quick-access folders when
@@ -2614,6 +2768,7 @@ impl Settings {
         out.session_windows.clear();
         out.window = None;
         out.recent.clear();
+        out.arc_drive_sync_folders.clear();
         out.redirection_guard_by_policy = false;
         out.taskbar_pins_id = None;
         out
@@ -2625,6 +2780,8 @@ impl Settings {
         from.session_windows.clone_from(&self.session_windows);
         from.window.clone_from(&self.window);
         from.recent.clone_from(&self.recent);
+        from.arc_drive_sync_folders
+            .clone_from(&self.arc_drive_sync_folders);
         from.redirection_guard_by_policy = self.redirection_guard_by_policy;
         from.taskbar_pins_id.clone_from(&self.taskbar_pins_id);
         from
@@ -4621,11 +4778,8 @@ mod tests {
         assert_eq!(default.arc_drive_letter, None);
         assert_eq!(default.arc_drive_letter_normalized(), None);
 
-        let parsed = parse_settings(
-            br#"{"arc_drive_letter": "g"}"#,
-            Path::new("settings.json"),
-        )
-        .unwrap();
+        let parsed =
+            parse_settings(br#"{"arc_drive_letter": "g"}"#, Path::new("settings.json")).unwrap();
         assert_eq!(parsed.arc_drive_letter_normalized(), Some('G'));
 
         let bytes = serde_json::to_vec(&parsed).unwrap();
@@ -4633,18 +4787,83 @@ mod tests {
         assert_eq!(reloaded.arc_drive_letter_normalized(), Some('G'));
 
         // System drive C: and non-letter values fall back safely to Auto (None).
-        let system_c = parse_settings(
-            br#"{"arc_drive_letter": "C"}"#,
-            Path::new("settings.json"),
-        )
-        .unwrap();
+        let system_c =
+            parse_settings(br#"{"arc_drive_letter": "C"}"#, Path::new("settings.json")).unwrap();
         assert_eq!(system_c.arc_drive_letter_normalized(), None);
 
-        let invalid = parse_settings(
-            br#"{"arc_drive_letter": "9"}"#,
-            Path::new("settings.json"),
-        )
-        .unwrap();
+        let invalid =
+            parse_settings(br#"{"arc_drive_letter": "9"}"#, Path::new("settings.json")).unwrap();
         assert_eq!(invalid.arc_drive_letter_normalized(), None);
+    }
+
+    #[test]
+    fn arc_drive_sync_folders_and_ignore_patterns_validate_and_round_trip() {
+        let mut s = Settings::default();
+        assert!(s.arc_drive_sync_folders.is_empty());
+        assert!(s.arc_drive_ignore_patterns.is_empty());
+
+        // Default mapping -> /Computers/<PC-Name>/<Folder>.
+        assert!(s.add_arc_drive_sync_folder(PathBuf::from(r"D:\Projects"), None, "WORKBOX"));
+        // Custom remote path mapping.
+        assert!(s.add_arc_drive_sync_folder(
+            PathBuf::from(r"D:\Photos"),
+            Some("Media/Photos/".to_owned()),
+            "WORKBOX"
+        ));
+        // Protected or invalid remote paths and overlapping local/remote folders rejected.
+        assert!(!s.add_arc_drive_sync_folder(
+            PathBuf::from(r"D:\Bad"),
+            Some("/.trash".to_owned()),
+            "WORKBOX"
+        ));
+        assert!(!s.add_arc_drive_sync_folder(PathBuf::from("relative"), None, "WORKBOX"));
+        assert!(!s.add_arc_drive_sync_folder(PathBuf::from(r"D:\Projects\Sub"), None, "WORKBOX"));
+        assert!(!s.add_arc_drive_sync_folder(
+            PathBuf::from(r"D:\Other"),
+            Some("/Media/Photos/Sub".to_owned()),
+            "WORKBOX"
+        ));
+        // Updating existing folder's remote path in-place succeeds.
+        assert!(s.add_arc_drive_sync_folder(
+            PathBuf::from(r"D:\Photos"),
+            Some("/Media/Pictures".to_owned()),
+            "WORKBOX"
+        ));
+        // Restore expected test path.
+        assert!(s.add_arc_drive_sync_folder(
+            PathBuf::from(r"D:\Photos"),
+            Some("Media/Photos/".to_owned()),
+            "WORKBOX"
+        ));
+
+        assert!(s.add_arc_drive_ignore_pattern("node_modules/"));
+        assert!(s.add_arc_drive_ignore_pattern("*.log"));
+        assert!(!s.add_arc_drive_ignore_pattern("*.log")); // dedup
+
+        let configs = s.arc_drive_sync_folder_configs("WORKBOX");
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].remote_path, "/Computers/WORKBOX/Projects");
+        assert_eq!(configs[1].remote_path, "/Media/Photos");
+        assert!(configs[0].enabled);
+
+        s.toggle_arc_drive_sync_folder(Path::new(r"D:\Projects"));
+        assert!(!s.arc_drive_sync_folders[0].enabled);
+
+        let bytes = serde_json::to_vec(&s).unwrap();
+        let reloaded = parse_settings(&bytes, Path::new("settings.json")).unwrap();
+        assert_eq!(reloaded.arc_drive_sync_folders, s.arc_drive_sync_folders);
+        assert_eq!(
+            reloaded.arc_drive_ignore_patterns,
+            vec!["node_modules/".to_owned(), "*.log".to_owned()]
+        );
+
+        let mut s2 = reloaded;
+        s2.remove_arc_drive_sync_folder(Path::new(r"D:\Projects"));
+        assert_eq!(s2.arc_drive_sync_folders.len(), 1);
+        s2.remove_arc_drive_ignore_pattern("*.log");
+        assert_eq!(
+            s2.arc_drive_ignore_patterns,
+            vec!["node_modules/".to_owned()]
+        );
     }
 }

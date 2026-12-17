@@ -12,7 +12,7 @@ use std::time::Duration;
 use arke_syncd::client::{
     DEFAULT_CONNECT_TIMEOUT, SubscriptionMessage, SyncClient, default_endpoint,
 };
-use arke_syncd::proto::{DaemonEvent, DaemonStatus};
+use arke_syncd::proto::{DaemonEvent, DaemonStatus, SyncFolderConfig};
 use gpui::{App, AppContext as _, Context, Entity};
 use parking_lot::Mutex;
 
@@ -131,6 +131,17 @@ impl SyncDaemonBridge {
     pub(crate) fn set_drive_letter(&self, letter: Option<char>) {
         self.send_ipc("syncd-ipc-drive-letter", "set_drive_letter", move |c| {
             c.set_drive_letter(letter)
+        });
+    }
+
+    /// Pushes configured selective local sync folders and global ignore patterns to `arke-syncd`.
+    pub(crate) fn set_sync_folders(
+        &self,
+        folders: Vec<SyncFolderConfig>,
+        exclude_patterns: Vec<String>,
+    ) {
+        self.send_ipc("syncd-ipc-sync-folders", "set_sync_folders", move |c| {
+            c.set_sync_folders(folders, exclude_patterns)
         });
     }
 

@@ -6,16 +6,23 @@
 //! sidebar does (#539, #584).
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
-use gpui::{AnyElement, Context};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, Focusable as _, SharedString, Window, div,
+    prelude::*,
+};
 use rust_i18n::t;
 
-use super::rows::{card, choice, switch};
+use super::rows::{card, choice, command_field, row, row_desc, set, sub_row_with, switch};
 use super::{Page, SettingsPanel};
 use crate::assets::Icon;
 use crate::settings::{
-    ARC_DRIVE_CACHE_PRESETS_GB, ARC_DRIVE_LETTER_OPTIONS, LastTabAction, NewTabAction, TabLayout,
+    ARC_DRIVE_CACHE_PRESETS_GB, ARC_DRIVE_LETTER_OPTIONS, LastTabAction, NewTabAction,
+    SettingsStore, TabLayout,
 };
+use crate::text_input::{InputEvent, TextInput};
+use crate::theme;
 
 /// Side or top.
 pub(super) fn tab_layout_options() -> [(TabLayout, Cow<'static, str>); 2] {
@@ -190,6 +197,266 @@ pub(super) fn arc_drive_letter(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> 
             p.ui,
         ),
     )
+}
+
+/// Selective local folders connected for two-way sync to `Computers/<PC-Name>/<Folder>` or a
+/// custom ARC Drive remote path.
+pub(super) fn arc_drive_sync_folders(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    let pc_name = arke_syncd::writeback::default_pc_name();
+    let local_focused = p
+        .panel
+        .sync_local_input
+        .focus_handle(cx)
+        .is_focused(p.window);
+    let remote_focused = p
+        .panel
+        .sync_remote_input
+        .focus_handle(cx)
+        .is_focused(p.window);
+    let add_button = crate::components::Button::new(
+        "arc-drive-sync-add",
+        t!("settings.arc_drive_sync_add").into_owned(),
+    )
+    .in_row()
+    .key_stop()
+    .into_div()
+    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+        this.commit_sync_folder_inputs(window, cx);
+    }));
+
+    let mut rows: Vec<AnyElement> = vec![card(
+        Icon::Folder,
+        t!("settings.arc_drive_sync_folders"),
+        Some(t!("settings.arc_drive_sync_folders_desc")),
+        div()
+            .flex()
+            .items_center()
+            .gap(theme::s_8())
+            .child(command_field((&p.panel.sync_local_input, local_focused)))
+            .child(command_field((&p.panel.sync_remote_input, remote_focused)))
+            .child(add_button)
+            .into_any_element(),
+    )];
+
+    if p.s.arc_drive_sync_folders.is_empty() {
+        rows.push(sub_row_with(
+            t!("settings.arc_drive_sync_empty"),
+            None,
+            div().into_any_element(),
+        ));
+    } else {
+        for (ix, folder) in p.s.arc_drive_sync_folders.iter().enumerate() {
+            let local_for_toggle = folder.local_path.clone();
+            let local_for_remove = folder.local_path.clone();
+            let resolved_remote = arke_syncd::ignore::resolve_remote_folder_path(
+                &folder.local_path,
+                folder.remote_path.as_deref(),
+                &pc_name,
+            )
+            .unwrap_or_else(|_| {
+                arke_syncd::ignore::default_remote_folder_path(&folder.local_path, &pc_name)
+            });
+            let local_for_edit = folder.local_path.display().to_string();
+            let remote_for_edit = folder.remote_path.clone().unwrap_or_default();
+            let edit_btn = crate::components::Button::new(
+                ("arc-drive-sync-edit", ix),
+                t!("settings.arc_drive_sync_edit").into_owned(),
+            )
+            .in_row()
+            .key_stop()
+            .into_div()
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.sync_local_input
+                    .update(cx, |input, cx| input.set_text(local_for_edit.clone(), cx));
+                this.sync_remote_input
+                    .update(cx, |input, cx| input.set_text(remote_for_edit.clone(), cx));
+                let handle = this.sync_remote_input.focus_handle(cx);
+                window.focus(&handle, cx);
+            }));
+            let remove_btn = crate::components::Button::new(
+                ("arc-drive-sync-remove", ix),
+                t!("settings.arc_drive_sync_remove").into_owned(),
+            )
+            .in_row()
+            .key_stop()
+            .into_div()
+            .on_click(move |_: &ClickEvent, _, cx: &mut App| {
+                let target = local_for_remove.clone();
+                set(cx, move |st| st.remove_arc_drive_sync_folder(&target));
+            });
+            let toggle =
+                crate::components::Switch::new(("arc-drive-sync-toggle", ix), folder.enabled)
+                    .key_stop()
+                    .on_toggle(move |_, _, cx| {
+                        let target = local_for_toggle.clone();
+                        set(cx, move |st| st.toggle_arc_drive_sync_folder(&target));
+                    })
+                    .into_any_element();
+            rows.push(row(
+                Icon::Folder,
+                SharedString::from(folder.local_path.display().to_string()),
+                Some(row_desc(Cow::Owned(resolved_remote))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .child(toggle)
+                    .child(edit_btn)
+                    .child(remove_btn)
+                    .into_any_element(),
+            ));
+        }
+    }
+
+    div().flex().flex_col().children(rows).into_any_element()
+}
+
+/// User-defined Settings exclusion patterns merged with built-in ignore rules and `.arkeignore`.
+pub(super) fn arc_drive_ignore_patterns(
+    p: &Page<'_>,
+    cx: &mut Context<SettingsPanel>,
+) -> AnyElement {
+    let focused = p
+        .panel
+        .sync_ignore_input
+        .focus_handle(cx)
+        .is_focused(p.window);
+    let add_button = crate::components::Button::new(
+        "arc-drive-ignore-add",
+        t!("settings.arc_drive_ignore_add").into_owned(),
+    )
+    .in_row()
+    .key_stop()
+    .into_div()
+    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+        this.commit_sync_ignore_input(window, cx);
+    }));
+
+    let mut rows: Vec<AnyElement> = vec![card(
+        Icon::Subfolders,
+        t!("settings.arc_drive_ignore_patterns"),
+        Some(t!("settings.arc_drive_ignore_patterns_desc")),
+        div()
+            .flex()
+            .items_center()
+            .gap(theme::s_8())
+            .child(command_field((&p.panel.sync_ignore_input, focused)))
+            .child(add_button)
+            .into_any_element(),
+    )];
+
+    for (ix, pattern) in p.s.arc_drive_ignore_patterns.iter().enumerate() {
+        let target = pattern.clone();
+        let remove_btn = crate::components::Button::new(
+            ("arc-drive-ignore-remove", ix),
+            t!("settings.arc_drive_sync_remove").into_owned(),
+        )
+        .in_row()
+        .key_stop()
+        .into_div()
+        .on_click(move |_: &ClickEvent, _, cx: &mut App| {
+            let pat = target.clone();
+            set(cx, move |st| st.remove_arc_drive_ignore_pattern(&pat));
+        });
+        rows.push(sub_row_with(
+            Cow::Owned(pattern.clone()),
+            None,
+            remove_btn.into_any_element(),
+        ));
+    }
+
+    div().flex().flex_col().children(rows).into_any_element()
+}
+
+impl SettingsPanel {
+    pub(super) fn on_sync_folder_input(
+        &mut self,
+        _: &Entity<TextInput>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Changed => {}
+            InputEvent::Confirm => self.commit_sync_folder_inputs(window, cx),
+            InputEvent::Cancel => window.focus(&self.focus, cx),
+        }
+    }
+
+    pub(super) fn commit_sync_folder_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let local_raw = self.sync_local_input.read(cx).committed_text();
+        let local_trimmed = local_raw.trim().trim_matches('"').trim().to_owned();
+        if local_trimmed.is_empty() {
+            return;
+        }
+        let remote_raw = self.sync_remote_input.read(cx).committed_text();
+        let remote_opt = {
+            let r = remote_raw.trim();
+            (!r.is_empty()).then(|| r.to_owned())
+        };
+        let pc_name = arke_syncd::writeback::default_pc_name();
+        let local_path = PathBuf::from(local_trimmed);
+        let mut added = false;
+        SettingsStore::global(cx).update(cx, |store, cx| {
+            store.update(
+                |st| {
+                    added = st.add_arc_drive_sync_folder(
+                        local_path.clone(),
+                        remote_opt.clone(),
+                        &pc_name,
+                    );
+                },
+                cx,
+            );
+        });
+        if added {
+            self.sync_local_input
+                .update(cx, |input, cx| input.set_text("", cx));
+            self.sync_remote_input
+                .update(cx, |input, cx| input.set_text("", cx));
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    pub(super) fn on_sync_ignore_input(
+        &mut self,
+        _: &Entity<TextInput>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Changed => {}
+            InputEvent::Confirm => self.commit_sync_ignore_input(window, cx),
+            InputEvent::Cancel => window.focus(&self.focus, cx),
+        }
+    }
+
+    pub(super) fn commit_sync_ignore_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.sync_ignore_input.read(cx).committed_text();
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut added = false;
+        SettingsStore::global(cx).update(cx, |store, cx| {
+            store.update(
+                |st| {
+                    added = st.add_arc_drive_ignore_pattern(&trimmed);
+                },
+                cx,
+            );
+        });
+        if added {
+            self.sync_ignore_input
+                .update(cx, |input, cx| input.set_text("", cx));
+            window.focus(&self.focus, cx);
+        }
+    }
 }
 
 /// The Recycle Bin at the end of the favorites; its page's pin button and the sidebar's menus

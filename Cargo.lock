@@ -513,6 +513,7 @@ dependencies = [
  "env_logger",
  "flume",
  "log",
+ "notify",
  "parking_lot",
  "serde",
  "serde_json",
