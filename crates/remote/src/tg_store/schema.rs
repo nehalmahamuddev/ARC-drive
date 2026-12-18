@@ -154,7 +154,7 @@ pub(crate) fn with_tx<T>(
 ) -> StoreResult<T> {
     let mut guard = conn.lock();
     let result = {
-        let tx = guard.transaction()?;
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let out = f(&tx)?;
         tx.commit()?;
         out
@@ -165,7 +165,7 @@ pub(crate) fn with_tx<T>(
 
 fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> StoreResult<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "busy_timeout", 5_000i64)?;
+    conn.pragma_update(None, "busy_timeout", 15_000i64)?;
     if enable_wal {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;

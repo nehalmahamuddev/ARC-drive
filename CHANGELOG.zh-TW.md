@@ -2,6 +2,14 @@
 
 由 `cargo xtask version` 從 `.changeset/` 的檔案產生；英文版是 [CHANGELOG.md](CHANGELOG.md)。
 
+## 0.14.2 (2026-12-18)
+
+### 修正
+
+- **WinFsp 系統登錄解析**：在 `crates/syncd/Cargo.toml` 中為 `winfsp` 啟用 `system` 功能，讓 `WinFspMounter::mount` (`winfsp_init()`) 能從 `HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir` 自動載入系統安裝目錄中的 `winfsp-x64.dll` / `winfsp-a64.dll`
+- **多處理程序 SQLite 鎖競爭**：將 `DriveStore` 寫入交易 (`crates/remote/src/tg_store/schema.rs`) 改為 `BEGIN IMMEDIATE` 並將 `busy_timeout` 提高至 15 秒，消除 `arc-drive.exe` 與 `arke-syncd.exe` 並行時的 `database is locked` 錯誤
+- **安裝升級防護**：在 `installer/arke.iss` 的 `StopSyncDaemonCleanly` 中先檢查 `Local\arke-syncd-instance` 互斥鎖，避免舊版失效常駐程式跳出找不到 DLL 提示視窗
+
 ## 0.14.1 (2026-12-18)
 
 ### 修正

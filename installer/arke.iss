@@ -319,6 +319,8 @@ var
   Code: Integer;
 begin
   Result := True;
+  if (not PrepareUninstall) and (not CheckForMutexes('Local\arke-syncd-instance')) then
+    Exit;
   SyncdPath := ExpandConstant('{app}\arke-syncd.exe');
   if FileExists(SyncdPath) then
   begin
