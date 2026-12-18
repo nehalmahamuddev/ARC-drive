@@ -39,9 +39,12 @@ impl TelegramDrive {
         if let Some(existing) = self.drive_channel() {
             return Ok(existing);
         }
-        let channel = self
-            .client
-            .find_or_create_drive_channel(self.config.chat_list_limit)?;
+        let channel = if let Some(proxy) = self.remote_proxy() {
+            proxy.ensure_drive_channel()?
+        } else {
+            self.local_client()?
+                .find_or_create_drive_channel(self.config.chat_list_limit)?
+        };
         self.runtime.lock().drive_channel = Some(channel.clone());
         Ok(channel)
     }
@@ -60,9 +63,16 @@ impl TelegramDrive {
     /// Deterministic timestamp variant of [`Self::sync`] for testing.
     pub fn sync_at(&self, now_ms: i64) -> RemoteResult<SyncReport> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            let report = proxy.sync_at(now_ms)?;
+            self.runtime.lock().drive_channel = Some(report.channel.clone());
+            return Ok(report);
+        }
         let channel = self.ensure_drive_channel()?;
 
-        let pinned = self.client.get_chat_pinned_message(channel.chat_id)?;
+        let pinned = self
+            .local_client()?
+            .get_chat_pinned_message(channel.chat_id)?;
         if let Some(pinned_msg) = pinned
             && let Some(remote_manifest) = self.decode_manifest_message(&pinned_msg)
         {
@@ -87,6 +97,9 @@ impl TelegramDrive {
     /// Deterministic timestamp variant of [`Self::sync_inbox`] for testing.
     pub fn sync_inbox_at(&self, now_ms: i64) -> RemoteResult<usize> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.sync_inbox_at(now_ms);
+        }
         let channel = self.ensure_drive_channel()?;
         let history = self.fetch_full_channel_history(channel.chat_id)?;
 
@@ -161,6 +174,9 @@ impl TelegramDrive {
         drive_path: &str,
         now_ms: i64,
     ) -> RemoteResult<bool> {
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.reconcile_missing_message_at(drive_path, now_ms);
+        }
         let canonical = normalize_non_root_path(drive_path)?;
         let removed = self.with_store(|store| {
             let Some(node) = store.metadata().stat(&canonical)? else {
@@ -205,6 +221,9 @@ impl TelegramDrive {
         &self,
         now_ms: i64,
     ) -> RemoteResult<Option<ManifestFlushResult>> {
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.maybe_flush_manifest_at(now_ms);
+        }
         if !self.is_online() || self.has_foreground_uploads() {
             return Ok(None);
         }
@@ -243,6 +262,9 @@ impl TelegramDrive {
     /// Deterministic timestamp variant of [`Self::flush_manifest_now`] for testing.
     pub fn flush_manifest_now_at(&self, now_ms: i64) -> RemoteResult<ManifestFlushResult> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.flush_manifest_now_at(now_ms);
+        }
         let _manifest_guard = self.manifest_lock.lock();
         match self.flush_manifest_locked(now_ms, true) {
             Ok(result) => Ok(result),
@@ -289,8 +311,8 @@ impl TelegramDrive {
         let mut merged_with_remote = false;
         let mut conflicts = Vec::new();
 
-        if let Some(pinned_msg) = self
-            .client
+        let client = self.local_client().map_err(ManifestCommitError::Other)?;
+        if let Some(pinned_msg) = client
             .get_chat_pinned_message(channel.chat_id)
             .map_err(|err| ManifestCommitError::from_td(err, allow_blocking_retry))?
             && let Some(remote_manifest) = self.decode_manifest_message(&pinned_msg)
@@ -459,10 +481,9 @@ impl TelegramDrive {
         let mut seen = HashSet::new();
         let mut all = Vec::new();
 
+        let client = self.local_client()?;
         loop {
-            let page = self
-                .client
-                .get_chat_history(chat_id, from_message_id, 0, page_size)?;
+            let page = client.get_chat_history(chat_id, from_message_id, 0, page_size)?;
             if page.is_empty() {
                 break;
             }
@@ -497,7 +518,8 @@ impl TelegramDrive {
                     path.clone()
                 } else {
                     let downloaded = self
-                        .client
+                        .local_client()
+                        .ok()?
                         .download_file(DownloadOptions::full_sync(doc.file.id))
                         .ok()?;
                     downloaded.local.path?
@@ -529,12 +551,13 @@ impl TelegramDrive {
         manifest: &Manifest,
         allow_blocking_retry: bool,
     ) -> Result<i64, ManifestCommitError> {
+        let client = self.local_client().map_err(ManifestCommitError::Other)?;
         let json = manifest
             .to_json()
             .map_err(|e| ManifestCommitError::Other(e.into()))?;
         let sent = if json.chars().count() <= MAX_TEXT_MANIFEST_CHARS {
             self.run_manifest_rpc(allow_blocking_retry, || {
-                self.client.send_text_message(chat_id, &json, true)
+                client.send_text_message(chat_id, &json, true)
             })?
         } else {
             let staging = self.next_staging_path("manifest.json");
@@ -550,14 +573,13 @@ impl TelegramDrive {
                 json.len() as u64,
                 format!("{MANIFEST_DOCUMENT_MARKER} rev={}", manifest.revision),
             );
-            let res =
-                self.run_manifest_rpc(allow_blocking_retry, || self.client.send_document(&req));
+            let res = self.run_manifest_rpc(allow_blocking_retry, || client.send_document(&req));
             let _ = std::fs::remove_file(&staging);
             res?
         };
 
         self.run_manifest_rpc(allow_blocking_retry, || {
-            self.client.pin_chat_message(chat_id, sent.id, true)
+            client.pin_chat_message(chat_id, sent.id, true)
         })?;
         Ok(sent.id)
     }

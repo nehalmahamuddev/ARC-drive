@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arke_core::{Entry, EntryKind};
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{RemoteError, RemoteResult};
 use crate::tg_ffi::{
@@ -69,7 +70,7 @@ pub struct DrivePathSyncStatus {
 }
 
 /// Outcome of an automated or manual 30-day `Trash` retention sweep.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashPurgeReport {
     /// Number of expired `Trash` entries removed from `Metadata Cache` and `Manifest`.
     pub purged_entries: usize,
@@ -174,7 +175,7 @@ impl TelegramDriveConfig {
 }
 
 /// Result returned by [`TelegramDrive::logout`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogoutSummary {
     /// Number of pending uploads that existed in the durable Upload Queue when logout ran.
     pub pending_uploads_discarded: u64,
@@ -185,7 +186,7 @@ pub struct LogoutSummary {
 }
 
 /// Summary returned by [`TelegramDrive::sync`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncReport {
     /// Active private `ARC Drive` channel.
     pub channel: DriveChannel,
@@ -204,7 +205,7 @@ pub struct SyncReport {
 }
 
 /// Summary returned when committing and pinning a Manifest revision to Telegram.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestFlushResult {
     /// Revision number written to Telegram.
     pub revision: u64,
@@ -215,7 +216,7 @@ pub struct ManifestFlushResult {
 }
 
 /// Details of a single completed file upload or deduplicated reference creation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadOutcome {
     /// Final canonical Drive path after applying [`crate::tg_store::CollisionPolicy`].
     pub path: String,
@@ -234,7 +235,7 @@ pub struct UploadOutcome {
 }
 
 /// Outcome of processing a single job from the durable Upload Queue.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueueStepOutcome {
     /// No eligible jobs are ready right now.
     Empty,
@@ -277,6 +278,125 @@ pub enum QueueStepOutcome {
     },
 }
 
+/// Runtime identity and authorization snapshot synchronized from a remote [`TelegramDrive`] host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDriveState {
+    /// Current TDLib authorization state.
+    pub auth_state: AuthState,
+    /// Authenticated Telegram user profile, when signed in.
+    pub user_profile: Option<UserProfile>,
+    /// Discovered or created private `ARC Drive` channel, when loaded.
+    pub drive_channel: Option<DriveChannel>,
+    /// Whether the host daemon considers Telegram connectivity online.
+    pub is_online: bool,
+    /// Whether the signed-in account has Telegram Premium (4 GiB vs 2 GiB file limit).
+    pub is_premium: bool,
+    /// Single-file upload limit in bytes (`STANDARD_MAX_FILE_SIZE` or `PREMIUM_MAX_FILE_SIZE`).
+    pub max_file_size: u64,
+}
+
+impl Default for RemoteDriveState {
+    fn default() -> Self {
+        Self {
+            auth_state: AuthState::WaitTdlibParameters,
+            user_profile: None,
+            drive_channel: None,
+            is_online: true,
+            is_premium: false,
+            max_file_size: crate::tg_ffi::STANDARD_MAX_FILE_SIZE,
+        }
+    }
+}
+
+/// Remote backend delegate for [`TelegramDrive`] when TDLib (`td.binlog`) is owned exclusively by
+/// an out-of-process daemon (`arke-syncd`) while both processes share SQLite WAL `DriveStore`.
+pub trait TelegramDriveRemote: Send + Sync {
+    /// Fetches the latest runtime auth/profile/channel snapshot from the host daemon.
+    fn remote_state(&self) -> RemoteResult<RemoteDriveState>;
+    /// Initializes TDLib parameters on the host daemon and returns the updated state.
+    fn init_tdlib(&self) -> RemoteResult<RemoteDriveState>;
+    /// Refreshes authorization state on the host daemon.
+    fn refresh_auth_state(&self) -> RemoteResult<RemoteDriveState>;
+    /// Submits the phone number for OTP login.
+    fn submit_phone_number(&self, phone_number: &str) -> RemoteResult<RemoteDriveState>;
+    /// Submits the SMS/Telegram OTP verification code.
+    fn submit_auth_code(&self, code: &str) -> RemoteResult<RemoteDriveState>;
+    /// Submits the 2FA cloud password.
+    fn submit_2fa_password(&self, password: &str) -> RemoteResult<RemoteDriveState>;
+    /// Initiates QR code login and returns the `tg://login?token=...` URI.
+    fn request_qr_login(&self) -> RemoteResult<String>;
+    /// Polls incoming TDLib updates for QR confirmation and returns the updated state.
+    fn poll_auth_state(&self, timeout_secs: f64) -> RemoteResult<RemoteDriveState>;
+    /// Fetches the signed-in user's profile (`getMe`).
+    fn refresh_profile(&self) -> RemoteResult<UserProfile>;
+    /// Logs out of TDLib and wipes the per-account directory on the host daemon.
+    fn logout(&self, force: bool) -> RemoteResult<LogoutSummary>;
+    /// Notifies the host daemon about an explicit online/offline toggle.
+    fn set_online(&self, online: bool) -> RemoteResult<()>;
+    /// Ensures the private `ARC Drive` Telegram channel exists or is discovered.
+    fn ensure_drive_channel(&self) -> RemoteResult<DriveChannel>;
+    /// Synchronizes local metadata against the pinned Manifest (or channel history recovery).
+    fn sync_at(&self, now_ms: i64) -> RemoteResult<SyncReport>;
+    /// Scans Drive Channel history for unmanaged documents into virtual `/Inbox`.
+    fn sync_inbox_at(&self, now_ms: i64) -> RemoteResult<usize>;
+    /// Reconciles a missing Telegram message by removing its broken reference.
+    fn reconcile_missing_message_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<bool>;
+    /// Flushes dirty Manifest edits if throttle thresholds are met.
+    fn maybe_flush_manifest_at(&self, now_ms: i64) -> RemoteResult<Option<ManifestFlushResult>>;
+    /// Immediately flushes dirty Manifest edits to Telegram.
+    fn flush_manifest_now_at(&self, now_ms: i64) -> RemoteResult<ManifestFlushResult>;
+    /// Downloads/fetches the thumbnail bytes for `drive_path`.
+    fn thumbnail(&self, drive_path: &str) -> RemoteResult<Option<Vec<u8>>>;
+    /// Ensures `drive_path` is downloaded into Content Cache and returns its path.
+    fn fetch_to_cache(&self, drive_path: &str, max: u64) -> RemoteResult<PathBuf>;
+    /// Creates a folder in metadata and flushes the Manifest.
+    fn mkdir_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<()>;
+    /// Renames or moves a file/folder subtree and flushes the Manifest.
+    fn rename_at(&self, from_path: &str, to_path: &str, now_ms: i64) -> RemoteResult<()>;
+    /// Soft-deletes an active entry into virtual Trash and flushes the Manifest.
+    fn move_to_trash_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<Vec<TrashEntry>>;
+    /// Restores a Trash entry and flushes the Manifest.
+    fn restore_from_trash_at(
+        &self,
+        trash_id: &str,
+        target_path_override: Option<&str>,
+        now_ms: i64,
+    ) -> RemoteResult<DriveNode>;
+    /// Permanently deletes one Trash entry (ref-counted Telegram deletion).
+    fn permanently_delete_trash_entry_at(
+        &self,
+        trash_id: &str,
+        now_ms: i64,
+    ) -> RemoteResult<Vec<i64>>;
+    /// Empties virtual Trash (ref-counted Telegram deletion).
+    fn empty_trash_at(&self, now_ms: i64) -> RemoteResult<Vec<i64>>;
+    /// Purges expired Trash entries older than `retention_ms`.
+    fn purge_expired_trash_at(
+        &self,
+        now_ms: i64,
+        retention_ms: i64,
+    ) -> RemoteResult<TrashPurgeReport>;
+    /// Permanently deletes an active path bypassing Trash.
+    fn permanent_delete_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<Vec<i64>>;
+    /// Updates the Content Cache budget on the host daemon.
+    fn set_content_cache_budget(&self, max_bytes: u64) -> RemoteResult<()>;
+    /// Marks whether the UI currently owns an active foreground upload batch.
+    fn set_foreground_upload(&self, active: bool) -> RemoteResult<()>;
+    /// Processes a single queued upload job immediately with live byte progress streaming.
+    fn process_upload_job(
+        &self,
+        job_id: i64,
+        observer: Option<&dyn crate::tg_ffi::UploadProgressObserver>,
+    ) -> RemoteResult<QueueStepOutcome>;
+    /// Processes the next ready upload job from the queue.
+    fn process_upload_queue_once_at(&self, now_ms: i64) -> RemoteResult<QueueStepOutcome>;
+}
+
+enum DriveTransport {
+    Local(Arc<TdClient>),
+    RemoteProxy(Arc<dyn TelegramDriveRemote>),
+}
+
 struct DriveRuntimeState {
     user_profile: Option<UserProfile>,
     drive_channel: Option<DriveChannel>,
@@ -285,6 +405,7 @@ struct DriveRuntimeState {
     /// Epoch-ms deadline until which throttled Manifest flushes back off after a Telegram
     /// `FLOOD_WAIT` on `sendMessage` or `pinChatMessage`.
     manifest_cooldown_until_ms: i64,
+    remote_state_cache: Option<RemoteDriveState>,
 }
 
 /// RAII guard marking an active foreground upload batch on a [`TelegramDrive`].
@@ -298,13 +419,18 @@ pub struct ForegroundUploadGuard<'a> {
 
 impl Drop for ForegroundUploadGuard<'_> {
     fn drop(&mut self) {
-        self.drive.foreground_uploads.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.drive.foreground_uploads.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1
+            && let Some(proxy) = self.drive.remote_proxy()
+        {
+            let _ = proxy.set_foreground_upload(false);
+        }
     }
 }
 
 /// ARC Drive v1 orchestrator bridging [`TdClient`] and per-account [`DriveStore`].
 pub struct TelegramDrive {
-    client: Arc<TdClient>,
+    transport: DriveTransport,
     config: TelegramDriveConfig,
     store: RwLock<Option<DriveStore>>,
     online: AtomicBool,
@@ -312,16 +438,24 @@ pub struct TelegramDrive {
     pub(crate) channel_lock: Mutex<()>,
     pub(crate) manifest_lock: Mutex<()>,
     foreground_uploads: AtomicUsize,
+    remote_foreground_upload: AtomicBool,
     runtime: Mutex<DriveRuntimeState>,
 }
 
 impl std::fmt::Debug for TelegramDrive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let rt = self.runtime.lock();
+        let auth = match &self.transport {
+            DriveTransport::Local(client) => client.auth_state(),
+            DriveTransport::RemoteProxy(_) => rt
+                .remote_state_cache
+                .as_ref()
+                .map_or(AuthState::Closed, |s| s.auth_state.clone()),
+        };
         f.debug_struct("TelegramDrive")
             .field("account_dir", &self.config.account_dir)
             .field("online", &self.online.load(Ordering::Relaxed))
-            .field("auth_state", &self.client.auth_state())
+            .field("auth_state", &auth)
             .field("has_profile", &rt.user_profile.is_some())
             .field("has_channel", &rt.drive_channel.is_some())
             .finish_non_exhaustive()
@@ -338,7 +472,7 @@ impl TelegramDrive {
         let _ = store.upload_queue().recover_interrupted(now_epoch_ms())?;
         let online = AtomicBool::new(config.online);
         Ok(Self {
-            client,
+            transport: DriveTransport::Local(client),
             config,
             store: RwLock::new(Some(store)),
             online,
@@ -346,12 +480,46 @@ impl TelegramDrive {
             channel_lock: Mutex::new(()),
             manifest_lock: Mutex::new(()),
             foreground_uploads: AtomicUsize::new(0),
+            remote_foreground_upload: AtomicBool::new(false),
             runtime: Mutex::new(DriveRuntimeState {
                 user_profile: None,
                 drive_channel: None,
                 last_synced_manifest: None,
                 staging_seq: 0,
                 manifest_cooldown_until_ms: 0,
+                remote_state_cache: None,
+            }),
+        })
+    }
+
+    /// Creates a [`TelegramDrive`] backed by a remote host delegate (such as `arke-syncd`) while
+    /// sharing only the multi-process SQLite WAL [`DriveStore`].
+    pub fn with_remote_proxy(
+        proxy: Arc<dyn TelegramDriveRemote>,
+        config: TelegramDriveConfig,
+    ) -> RemoteResult<Self> {
+        let store = DriveStore::open(&config.account_dir, config.store)?;
+        let online = AtomicBool::new(config.online);
+        let initial_state = proxy.remote_state().ok();
+        let user_profile = initial_state.as_ref().and_then(|s| s.user_profile.clone());
+        let drive_channel = initial_state.as_ref().and_then(|s| s.drive_channel.clone());
+        Ok(Self {
+            transport: DriveTransport::RemoteProxy(proxy),
+            config,
+            store: RwLock::new(Some(store)),
+            online,
+            init_lock: Mutex::new(()),
+            channel_lock: Mutex::new(()),
+            manifest_lock: Mutex::new(()),
+            foreground_uploads: AtomicUsize::new(0),
+            remote_foreground_upload: AtomicBool::new(false),
+            runtime: Mutex::new(DriveRuntimeState {
+                user_profile,
+                drive_channel,
+                last_synced_manifest: None,
+                staging_seq: 0,
+                manifest_cooldown_until_ms: 0,
+                remote_state_cache: initial_state,
             }),
         })
     }
@@ -383,9 +551,46 @@ impl TelegramDrive {
         Self::with_client(client, config)
     }
 
-    /// Returns the underlying [`TdClient`].
-    pub const fn client(&self) -> &Arc<TdClient> {
-        &self.client
+    /// Returns the underlying local [`TdClient`], or `None` when running as an IPC proxy.
+    pub fn client(&self) -> Option<&Arc<TdClient>> {
+        match &self.transport {
+            DriveTransport::Local(client) => Some(client),
+            DriveTransport::RemoteProxy(_) => None,
+        }
+    }
+
+    pub(crate) fn local_client(&self) -> RemoteResult<&Arc<TdClient>> {
+        self.client()
+            .ok_or_else(|| RemoteError::Server("remote proxy mode has no local TdClient".into()))
+    }
+
+    pub(crate) fn remote_proxy(&self) -> Option<&Arc<dyn TelegramDriveRemote>> {
+        match &self.transport {
+            DriveTransport::Local(_) => None,
+            DriveTransport::RemoteProxy(proxy) => Some(proxy),
+        }
+    }
+
+    /// Returns `true` when TDLib operations are proxied to an external daemon such as `arke-syncd`.
+    pub fn is_remote_proxy(&self) -> bool {
+        self.remote_proxy().is_some()
+    }
+
+    fn apply_remote_state(&self, state: RemoteDriveState) -> AuthState {
+        let auth = state.auth_state.clone();
+        let mut rt = self.runtime.lock();
+        if state.user_profile.is_some() {
+            rt.user_profile.clone_from(&state.user_profile);
+        } else if !matches!(auth, AuthState::Ready) {
+            rt.user_profile = None;
+        }
+        if state.drive_channel.is_some() {
+            rt.drive_channel.clone_from(&state.drive_channel);
+        } else if !matches!(auth, AuthState::Ready) {
+            rt.drive_channel = None;
+        }
+        rt.remote_state_cache = Some(state);
+        auth
     }
 
     /// Returns the active [`TelegramDriveConfig`].
@@ -406,40 +611,92 @@ impl TelegramDrive {
     /// Updates the online/offline connectivity flag.
     pub fn set_online(&self, online: bool) {
         self.online.store(online, Ordering::Relaxed);
+        if let Some(proxy) = self.remote_proxy() {
+            let _ = proxy.set_online(online);
+        }
+    }
+
+    /// Updates the remote-client foreground upload indicator (called by `arke-syncd` when `arc-drive.exe`
+    /// begins or finishes a foreground batch).
+    pub fn set_remote_foreground_upload(&self, active: bool) {
+        self.remote_foreground_upload
+            .store(active, Ordering::Release);
     }
 
     /// Marks the start of a foreground upload batch and returns an RAII guard that clears the
     /// active count on drop.
     pub fn begin_foreground_upload(&self) -> ForegroundUploadGuard<'_> {
-        self.foreground_uploads.fetch_add(1, Ordering::AcqRel);
+        let prev = self.foreground_uploads.fetch_add(1, Ordering::AcqRel);
+        if prev == 0
+            && let Some(proxy) = self.remote_proxy()
+        {
+            let _ = proxy.set_foreground_upload(true);
+        }
         ForegroundUploadGuard { drive: self }
     }
 
     /// Returns `true` while one or more foreground upload batches are actively running.
     pub fn has_foreground_uploads(&self) -> bool {
         self.foreground_uploads.load(Ordering::Acquire) > 0
+            || self.remote_foreground_upload.load(Ordering::Acquire)
     }
 
     /// Returns the cached authenticated [`UserProfile`], if loaded via `getMe`.
     pub fn user_profile(&self) -> Option<UserProfile> {
-        self.runtime.lock().user_profile.clone()
+        let cached = self.runtime.lock().user_profile.clone();
+        if cached.is_some() {
+            return cached;
+        }
+        if let Some(proxy) = self.remote_proxy()
+            && let Ok(state) = proxy.remote_state()
+        {
+            let _ = self.apply_remote_state(state);
+            return self.runtime.lock().user_profile.clone();
+        }
+        None
     }
 
     /// Returns the cached [`DriveChannel`], if discovered or created.
     pub fn drive_channel(&self) -> Option<DriveChannel> {
-        self.runtime.lock().drive_channel.clone()
+        let cached = self.runtime.lock().drive_channel.clone();
+        if cached.is_some() {
+            return cached;
+        }
+        if let Some(proxy) = self.remote_proxy()
+            && let Ok(state) = proxy.remote_state()
+        {
+            let _ = self.apply_remote_state(state);
+            return self.runtime.lock().drive_channel.clone();
+        }
+        None
     }
 
     /// Returns Telegram's native single-file upload size limit for this account
     /// (2000 MiB standard, 4000 MiB Telegram Premium per ADR-0003).
     pub fn max_file_size(&self) -> u64 {
-        self.client.max_file_size()
+        match &self.transport {
+            DriveTransport::Local(client) => client.max_file_size(),
+            DriveTransport::RemoteProxy(_) => self
+                .runtime
+                .lock()
+                .remote_state_cache
+                .as_ref()
+                .map_or(crate::tg_ffi::STANDARD_MAX_FILE_SIZE, |s| s.max_file_size),
+        }
     }
 
     /// Returns whether the authenticated user has Telegram Premium (`false` until `getMe` reports
     /// `is_premium == true`).
     pub fn is_premium(&self) -> bool {
-        self.client.is_premium()
+        match &self.transport {
+            DriveTransport::Local(client) => client.is_premium(),
+            DriveTransport::RemoteProxy(_) => self
+                .runtime
+                .lock()
+                .remote_state_cache
+                .as_ref()
+                .is_some_and(|s| s.is_premium),
+        }
     }
 
     // ─── Auth & Account lifecycle ─────────────────────────────────────────────────────────────
@@ -452,7 +709,11 @@ impl TelegramDrive {
     /// [`AuthState`] instead of failing.
     pub fn init_tdlib(&self) -> RemoteResult<AuthState> {
         self.require_online()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return Ok(self.apply_remote_state(proxy.init_tdlib()?));
+        }
         let _guard = self.init_lock.lock();
+        let client = self.local_client()?;
         if self.auth_state() != AuthState::WaitTdlibParameters {
             return self.refresh_auth_state();
         }
@@ -462,7 +723,7 @@ impl TelegramDrive {
             self.config.account_dir.join("tdlib"),
         );
         params.use_test_dc = self.config.use_test_dc;
-        match self.client.set_tdlib_parameters(&params) {
+        match client.set_tdlib_parameters(&params) {
             Ok(()) => {}
             Err(TdError::Api {
                 code: 400,
@@ -475,14 +736,28 @@ impl TelegramDrive {
 
     /// Returns the most recently observed TDLib [`AuthState`] without touching the network.
     pub fn auth_state(&self) -> AuthState {
-        self.client.auth_state()
+        match &self.transport {
+            DriveTransport::Local(client) => client.auth_state(),
+            DriveTransport::RemoteProxy(proxy) => match proxy.remote_state() {
+                Ok(state) => self.apply_remote_state(state),
+                Err(_) => self
+                    .runtime
+                    .lock()
+                    .remote_state_cache
+                    .as_ref()
+                    .map_or(AuthState::WaitTdlibParameters, |s| s.auth_state.clone()),
+            },
+        }
     }
 
     /// Queries TDLib for the current [`AuthState`] and loads [`UserProfile`] automatically once
     /// [`AuthState::Ready`] is reached.
     pub fn refresh_auth_state(&self) -> RemoteResult<AuthState> {
         self.require_online()?;
-        let state = self.client.get_authorization_state()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return Ok(self.apply_remote_state(proxy.refresh_auth_state()?));
+        }
+        let state = self.local_client()?.get_authorization_state()?;
         if state == AuthState::Ready && self.user_profile().is_none() {
             let _ = self.refresh_profile()?;
         }
@@ -492,7 +767,11 @@ impl TelegramDrive {
     /// Submits the user's phone number to begin Phone OTP authentication.
     pub fn submit_phone_number(&self, phone_number: &str) -> RemoteResult<AuthState> {
         self.require_online()?;
-        self.client.set_authentication_phone_number(phone_number)?;
+        if let Some(proxy) = self.remote_proxy() {
+            return Ok(self.apply_remote_state(proxy.submit_phone_number(phone_number)?));
+        }
+        self.local_client()?
+            .set_authentication_phone_number(phone_number)?;
         self.refresh_auth_state()
     }
 
@@ -502,7 +781,10 @@ impl TelegramDrive {
     /// [`AuthState::Ready`].
     pub fn submit_auth_code(&self, code: &str) -> RemoteResult<AuthState> {
         self.require_online()?;
-        self.client.check_authentication_code(code)?;
+        if let Some(proxy) = self.remote_proxy() {
+            return Ok(self.apply_remote_state(proxy.submit_auth_code(code)?));
+        }
+        self.local_client()?.check_authentication_code(code)?;
         self.refresh_auth_state()
     }
 
@@ -511,7 +793,11 @@ impl TelegramDrive {
     /// Automatically loads [`UserProfile`] (`is_premium`) once [`AuthState::Ready`] is reached.
     pub fn submit_2fa_password(&self, password: &str) -> RemoteResult<AuthState> {
         self.require_online()?;
-        self.client.check_authentication_password(password)?;
+        if let Some(proxy) = self.remote_proxy() {
+            return Ok(self.apply_remote_state(proxy.submit_2fa_password(password)?));
+        }
+        self.local_client()?
+            .check_authentication_password(password)?;
         self.refresh_auth_state()
     }
 
@@ -519,15 +805,22 @@ impl TelegramDrive {
     /// `tg://login?token=...` URI to display as a QR code.
     pub fn request_qr_login(&self) -> RemoteResult<String> {
         self.require_online()?;
-        Ok(self.client.request_qr_code_authentication(&[])?)
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.request_qr_login();
+        }
+        Ok(self.local_client()?.request_qr_code_authentication(&[])?)
     }
 
     /// Polls incoming TDLib updates (e.g. while waiting for QR scan confirmation) and returns the
     /// latest [`AuthState`], automatically loading [`UserProfile`] once [`AuthState::Ready`].
     pub fn poll_auth_state(&self, timeout_secs: f64) -> RemoteResult<AuthState> {
         self.require_online()?;
-        let _ = self.client.poll_updates(timeout_secs)?;
-        let state = self.client.auth_state();
+        if let Some(proxy) = self.remote_proxy() {
+            return Ok(self.apply_remote_state(proxy.poll_auth_state(timeout_secs)?));
+        }
+        let client = self.local_client()?;
+        let _ = client.poll_updates(timeout_secs)?;
+        let state = client.auth_state();
         if state == AuthState::Ready && self.user_profile().is_none() {
             let _ = self.refresh_profile()?;
         }
@@ -537,7 +830,20 @@ impl TelegramDrive {
     /// Fetches the authenticated user's profile (`getMe`) and updates cached `is_premium` status.
     pub fn refresh_profile(&self) -> RemoteResult<UserProfile> {
         self.require_online()?;
-        let profile = self.client.get_me()?;
+        if let Some(proxy) = self.remote_proxy() {
+            let profile = proxy.refresh_profile()?;
+            {
+                let mut rt = self.runtime.lock();
+                rt.user_profile = Some(profile.clone());
+                if let Some(cache) = rt.remote_state_cache.as_mut() {
+                    cache.is_premium = profile.is_premium;
+                    cache.max_file_size = profile.max_file_size();
+                    cache.user_profile = Some(profile.clone());
+                }
+            }
+            return Ok(profile);
+        }
+        let profile = self.local_client()?.get_me()?;
         self.runtime.lock().user_profile = Some(profile.clone());
         Ok(profile)
     }
@@ -567,12 +873,26 @@ impl TelegramDrive {
             )));
         }
 
+        if let Some(proxy) = self.remote_proxy() {
+            {
+                let mut rt = self.runtime.lock();
+                rt.user_profile = None;
+                rt.drive_channel = None;
+                rt.last_synced_manifest = None;
+                rt.remote_state_cache = None;
+            }
+            // Drop this process's SQLite handle before `arke-syncd` wipes `<account_dir>`.
+            drop(self.store.write().take());
+            return proxy.logout(force);
+        }
+
+        let client = self.local_client()?;
         let tdlib_logged_out = if self.is_online() {
-            match self.client.log_out() {
+            match client.log_out() {
                 Ok(()) => {
                     // Wait briefly for TDLib to finish transitioning to `Closed` and release
                     // `td.binlog` before wiping the account directory and recreating a client.
-                    let _ = self.client.wait_until_closed(Duration::from_secs(5));
+                    let _ = client.wait_until_closed(Duration::from_secs(5));
                     true
                 }
                 Err(TdError::Api { code: 401, .. } | TdError::InvalidAuthState { .. }) => false,

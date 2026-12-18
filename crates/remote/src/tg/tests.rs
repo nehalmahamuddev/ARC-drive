@@ -1574,6 +1574,10 @@ fn pin_to_device_downloads_and_free_up_space_rejects_dirty_uploads() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end 30-day trash retention and reference counting scenario"
+)]
 fn purge_expired_trash_removes_entries_older_than_30_days_and_honors_file_references() {
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockTdJson::new());

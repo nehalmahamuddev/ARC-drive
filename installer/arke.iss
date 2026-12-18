@@ -158,7 +158,8 @@ Source: "{#TdJsonDll}"; DestDir: "{app}"; DestName: "tdjson.dll"; Flags: ignorev
 Source: "{#SyncdExe}"; DestDir: "{app}"; DestName: "arke-syncd.exe"; Flags: ignoreversion
 #endif
 #ifdef ShellExtDll
-Source: "{#ShellExtDll}"; DestDir: "{app}"; DestName: "arke_shell_ext.dll"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#ShellExtDll}"; DestDir: "{app}"; DestName: "arke_shell_ext.dll"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: IsAdminInstallMode
+Source: "{#ShellExtDll}"; DestDir: "{app}"; DestName: "arke_shell_ext.dll"; Flags: ignoreversion; Check: not IsAdminInstallMode
 #endif
 #ifdef WinFspMsi
 Source: "{#WinFspMsi}"; DestDir: "{tmp}"; DestName: "winfsp.msi"; Flags: deleteafterinstall; Check: not IsWinFspInstalled
@@ -355,6 +356,51 @@ begin
   end;
 end;
 
+procedure SweepStaleShellExtBackups;
+var
+  Dir: String;
+  FindRec: TFindRec;
+begin
+  Dir := ExpandConstant('{app}');
+  if FindFirst(Dir + '\arke_shell_ext.dll.*.old', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+          DeleteFile(Dir + '\' + FindRec.Name);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+{ Moves an Explorer-locked `arke_shell_ext.dll` aside via same-directory rename
+  so per-user upgrades succeed without `DeleteFile failed; code 5` or admin
+  `PendingFileRenameOperations` rights. }
+procedure ReleaseLockedShellExtensionDll;
+var
+  DllPath, BackupPath: String;
+  I: Integer;
+begin
+  SweepStaleShellExtBackups;
+  DllPath := ExpandConstant('{app}\arke_shell_ext.dll');
+  if (not FileExists(DllPath)) or DeleteFile(DllPath) then
+    Exit;
+  for I := 0 to 99 do
+  begin
+    BackupPath := DllPath + '.' + IntToStr(I) + '.old';
+    if not FileExists(BackupPath) then
+    begin
+      if RenameFile(DllPath, BackupPath) then
+      begin
+        Log('Moved locked arke_shell_ext.dll aside to ' + BackupPath);
+        Exit;
+      end;
+    end;
+  end;
+end;
+
 { Without the Ready page, the page before it starts the install: say so on its button. }
 procedure CurPageChanged(CurPageID: Integer);
 begin
@@ -378,6 +424,7 @@ begin
   if not StopSyncDaemonCleanly(False) then
     Log('arke-syncd did not stop cleanly; Windows closes what is left');
   UnregisterShellExtension(False, False);
+  ReleaseLockedShellExtensionDll;
 end;
 
 { Installs the WinFsp driver and registers the Shell Extension once the files are in place;
@@ -388,6 +435,7 @@ begin
   begin
     InstallWinFsp;
     RegisterShellExtension;
+    SweepStaleShellExtBackups;
   end;
 end;
 
@@ -416,6 +464,7 @@ begin
     if not StopSyncDaemonCleanly(True) then
       Log('arke-syncd did not stop cleanly during uninstall');
     UnregisterShellExtension(True, not UninstallSilent);
+    SweepStaleShellExtBackups;
 
     Params := '--uninstall --quiet';
     if KeepSettings then

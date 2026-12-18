@@ -3,6 +3,14 @@
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
+use arke_remote::error::{RemoteError, RemoteResult};
+use arke_remote::tg::{
+    LogoutSummary, ManifestFlushResult, QueueStepOutcome, RemoteDriveState, SyncReport,
+    TrashPurgeReport,
+};
+use arke_remote::tg_ffi::{DriveChannel, UploadProgressObserver, UserProfile};
+use arke_remote::tg_store::{DriveNode, TrashEntry};
+
 use crate::proto::{
     self, DaemonEvent, DaemonStatus, ErrorLogEntry, MassDeleteAlert, MassDeleteDecision, Reply,
     Request, ShellItemState, SyncFolderConfig, VERSION, check_version, read_reply, write_request,
@@ -598,6 +606,406 @@ impl SyncClient {
         })
     }
 
+    /// Asks `arke-syncd` to load or reload `tdjson.dll` (optionally from `tdlib_dir`).
+    pub fn tg_reload_tdlib(&mut self, tdlib_dir: Option<&str>) -> RemoteResult<()> {
+        self.send_tg_ack(Request::TgReloadTdlib {
+            tdlib_dir: tdlib_dir.map(str::to_owned),
+        })
+    }
+
+    /// Fetches the current [`RemoteDriveState`] snapshot from `arke-syncd`.
+    pub fn tg_remote_state(&mut self) -> RemoteResult<RemoteDriveState> {
+        self.send_tg_rpc(Request::TgRemoteState, |reply| match reply {
+            Reply::TgDriveState(state) => ReplyExtract::Match(state),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Initializes TDLib parameters on `arke-syncd` and returns updated [`RemoteDriveState`].
+    pub fn tg_init_tdlib(&mut self) -> RemoteResult<RemoteDriveState> {
+        self.send_tg_rpc(Request::TgInitTdlib, |reply| match reply {
+            Reply::TgDriveState(state) => ReplyExtract::Match(state),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Refreshes authorization state on `arke-syncd`.
+    pub fn tg_refresh_auth_state(&mut self) -> RemoteResult<RemoteDriveState> {
+        self.send_tg_rpc(Request::TgRefreshAuthState, |reply| match reply {
+            Reply::TgDriveState(state) => ReplyExtract::Match(state),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Submits phone number for Telegram OTP login via `arke-syncd`.
+    pub fn tg_submit_phone_number(&mut self, phone_number: &str) -> RemoteResult<RemoteDriveState> {
+        self.send_tg_rpc(
+            Request::TgSubmitPhoneNumber {
+                phone_number: phone_number.to_owned(),
+            },
+            |reply| match reply {
+                Reply::TgDriveState(state) => ReplyExtract::Match(state),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Submits OTP verification code via `arke-syncd`.
+    pub fn tg_submit_auth_code(&mut self, code: &str) -> RemoteResult<RemoteDriveState> {
+        self.send_tg_rpc(
+            Request::TgSubmitAuthCode {
+                code: code.to_owned(),
+            },
+            |reply| match reply {
+                Reply::TgDriveState(state) => ReplyExtract::Match(state),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Submits 2FA cloud password via `arke-syncd`.
+    pub fn tg_submit_2fa_password(&mut self, password: &str) -> RemoteResult<RemoteDriveState> {
+        self.send_tg_rpc(
+            Request::TgSubmit2faPassword {
+                password: password.to_owned(),
+            },
+            |reply| match reply {
+                Reply::TgDriveState(state) => ReplyExtract::Match(state),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Initiates QR code login and returns the `tg://login?token=...` URI.
+    pub fn tg_request_qr_login(&mut self) -> RemoteResult<String> {
+        self.send_tg_rpc(Request::TgRequestQrLogin, |reply| match reply {
+            Reply::TgQrLink(link) => ReplyExtract::Match(link),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Polls incoming TDLib updates for QR login confirmation.
+    pub fn tg_poll_auth_state(&mut self, timeout_ms: u64) -> RemoteResult<RemoteDriveState> {
+        self.send_tg_rpc(
+            Request::TgPollAuthState { timeout_ms },
+            |reply| match reply {
+                Reply::TgDriveState(state) => ReplyExtract::Match(state),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Fetches authenticated user profile (`getMe`) from `arke-syncd`.
+    pub fn tg_refresh_profile(&mut self) -> RemoteResult<UserProfile> {
+        self.send_tg_rpc(Request::TgRefreshProfile, |reply| match reply {
+            Reply::TgProfile(profile) => ReplyExtract::Match(profile),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Logs out of TDLib and wipes the per-account directory on `arke-syncd`.
+    pub fn tg_logout(&mut self, force: bool) -> RemoteResult<LogoutSummary> {
+        self.send_tg_rpc(Request::TgLogout { force }, |reply| match reply {
+            Reply::TgLogoutSummary(summary) => ReplyExtract::Match(summary),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Notifies `arke-syncd` of an explicit online/offline connectivity change.
+    pub fn tg_set_online(&mut self, online: bool) -> RemoteResult<()> {
+        self.send_tg_ack(Request::TgSetOnline { online })
+    }
+
+    /// Ensures the private `ARC Drive` channel exists or is discovered.
+    pub fn tg_ensure_drive_channel(&mut self) -> RemoteResult<DriveChannel> {
+        self.send_tg_rpc(Request::TgEnsureDriveChannel, |reply| match reply {
+            Reply::TgChannel(ch) => ReplyExtract::Match(ch),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Synchronizes SQLite Metadata Cache with the pinned Telegram Manifest / history.
+    pub fn tg_sync(&mut self, now_ms: i64) -> RemoteResult<SyncReport> {
+        self.send_tg_rpc(Request::TgSync { now_ms }, |reply| match reply {
+            Reply::TgSyncReport(report) => ReplyExtract::Match(report),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Scans Drive Channel history for unmanaged files into virtual `/Inbox`.
+    pub fn tg_sync_inbox(&mut self, now_ms: i64) -> RemoteResult<usize> {
+        self.send_tg_rpc(Request::TgSyncInbox { now_ms }, |reply| match reply {
+            Reply::TgCount(n) => ReplyExtract::Match(n),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Reconciles a missing Telegram message entry from local metadata.
+    pub fn tg_reconcile_missing_message(
+        &mut self,
+        drive_path: &str,
+        now_ms: i64,
+    ) -> RemoteResult<bool> {
+        self.send_tg_rpc(
+            Request::TgReconcileMissingMessage {
+                drive_path: drive_path.to_owned(),
+                now_ms,
+            },
+            |reply| match reply {
+                Reply::TgBool(removed) => ReplyExtract::Match(removed),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Flushes dirty Manifest changes if throttle thresholds are met.
+    pub fn tg_maybe_flush_manifest(
+        &mut self,
+        now_ms: i64,
+    ) -> RemoteResult<Option<ManifestFlushResult>> {
+        self.send_tg_rpc(
+            Request::TgMaybeFlushManifest { now_ms },
+            |reply| match reply {
+                Reply::TgMaybeManifestFlush(res) => ReplyExtract::Match(res),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Immediately commits and pins local Manifest changes to Telegram.
+    pub fn tg_flush_manifest_now(&mut self, now_ms: i64) -> RemoteResult<ManifestFlushResult> {
+        self.send_tg_rpc(
+            Request::TgFlushManifestNow { now_ms },
+            |reply| match reply {
+                Reply::TgManifestFlush(res) => ReplyExtract::Match(res),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Fetches thumbnail bytes for `drive_path`.
+    pub fn tg_thumbnail(&mut self, drive_path: &str) -> RemoteResult<Option<Vec<u8>>> {
+        self.send_tg_rpc(
+            Request::TgThumbnail {
+                drive_path: drive_path.to_owned(),
+            },
+            |reply| match reply {
+                Reply::TgThumbnail(bytes) => ReplyExtract::Match(bytes),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Downloads `drive_path` into Content Cache up to `max` bytes and returns its path.
+    pub fn tg_fetch_to_cache(
+        &mut self,
+        drive_path: &str,
+        max: u64,
+    ) -> RemoteResult<std::path::PathBuf> {
+        self.send_tg_rpc(
+            Request::TgFetchToCache {
+                drive_path: drive_path.to_owned(),
+                max,
+            },
+            |reply| match reply {
+                Reply::TgPath(path) => ReplyExtract::Match(std::path::PathBuf::from(path)),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Creates a folder in metadata and flushes the Manifest.
+    pub fn tg_mkdir(&mut self, drive_path: &str, now_ms: i64) -> RemoteResult<()> {
+        self.send_tg_ack(Request::TgMkdir {
+            drive_path: drive_path.to_owned(),
+            now_ms,
+        })
+    }
+
+    /// Renames or moves a file or folder subtree and flushes the Manifest.
+    pub fn tg_rename(&mut self, from_path: &str, to_path: &str, now_ms: i64) -> RemoteResult<()> {
+        self.send_tg_ack(Request::TgRename {
+            from_path: from_path.to_owned(),
+            to_path: to_path.to_owned(),
+            now_ms,
+        })
+    }
+
+    /// Soft-deletes a path into virtual Trash and flushes the Manifest.
+    pub fn tg_move_to_trash(
+        &mut self,
+        drive_path: &str,
+        now_ms: i64,
+    ) -> RemoteResult<Vec<TrashEntry>> {
+        self.send_tg_rpc(
+            Request::TgMoveToTrash {
+                drive_path: drive_path.to_owned(),
+                now_ms,
+            },
+            |reply| match reply {
+                Reply::TgTrashList(list) => ReplyExtract::Match(list),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Restores a Trash entry and flushes the Manifest.
+    pub fn tg_restore_from_trash(
+        &mut self,
+        trash_id: &str,
+        target_path_override: Option<&str>,
+        now_ms: i64,
+    ) -> RemoteResult<DriveNode> {
+        self.send_tg_rpc(
+            Request::TgRestoreFromTrash {
+                trash_id: trash_id.to_owned(),
+                target_path_override: target_path_override.map(str::to_owned),
+                now_ms,
+            },
+            |reply| match reply {
+                Reply::TgDriveNode(node) => ReplyExtract::Match(node),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Permanently deletes a single Trash entry (ref-counted Telegram deletion).
+    pub fn tg_permanently_delete_trash_entry(
+        &mut self,
+        trash_id: &str,
+        now_ms: i64,
+    ) -> RemoteResult<Vec<i64>> {
+        self.send_tg_rpc(
+            Request::TgPermanentlyDeleteTrashEntry {
+                trash_id: trash_id.to_owned(),
+                now_ms,
+            },
+            |reply| match reply {
+                Reply::TgDeletedIds(ids) => ReplyExtract::Match(ids),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Empties virtual Trash (ref-counted Telegram deletion).
+    pub fn tg_empty_trash(&mut self, now_ms: i64) -> RemoteResult<Vec<i64>> {
+        self.send_tg_rpc(Request::TgEmptyTrash { now_ms }, |reply| match reply {
+            Reply::TgDeletedIds(ids) => ReplyExtract::Match(ids),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    /// Purges expired Trash entries older than `retention_ms`.
+    pub fn tg_purge_expired_trash(
+        &mut self,
+        now_ms: i64,
+        retention_ms: i64,
+    ) -> RemoteResult<TrashPurgeReport> {
+        self.send_tg_rpc(
+            Request::TgPurgeExpiredTrash {
+                now_ms,
+                retention_ms,
+            },
+            |reply| match reply {
+                Reply::TgTrashPurge(report) => ReplyExtract::Match(report),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Permanently deletes an active path bypassing Trash.
+    pub fn tg_permanent_delete(&mut self, drive_path: &str, now_ms: i64) -> RemoteResult<Vec<i64>> {
+        self.send_tg_rpc(
+            Request::TgPermanentDelete {
+                drive_path: drive_path.to_owned(),
+                now_ms,
+            },
+            |reply| match reply {
+                Reply::TgDeletedIds(ids) => ReplyExtract::Match(ids),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    /// Marks whether the UI owns an active foreground upload batch.
+    pub fn tg_set_foreground_upload(&mut self, active: bool) -> RemoteResult<()> {
+        self.send_tg_ack(Request::TgSetForegroundUpload { active })
+    }
+
+    /// Cancels an active streamed upload job on `arke-syncd`.
+    pub fn tg_cancel_upload(&mut self, job_id: i64) -> RemoteResult<()> {
+        self.send_tg_ack(Request::TgCancelUpload { job_id })
+    }
+
+    /// Processes a single queued upload job immediately while streaming byte progress updates.
+    pub fn tg_process_upload_job(
+        &mut self,
+        job_id: i64,
+        observer: Option<&dyn UploadProgressObserver>,
+        on_cancel_signal: impl Fn(),
+    ) -> RemoteResult<QueueStepOutcome> {
+        write_request(&mut self.stream, &Request::TgProcessUploadJob { job_id })?;
+        let mut cancel_notified = false;
+        loop {
+            match read_reply(&mut self.stream)? {
+                Reply::TgUploadProgress { uploaded, total } => {
+                    if let Some(obs) = observer {
+                        obs.on_progress(uploaded, total);
+                        if !cancel_notified && obs.is_cancelled() {
+                            cancel_notified = true;
+                            on_cancel_signal();
+                        }
+                    }
+                }
+                Reply::TgQueueStep(outcome) => return Ok(outcome),
+                Reply::RemoteError(err) => return Err(err.into()),
+                Reply::Error(msg) => return Err(RemoteError::Server(msg)),
+                other => {
+                    return Err(RemoteError::Server(format!(
+                        "unexpected reply to TgProcessUploadJob: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Processes the next eligible upload job from the queue.
+    pub fn tg_process_upload_queue_once(&mut self, now_ms: i64) -> RemoteResult<QueueStepOutcome> {
+        self.send_tg_rpc(
+            Request::TgProcessUploadQueueOnce { now_ms },
+            |reply| match reply {
+                Reply::TgQueueStep(outcome) => ReplyExtract::Match(outcome),
+                other => ReplyExtract::Unexpected(Box::new(other)),
+            },
+        )
+    }
+
+    fn send_tg_ack(&mut self, req: Request) -> RemoteResult<()> {
+        self.send_tg_rpc(req, |reply| match reply {
+            Reply::Ack => ReplyExtract::Match(()),
+            other => ReplyExtract::Unexpected(Box::new(other)),
+        })
+    }
+
+    fn send_tg_rpc<T>(
+        &mut self,
+        req: Request,
+        extract: impl FnOnce(Reply) -> ReplyExtract<T>,
+    ) -> RemoteResult<T> {
+        let label = format!("{req:?}");
+        write_request(&mut self.stream, &req)?;
+        match read_reply(&mut self.stream)? {
+            Reply::RemoteError(err) => Err(err.into()),
+            Reply::Error(msg) => Err(RemoteError::Server(msg)),
+            other => match extract(other) {
+                ReplyExtract::Match(val) => Ok(val),
+                ReplyExtract::Unexpected(unexpected) => Err(RemoteError::Server(format!(
+                    "unexpected reply to {label}: {unexpected:?}"
+                ))),
+            },
+        }
+    }
+
     fn send_ack(&mut self, req: Request) -> io::Result<()> {
         write_request(&mut self.stream, &req)?;
         match read_reply(&mut self.stream)? {
@@ -609,6 +1017,11 @@ impl SyncClient {
             )),
         }
     }
+}
+
+enum ReplyExtract<T> {
+    Match(T),
+    Unexpected(Box<Reply>),
 }
 
 /// One message received on a live [`Subscription`] stream.

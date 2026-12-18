@@ -6,6 +6,13 @@
 
 use std::io::{self, Read, Write};
 
+use arke_remote::error::RemoteError;
+use arke_remote::tg::{
+    LogoutSummary, ManifestFlushResult, QueueStepOutcome, RemoteDriveState, SyncReport,
+    TrashPurgeReport,
+};
+use arke_remote::tg_ffi::{DriveChannel, UserProfile};
+use arke_remote::tg_store::{DriveNode, TrashEntry};
 use serde::{Deserialize, Serialize};
 
 /// Protocol version exchanged in [`Request::Hello`] / [`Reply::Hello`]; both sides must match.
@@ -19,8 +26,73 @@ pub const PIPE_NAME: &str = r"\\.\pipe\arke-syncd";
 #[cfg(not(windows))]
 pub const SOCKET_NAME: &str = "arke-syncd.sock";
 
-/// Maximum accepted wire frame payload in bytes (4 MiB).
-pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+/// Maximum accepted wire frame payload in bytes (32 MiB).
+pub const MAX_FRAME: usize = 32 * 1024 * 1024;
+
+/// Structured error kind preserved across the `arke-syncd` IPC boundary for [`RemoteError`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteRpcError {
+    /// Connecting to Telegram failed (offline/unreachable).
+    Unreachable(String),
+    /// Timed out waiting for Telegram/TDLib.
+    Timeout,
+    /// Connection dropped mid-operation.
+    Lost,
+    /// Account is not signed in yet (`AuthState != Ready`).
+    NeedsLogin,
+    /// Authentication credentials were rejected.
+    LoginFailed,
+    /// Target path or entry does not exist.
+    NotFound,
+    /// Permission denied.
+    Denied,
+    /// Target path already exists.
+    Exists,
+    /// File exceeds size limit.
+    TooLarge,
+    /// Operation was cancelled cooperatively by the caller.
+    Cancelled,
+    /// Server/storage/local error message.
+    Server(String),
+}
+
+impl From<&RemoteError> for RemoteRpcError {
+    fn from(err: &RemoteError) -> Self {
+        match err {
+            RemoteError::NoSuchHost(h) | RemoteError::Unreachable(h) => {
+                Self::Unreachable(h.clone())
+            }
+            RemoteError::Timeout => Self::Timeout,
+            RemoteError::Lost => Self::Lost,
+            RemoteError::NeedsLogin => Self::NeedsLogin,
+            RemoteError::LoginFailed => Self::LoginFailed,
+            RemoteError::NotFound => Self::NotFound,
+            RemoteError::Denied => Self::Denied,
+            RemoteError::Exists => Self::Exists,
+            RemoteError::TooLarge => Self::TooLarge,
+            RemoteError::Cancelled => Self::Cancelled,
+            other => Self::Server(other.to_string()),
+        }
+    }
+}
+
+impl From<RemoteRpcError> for RemoteError {
+    fn from(err: RemoteRpcError) -> Self {
+        match err {
+            RemoteRpcError::Unreachable(h) => Self::Unreachable(h),
+            RemoteRpcError::Timeout => Self::Timeout,
+            RemoteRpcError::Lost => Self::Lost,
+            RemoteRpcError::NeedsLogin => Self::NeedsLogin,
+            RemoteRpcError::LoginFailed => Self::LoginFailed,
+            RemoteRpcError::NotFound => Self::NotFound,
+            RemoteRpcError::Denied => Self::Denied,
+            RemoteRpcError::Exists => Self::Exists,
+            RemoteRpcError::TooLarge => Self::TooLarge,
+            RemoteRpcError::Cancelled => Self::Cancelled,
+            RemoteRpcError::Server(msg) => Self::Server(msg),
+        }
+    }
+}
 
 /// High-level connectivity and authentication state of the active ARC Drive session.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +442,170 @@ pub enum Request {
         /// Optional custom canonical ARC Drive remote root path.
         remote_path: Option<String>,
     },
+    /// Reload TDLib dynamic library (optionally checking `tdlib_dir`) when downloaded during onboarding.
+    TgReloadTdlib {
+        /// Optional directory where `tdjson.dll` / `libtdjson` was freshly installed.
+        tdlib_dir: Option<String>,
+    },
+    /// Query runtime TDLib auth/profile/channel snapshot.
+    TgRemoteState,
+    /// Initialize TDLib parameters on the daemon and return updated [`RemoteDriveState`].
+    TgInitTdlib,
+    /// Refresh current TDLib authorization state.
+    TgRefreshAuthState,
+    /// Submit phone number for OTP login.
+    TgSubmitPhoneNumber {
+        /// E.164 phone number string.
+        phone_number: String,
+    },
+    /// Submit SMS/Telegram OTP verification code.
+    TgSubmitAuthCode {
+        /// Verification code digits.
+        code: String,
+    },
+    /// Submit 2FA cloud password.
+    TgSubmit2faPassword {
+        /// Cloud password.
+        password: String,
+    },
+    /// Start QR login (`requestQrCodeAuthentication`) and return the `tg://login?token=...` link.
+    TgRequestQrLogin,
+    /// Poll TDLib updates for QR confirmation.
+    TgPollAuthState {
+        /// Poll timeout in milliseconds.
+        timeout_ms: u64,
+    },
+    /// Refresh authenticated Telegram user profile (`getMe`).
+    TgRefreshProfile,
+    /// Log out of Telegram and wipe per-account local data on the daemon.
+    TgLogout {
+        /// Force logout even if pending uploads exist.
+        force: bool,
+    },
+    /// Update daemon `TelegramDrive` online/offline toggle.
+    TgSetOnline {
+        /// Desired online connectivity state.
+        online: bool,
+    },
+    /// Discover or create the private `ARC Drive` Telegram channel.
+    TgEnsureDriveChannel,
+    /// Synchronize SQLite Metadata Cache with Telegram pinned Manifest / channel history.
+    TgSync {
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Scan Drive Channel history for unmanaged files into virtual `/Inbox`.
+    TgSyncInbox {
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Reconcile a missing Telegram message by removing its broken metadata reference.
+    TgReconcileMissingMessage {
+        /// Canonical Drive path.
+        drive_path: String,
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Flush dirty Manifest mutations if batch/throttle thresholds are met.
+    TgMaybeFlushManifest {
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Immediately commit and pin the local Manifest to Telegram.
+    TgFlushManifestNow {
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Fetch thumbnail bytes for `drive_path`.
+    TgThumbnail {
+        /// Canonical Drive path.
+        drive_path: String,
+    },
+    /// Ensure `drive_path` is downloaded into Content Cache and return its local path.
+    TgFetchToCache {
+        /// Canonical Drive path.
+        drive_path: String,
+        /// Maximum allowed file size in bytes.
+        max: u64,
+    },
+    /// Create a folder in metadata and flush the Manifest.
+    TgMkdir {
+        /// Canonical folder path.
+        drive_path: String,
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Rename or move a file or folder subtree and flush the Manifest.
+    TgRename {
+        /// Source canonical path.
+        from_path: String,
+        /// Destination canonical path.
+        to_path: String,
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Soft-delete a file or folder subtree to virtual Trash and flush the Manifest.
+    TgMoveToTrash {
+        /// Canonical Drive path.
+        drive_path: String,
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Restore a Trash entry and flush the Manifest.
+    TgRestoreFromTrash {
+        /// Trash entry UUID/identifier.
+        trash_id: String,
+        /// Optional destination override path.
+        target_path_override: Option<String>,
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Permanently delete a single Trash entry (ref-counted Telegram deletion).
+    TgPermanentlyDeleteTrashEntry {
+        /// Trash entry identifier.
+        trash_id: String,
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Empty virtual Trash (ref-counted Telegram deletion).
+    TgEmptyTrash {
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Purge expired Trash entries older than `retention_ms`.
+    TgPurgeExpiredTrash {
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+        /// Retention window in milliseconds.
+        retention_ms: i64,
+    },
+    /// Permanently delete an active Drive path bypassing Trash.
+    TgPermanentDelete {
+        /// Canonical Drive path.
+        drive_path: String,
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
+    /// Update whether the UI owns an active foreground upload batch.
+    TgSetForegroundUpload {
+        /// `true` while a foreground batch is running.
+        active: bool,
+    },
+    /// Cancel an active streamed upload job on the daemon.
+    TgCancelUpload {
+        /// Queued upload job identifier.
+        job_id: i64,
+    },
+    /// Process a specific queued upload job while streaming progress frames.
+    TgProcessUploadJob {
+        /// Queued upload job identifier.
+        job_id: i64,
+    },
+    /// Process the next eligible upload job from the durable Upload Queue.
+    TgProcessUploadQueueOnce {
+        /// Caller timestamp (epoch ms).
+        now_ms: i64,
+    },
     /// Request a graceful daemon shutdown (flushes pending `Manifest` changes before exiting).
     Shutdown,
 }
@@ -399,6 +635,49 @@ pub enum Reply {
     ShellState(ShellItemState),
     /// Live notification pushed to a [`Request::Subscribe`] client.
     Event(DaemonEvent),
+    /// Structured [`RemoteError`] returned by a `Tg*` request.
+    RemoteError(RemoteRpcError),
+    /// Response to auth/runtime state `Tg*` requests.
+    TgDriveState(RemoteDriveState),
+    /// Response to [`Request::TgRequestQrLogin`].
+    TgQrLink(String),
+    /// Response to [`Request::TgRefreshProfile`].
+    TgProfile(UserProfile),
+    /// Response to [`Request::TgLogout`].
+    TgLogoutSummary(LogoutSummary),
+    /// Response to [`Request::TgEnsureDriveChannel`].
+    TgChannel(DriveChannel),
+    /// Response to [`Request::TgSync`].
+    TgSyncReport(SyncReport),
+    /// Response to [`Request::TgSyncInbox`].
+    TgCount(usize),
+    /// Response to [`Request::TgReconcileMissingMessage`].
+    TgBool(bool),
+    /// Response to [`Request::TgMaybeFlushManifest`].
+    TgMaybeManifestFlush(Option<ManifestFlushResult>),
+    /// Response to [`Request::TgFlushManifestNow`].
+    TgManifestFlush(ManifestFlushResult),
+    /// Response to [`Request::TgThumbnail`].
+    TgThumbnail(Option<Vec<u8>>),
+    /// Response to [`Request::TgFetchToCache`].
+    TgPath(String),
+    /// Response to [`Request::TgMoveToTrash`].
+    TgTrashList(Vec<TrashEntry>),
+    /// Response to [`Request::TgRestoreFromTrash`].
+    TgDriveNode(DriveNode),
+    /// Response to [`Request::TgPermanentlyDeleteTrashEntry`], `TgEmptyTrash`, `TgPermanentDelete`.
+    TgDeletedIds(Vec<i64>),
+    /// Response to [`Request::TgPurgeExpiredTrash`].
+    TgTrashPurge(TrashPurgeReport),
+    /// Streaming byte progress frame emitted while [`Request::TgProcessUploadJob`] runs.
+    TgUploadProgress {
+        /// Bytes uploaded so far.
+        uploaded: u64,
+        /// Total bytes in the file.
+        total: u64,
+    },
+    /// Final outcome of [`Request::TgProcessUploadJob`] or [`Request::TgProcessUploadQueueOnce`].
+    TgQueueStep(QueueStepOutcome),
     /// Acknowledgement for state-mutating requests (`Pause`, `Resume`, `Shutdown`).
     Ack,
     /// Periodic keepalive emitted on idle subscription streams.

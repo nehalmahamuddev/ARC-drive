@@ -35,6 +35,9 @@ thiserror.workspace = true
 [target.'cfg(windows)'.dependencies]
 winfsp = { version = "0.12", optional = true, features = ["delayload"] }
 
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { version = "0.12", optional = true, features = ["delayload"] }
+
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true
 features = [

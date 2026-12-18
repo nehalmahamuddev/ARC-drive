@@ -110,6 +110,7 @@ impl SyncDaemonBridge {
         cx: &mut App,
         mut on_status: impl FnMut(&DaemonStatus, &mut App) + 'static,
     ) -> Self {
+        let _ = spawn_syncd_if_stopped();
         Self::init_for_endpoint(default_endpoint(), cx, move |status, cx| {
             on_status(status, cx);
         })
@@ -341,6 +342,306 @@ fn sleep_interruptible(total: Duration, detached: &AtomicBool) {
     }
 }
 
+static SYNCD_LAUNCH_LOCK: Mutex<()> = Mutex::new(());
+
+/// Returns the sibling `arke-syncd` executable next to this executable, if present.
+pub(crate) fn sibling_syncd_exe() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let name = if cfg!(windows) {
+        "arke-syncd.exe"
+    } else {
+        "arke-syncd"
+    };
+    let candidate = dir.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Launches sibling `arke-syncd run` hidden if it is installed and not already listening.
+pub(crate) fn spawn_syncd_if_stopped() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let endpoint = arke_syncd::client::default_endpoint();
+    if arke_syncd::client::SyncClient::connect_fast(&endpoint, Duration::from_millis(80)).is_ok() {
+        return true;
+    }
+    let _guard = SYNCD_LAUNCH_LOCK.lock();
+    if arke_syncd::client::SyncClient::connect_fast(&endpoint, Duration::from_millis(80)).is_ok() {
+        return true;
+    }
+    let Some(exe) = sibling_syncd_exe() else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("run")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.spawn() {
+        Ok(_child) => true,
+        Err(err) => {
+            log::warn!("failed to launch arke-syncd: {err}");
+            false
+        }
+    }
+}
+
+/// Ensures sibling `arke-syncd` is running and accepting IPC connections.
+pub(crate) fn ensure_syncd_running() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let endpoint = arke_syncd::client::default_endpoint();
+    if arke_syncd::client::SyncClient::connect_fast(&endpoint, Duration::from_millis(80)).is_ok() {
+        return true;
+    }
+    if !spawn_syncd_if_stopped() {
+        return false;
+    }
+    arke_syncd::client::SyncClient::connect(&endpoint, Duration::from_millis(2500)).is_ok()
+}
+
+/// Remote TDLib delegate routing `TelegramDrive` RPCs through `arke-syncd` over IPC.
+pub(crate) struct DaemonTelegramProxy {
+    endpoint: String,
+}
+
+impl Default for DaemonTelegramProxy {
+    fn default() -> Self {
+        Self {
+            endpoint: arke_syncd::client::default_endpoint(),
+        }
+    }
+}
+
+impl DaemonTelegramProxy {
+    fn connect(&self) -> arke_remote::RemoteResult<arke_syncd::client::SyncClient> {
+        arke_syncd::client::SyncClient::connect(
+            &self.endpoint,
+            arke_syncd::client::DEFAULT_CONNECT_TIMEOUT,
+        )
+        .map_err(|err| {
+            arke_remote::RemoteError::Unreachable(format!("arke-syncd IPC unavailable: {err}"))
+        })
+    }
+
+    pub(crate) fn reload_tdlib(
+        &self,
+        tdlib_dir: Option<&std::path::Path>,
+    ) -> arke_remote::RemoteResult<()> {
+        let dir_str = tdlib_dir.map(|p| p.display().to_string());
+        self.connect()?.tg_reload_tdlib(dir_str.as_deref())
+    }
+}
+
+impl arke_remote::tg::TelegramDriveRemote for DaemonTelegramProxy {
+    fn remote_state(&self) -> arke_remote::RemoteResult<arke_remote::tg::RemoteDriveState> {
+        self.connect()?.tg_remote_state()
+    }
+
+    fn init_tdlib(&self) -> arke_remote::RemoteResult<arke_remote::tg::RemoteDriveState> {
+        self.connect()?.tg_init_tdlib()
+    }
+
+    fn refresh_auth_state(&self) -> arke_remote::RemoteResult<arke_remote::tg::RemoteDriveState> {
+        self.connect()?.tg_refresh_auth_state()
+    }
+
+    fn submit_phone_number(
+        &self,
+        phone_number: &str,
+    ) -> arke_remote::RemoteResult<arke_remote::tg::RemoteDriveState> {
+        self.connect()?.tg_submit_phone_number(phone_number)
+    }
+
+    fn submit_auth_code(
+        &self,
+        code: &str,
+    ) -> arke_remote::RemoteResult<arke_remote::tg::RemoteDriveState> {
+        self.connect()?.tg_submit_auth_code(code)
+    }
+
+    fn submit_2fa_password(
+        &self,
+        password: &str,
+    ) -> arke_remote::RemoteResult<arke_remote::tg::RemoteDriveState> {
+        self.connect()?.tg_submit_2fa_password(password)
+    }
+
+    fn request_qr_login(&self) -> arke_remote::RemoteResult<String> {
+        self.connect()?.tg_request_qr_login()
+    }
+
+    fn poll_auth_state(
+        &self,
+        timeout_secs: f64,
+    ) -> arke_remote::RemoteResult<arke_remote::tg::RemoteDriveState> {
+        let timeout_ms = u64::try_from(Duration::from_secs_f64(timeout_secs.max(0.0)).as_millis())
+            .unwrap_or(u64::MAX);
+        self.connect()?.tg_poll_auth_state(timeout_ms)
+    }
+
+    fn refresh_profile(&self) -> arke_remote::RemoteResult<arke_remote::tg_ffi::UserProfile> {
+        self.connect()?.tg_refresh_profile()
+    }
+
+    fn logout(&self, force: bool) -> arke_remote::RemoteResult<arke_remote::tg::LogoutSummary> {
+        self.connect()?.tg_logout(force)
+    }
+
+    fn set_online(&self, online: bool) -> arke_remote::RemoteResult<()> {
+        self.connect()?.tg_set_online(online)
+    }
+
+    fn ensure_drive_channel(&self) -> arke_remote::RemoteResult<arke_remote::tg_ffi::DriveChannel> {
+        self.connect()?.tg_ensure_drive_channel()
+    }
+
+    fn sync_at(&self, now_ms: i64) -> arke_remote::RemoteResult<arke_remote::tg::SyncReport> {
+        self.connect()?.tg_sync(now_ms)
+    }
+
+    fn sync_inbox_at(&self, now_ms: i64) -> arke_remote::RemoteResult<usize> {
+        self.connect()?.tg_sync_inbox(now_ms)
+    }
+
+    fn reconcile_missing_message_at(
+        &self,
+        drive_path: &str,
+        now_ms: i64,
+    ) -> arke_remote::RemoteResult<bool> {
+        self.connect()?
+            .tg_reconcile_missing_message(drive_path, now_ms)
+    }
+
+    fn maybe_flush_manifest_at(
+        &self,
+        now_ms: i64,
+    ) -> arke_remote::RemoteResult<Option<arke_remote::tg::ManifestFlushResult>> {
+        self.connect()?.tg_maybe_flush_manifest(now_ms)
+    }
+
+    fn flush_manifest_now_at(
+        &self,
+        now_ms: i64,
+    ) -> arke_remote::RemoteResult<arke_remote::tg::ManifestFlushResult> {
+        self.connect()?.tg_flush_manifest_now(now_ms)
+    }
+
+    fn thumbnail(&self, drive_path: &str) -> arke_remote::RemoteResult<Option<Vec<u8>>> {
+        self.connect()?.tg_thumbnail(drive_path)
+    }
+
+    fn fetch_to_cache(
+        &self,
+        drive_path: &str,
+        max: u64,
+    ) -> arke_remote::RemoteResult<std::path::PathBuf> {
+        self.connect()?.tg_fetch_to_cache(drive_path, max)
+    }
+
+    fn mkdir_at(&self, drive_path: &str, now_ms: i64) -> arke_remote::RemoteResult<()> {
+        self.connect()?.tg_mkdir(drive_path, now_ms)
+    }
+
+    fn rename_at(
+        &self,
+        from_path: &str,
+        to_path: &str,
+        now_ms: i64,
+    ) -> arke_remote::RemoteResult<()> {
+        self.connect()?.tg_rename(from_path, to_path, now_ms)
+    }
+
+    fn move_to_trash_at(
+        &self,
+        drive_path: &str,
+        now_ms: i64,
+    ) -> arke_remote::RemoteResult<Vec<arke_remote::tg_store::TrashEntry>> {
+        self.connect()?.tg_move_to_trash(drive_path, now_ms)
+    }
+
+    fn restore_from_trash_at(
+        &self,
+        trash_id: &str,
+        target_path_override: Option<&str>,
+        now_ms: i64,
+    ) -> arke_remote::RemoteResult<arke_remote::tg_store::DriveNode> {
+        self.connect()?
+            .tg_restore_from_trash(trash_id, target_path_override, now_ms)
+    }
+
+    fn permanently_delete_trash_entry_at(
+        &self,
+        trash_id: &str,
+        now_ms: i64,
+    ) -> arke_remote::RemoteResult<Vec<i64>> {
+        self.connect()?
+            .tg_permanently_delete_trash_entry(trash_id, now_ms)
+    }
+
+    fn empty_trash_at(&self, now_ms: i64) -> arke_remote::RemoteResult<Vec<i64>> {
+        self.connect()?.tg_empty_trash(now_ms)
+    }
+
+    fn purge_expired_trash_at(
+        &self,
+        now_ms: i64,
+        retention_ms: i64,
+    ) -> arke_remote::RemoteResult<arke_remote::tg::TrashPurgeReport> {
+        self.connect()?.tg_purge_expired_trash(now_ms, retention_ms)
+    }
+
+    fn permanent_delete_at(
+        &self,
+        drive_path: &str,
+        now_ms: i64,
+    ) -> arke_remote::RemoteResult<Vec<i64>> {
+        self.connect()?.tg_permanent_delete(drive_path, now_ms)
+    }
+
+    fn set_content_cache_budget(&self, max_bytes: u64) -> arke_remote::RemoteResult<()> {
+        self.connect()?
+            .set_cache_budget(max_bytes)
+            .map_err(|err| arke_remote::RemoteError::Server(err.to_string()))
+    }
+
+    fn set_foreground_upload(&self, active: bool) -> arke_remote::RemoteResult<()> {
+        self.connect()?.tg_set_foreground_upload(active)
+    }
+
+    fn process_upload_job(
+        &self,
+        job_id: i64,
+        observer: Option<&dyn arke_remote::tg_ffi::UploadProgressObserver>,
+    ) -> arke_remote::RemoteResult<arke_remote::tg::QueueStepOutcome> {
+        let mut client = self.connect()?;
+        let cancel_endpoint = self.endpoint.clone();
+        client.tg_process_upload_job(job_id, observer, move || {
+            if let Ok(mut cancel_client) = arke_syncd::client::SyncClient::connect_fast(
+                &cancel_endpoint,
+                Duration::from_millis(500),
+            ) {
+                let _ = cancel_client.tg_cancel_upload(job_id);
+            }
+        })
+    }
+
+    fn process_upload_queue_once_at(
+        &self,
+        now_ms: i64,
+    ) -> arke_remote::RemoteResult<arke_remote::tg::QueueStepOutcome> {
+        self.connect()?.tg_process_upload_queue_once(now_ms)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -519,6 +820,110 @@ mod tests {
         detached.store(true, Ordering::SeqCst);
         drop(rx);
         sub.join().unwrap();
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn remote_proxy_drive_shares_store_and_releases_sqlite_before_logout_wipe() {
+        use arke_remote::tg::{TelegramDrive, TelegramDriveConfig};
+        use arke_remote::tg_ffi::{AuthState, MockTdJson, TdClientConfig};
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let acct_dir = tmp.path().join("shared_acct");
+        #[cfg(windows)]
+        let pipe = format!(r"\\.\pipe\arke-app-tg-proxy-{}", std::process::id());
+        #[cfg(not(windows))]
+        let pipe = tmp.path().join("tg-proxy.sock").display().to_string();
+
+        let mock = Arc::new(MockTdJson::new());
+        let phase = Arc::new(Mutex::new(0u8));
+        let phase_ref = Arc::clone(&phase);
+        mock.set_handler(Arc::new(move |req| {
+            let extra = req["@extra"].clone();
+            let ty = req["@type"].as_str().unwrap_or("");
+            let mut p = phase_ref.lock();
+            let resp = match ty {
+                "setTdlibParameters" | "checkAuthenticationCode" => {
+                    *p = 2;
+                    json!({ "@type": "ok", "@extra": extra })
+                }
+                "getAuthorizationState" => {
+                    if *p >= 2 {
+                        json!({ "@type": "authorizationStateReady", "@extra": extra })
+                    } else {
+                        json!({ "@type": "authorizationStateWaitTdlibParameters", "@extra": extra })
+                    }
+                }
+                "getMe" => json!({
+                    "@type": "user", "@extra": extra, "id": 9,
+                    "first_name": "ProxyUser", "last_name": "", "is_premium": false
+                }),
+                "getChats" => json!({ "@type": "chats", "@extra": extra, "chat_ids": [-100555] }),
+                "getChat" => json!({
+                    "@type": "chat", "@extra": extra, "id": -100555, "title": "ARC Drive",
+                    "type": { "@type": "chatTypeSupergroup", "supergroup_id": 555, "is_channel": true }
+                }),
+                "getSupergroupFullInfo" => json!({
+                    "@type": "supergroupFullInfo", "@extra": extra,
+                    "description": "ARC Drive [arc-drive:v1]"
+                }),
+                "getChatPinnedMessage" => {
+                    json!({ "@type": "error", "@extra": extra, "code": 404, "message": "Not Found" })
+                }
+                "sendMessage" => json!({
+                    "@type": "message", "@extra": extra, "id": 701, "chat_id": -100555, "date": 1_760_000_000,
+                    "content": { "@type": "messageText", "text": { "@type": "formattedText", "text": "{}" } }
+                }),
+                _ => json!({ "@type": "ok", "@extra": extra }),
+            };
+            vec![resp]
+        }));
+
+        let daemon_drive = Arc::new(
+            TelegramDrive::with_transport(
+                Arc::clone(&mock) as Arc<dyn arke_remote::tg_ffi::TdJsonTransport>,
+                TdClientConfig {
+                    request_timeout: Duration::from_millis(200),
+                    receive_poll_secs: 0.01,
+                },
+                TelegramDriveConfig::new(&acct_dir),
+            )
+            .unwrap(),
+        );
+        let backend = Arc::new(StubBackend {
+            pending: AtomicU64::new(0),
+        });
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        daemon.attach_telegram_drive(Arc::clone(&daemon_drive));
+        let server = IpcServer::new(Arc::clone(&daemon), &pipe);
+        let handle = server.spawn_run().unwrap();
+
+        let proxy = Arc::new(DaemonTelegramProxy { endpoint: pipe });
+        let app_drive =
+            TelegramDrive::with_remote_proxy(proxy, TelegramDriveConfig::new(&acct_dir)).unwrap();
+        assert!(app_drive.is_remote_proxy());
+        assert_eq!(app_drive.init_tdlib().unwrap(), AuthState::Ready);
+
+        // App process creates a folder via daemon and immediately observes it via shared SQLite WAL.
+        app_drive.mkdir("/FromProxy").unwrap();
+        assert!(app_drive.stat_node("/FromProxy").unwrap().is_some());
+        assert!(daemon_drive.stat_node("/FromProxy").unwrap().is_some());
+
+        // App process logs out: `app_drive` drops its SQLite handle BEFORE `arke-syncd` wipes `acct_dir`.
+        mock.push_update(json!({
+            "@type": "updateAuthorizationState",
+            "authorization_state": { "@type": "authorizationStateClosed" }
+        }));
+        let summary = app_drive.logout(true).unwrap();
+        assert_eq!(summary.wiped_dir, acct_dir);
+        assert!(!acct_dir.exists());
+
         server.stop();
         daemon.shutdown(Duration::from_secs(1));
         let _ = handle.join();

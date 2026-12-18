@@ -2,6 +2,14 @@
 
 由 `cargo xtask version` 根据 `.changeset/` 中的文件生成；英文版是 [CHANGELOG.md](CHANGELOG.md)。
 
+## 0.14.1 (2026-12-18)
+
+### 修复
+
+- **WinFsp 延迟加载与守护进程启动**：新增 `crates/syncd/build.rs` 调用 `winfsp::build::winfsp_link_delayload()`，将 `WinFspMounter::mount` 改为 `winfsp_init()` 并在 `arke-syncd` 启动时清除 Inno Setup `RedirectionGuard`，修复安装或启动时的 `0xc00004bc` / `0xc0000135` 崩溃
+- **资源管理器扩展覆盖安装 (`arke_shell_ext.dll`)**：升级安装前先将占用中的 `arke_shell_ext.dll` 重命名为 `.old` 备份，并将 `restartreplace`/`uninsrestartdelete` 限制为管理员模式，解决非提权升级时的 `DeleteFile failed; code 5`
+- **TDLib 单进程独占与自动拉起同步进程**：由 `arc-drive.exe` 自动拉起同目录 `arke-syncd.exe`，并通过 IPC 代理 (`TelegramDriveRemote`) 与 SQLite WAL 共享元数据，避免双进程争抢 `td.binlog` 文件锁
+
 ## 0.14.0 (2026-12-17)
 
 ### 新特性

@@ -1303,6 +1303,10 @@ const SHARED_STATE: &[(&str, &str)] = &[
         "workspace/tabghost.rs SHOWN",
         "a tab drag; GPUI refreshes the window on every move of a drag",
     ),
+    (
+        "syncd_bridge.rs SYNCD_LAUNCH_LOCK",
+        "serializes spawning the sibling arke-syncd background process on startup; never drawn",
+    ),
 ];
 
 /// Every static in the app's code outside tests that can change at run time (interior

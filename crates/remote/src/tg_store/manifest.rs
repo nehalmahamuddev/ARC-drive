@@ -147,7 +147,7 @@ pub struct Manifest {
 }
 
 /// Conflict record produced when both devices modified the same file path differently.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeConflict {
     /// Canonical Drive path where both sides diverged.
     pub path: String,

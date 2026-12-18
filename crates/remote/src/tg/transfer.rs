@@ -168,12 +168,16 @@ impl TelegramDrive {
         if self.require_ready().is_err() {
             return Ok(None);
         }
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.thumbnail(&canonical);
+        }
         let Some(msg_id) = node.telegram_message_id.filter(|&id| id > 0) else {
             return Ok(None);
         };
 
+        let client = self.local_client()?;
         let channel = self.ensure_drive_channel()?;
-        let Ok(msg) = self.client.get_message(channel.chat_id, msg_id) else {
+        let Ok(msg) = client.get_message(channel.chat_id, msg_id) else {
             return Ok(None);
         };
         if let Some(thumb_file) = msg.document().and_then(|d| d.thumbnail_file.as_deref()) {
@@ -183,7 +187,7 @@ impl TelegramDrive {
             {
                 Some(p.clone())
             } else {
-                self.client
+                client
                     .download_file(DownloadOptions::full_sync(thumb_file.id))
                     .ok()
                     .and_then(|f| f.local.path)
@@ -300,13 +304,13 @@ impl TelegramDrive {
                 .collect()
         } else {
             let node = self.stat_node(&canonical)?.ok_or(RemoteError::NotFound)?;
-            if !node.is_folder {
-                vec![node]
-            } else {
+            if node.is_folder {
                 self.list_subtree(&canonical)?
                     .into_iter()
                     .filter(|n| !n.is_folder)
                     .collect()
+            } else {
+                vec![node]
             }
         };
 
@@ -420,7 +424,12 @@ impl TelegramDrive {
     /// Updates and persists the per-account Content Cache disk budget in bytes, evicting unpinned
     /// LRU entries immediately if total usage exceeds `max_bytes`.
     pub fn set_content_cache_max_bytes(&self, max_bytes: u64) -> RemoteResult<Vec<PathBuf>> {
-        self.with_store(|store| Ok(store.content_cache().set_max_bytes(max_bytes)?))
+        let evicted =
+            self.with_store(|store| Ok(store.content_cache().set_max_bytes(max_bytes)?))?;
+        if let Some(proxy) = self.remote_proxy() {
+            let _ = proxy.set_content_cache_budget(max_bytes);
+        }
+        Ok(evicted)
     }
 
     /// Returns `true` when `drive_path`'s bytes are already present on disk in the `Content Cache`
@@ -510,6 +519,9 @@ impl TelegramDrive {
     /// Deterministic timestamp variant of [`Self::mkdir`] for testing.
     pub fn mkdir_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<()> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.mkdir_at(drive_path, now_ms);
+        }
         let canonical = normalize_non_root_path(drive_path)?;
         reject_virtual_trash_path(&canonical)?;
         self.with_store(|store| {
@@ -528,6 +540,9 @@ impl TelegramDrive {
     /// Deterministic timestamp variant of [`Self::rename`] for testing.
     pub fn rename_at(&self, from_path: &str, to_path: &str, now_ms: i64) -> RemoteResult<()> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.rename_at(from_path, to_path, now_ms);
+        }
         let from = normalize_non_root_path(from_path)?;
         let to = normalize_non_root_path(to_path)?;
         reject_virtual_trash_path(&from)?;
@@ -550,6 +565,9 @@ impl TelegramDrive {
     /// Deterministic timestamp variant of [`Self::move_to_trash`] for testing.
     pub fn move_to_trash_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<Vec<TrashEntry>> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.move_to_trash_at(drive_path, now_ms);
+        }
         let canonical = normalize_non_root_path(drive_path)?;
         reject_virtual_trash_path(&canonical)?;
         let trashed =
@@ -576,6 +594,9 @@ impl TelegramDrive {
         now_ms: i64,
     ) -> RemoteResult<DriveNode> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.restore_from_trash_at(trash_id, target_path_override, now_ms);
+        }
         if let Some(override_path) = target_path_override {
             let norm = normalize_non_root_path(override_path)?;
             reject_virtual_trash_path(&norm)?;
@@ -602,6 +623,9 @@ impl TelegramDrive {
         now_ms: i64,
     ) -> RemoteResult<Vec<i64>> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.permanently_delete_trash_entry_at(trash_id, now_ms);
+        }
         let channel = self.ensure_drive_channel()?;
         let unreferenced = self.with_store(|store| {
             Ok(store
@@ -622,6 +646,9 @@ impl TelegramDrive {
     /// Deterministic timestamp variant of [`Self::empty_trash`] for testing.
     pub fn empty_trash_at(&self, now_ms: i64) -> RemoteResult<Vec<i64>> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.empty_trash_at(now_ms);
+        }
         let channel = self.ensure_drive_channel()?;
         let unreferenced = self.with_store(|store| Ok(store.metadata().empty_trash(now_ms)?))?;
         self.delete_unreferenced_messages(channel.chat_id, &unreferenced)?;
@@ -643,6 +670,9 @@ impl TelegramDrive {
         retention_ms: i64,
     ) -> RemoteResult<crate::tg::TrashPurgeReport> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.purge_expired_trash_at(now_ms, retention_ms);
+        }
         let channel = self.ensure_drive_channel()?;
         let cutoff_ms = now_ms.saturating_sub(retention_ms);
         let summary = self
@@ -672,6 +702,9 @@ impl TelegramDrive {
     /// Deterministic timestamp variant of [`Self::permanent_delete`] for testing.
     pub fn permanent_delete_at(&self, drive_path: &str, now_ms: i64) -> RemoteResult<Vec<i64>> {
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.permanent_delete_at(drive_path, now_ms);
+        }
         let canonical = normalize_non_root_path(drive_path)?;
         reject_virtual_trash_path(&canonical)?;
         let channel = self.ensure_drive_channel()?;
@@ -997,6 +1030,9 @@ impl TelegramDrive {
             let _ = self.cancel_upload_job(job_id);
             return Err(RemoteError::Cancelled);
         }
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.process_upload_job(job_id, observer);
+        }
         let Some(job) =
             self.with_store(|store| Ok(store.upload_queue().claim_job(job_id, now_ms)?))?
         else {
@@ -1011,6 +1047,9 @@ impl TelegramDrive {
     pub fn process_upload_queue_once_at(&self, now_ms: i64) -> RemoteResult<QueueStepOutcome> {
         if !self.is_online() {
             return Ok(QueueStepOutcome::Offline);
+        }
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.process_upload_queue_once_at(now_ms);
         }
 
         let Some(job) =
@@ -1098,10 +1137,6 @@ impl TelegramDrive {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal claimed upload job completion helper"
-    )]
     fn finish_claimed_upload_job(
         &self,
         job: &UploadJob,
@@ -1215,6 +1250,43 @@ impl TelegramDrive {
         }
 
         let now_ms = now_epoch_ms();
+        if let Some(proxy) = self.remote_proxy() {
+            let job = self.enqueue_upload_at(
+                EnqueueUpload {
+                    local_source_path: staging_path.clone(),
+                    target_drive_path: canonical,
+                    collision_policy: CollisionPolicy::Replace,
+                    is_live_edit: false,
+                },
+                now_ms,
+            )?;
+            if !self.is_online() {
+                return Ok(());
+            }
+            let step = proxy.process_upload_job(job.id, None);
+            return match step {
+                Ok(
+                    QueueStepOutcome::Empty
+                    | QueueStepOutcome::Skipped { .. }
+                    | QueueStepOutcome::Uploaded { .. },
+                ) => {
+                    let _ = fs::remove_file(&staging_path);
+                    let _ = self.maybe_flush_manifest_at(now_ms);
+                    Ok(())
+                }
+                Ok(QueueStepOutcome::Offline | QueueStepOutcome::DeferredRetry { .. }) => Ok(()),
+                Ok(QueueStepOutcome::RejectedTooLarge { size, limit, .. }) => {
+                    let _ = fs::remove_file(&staging_path);
+                    Err(RemoteError::Server(format!(
+                        "file size {size} exceeds Telegram limit {limit}"
+                    )))
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&staging_path);
+                    Err(err)
+                }
+            };
+        }
         if !self.is_online() {
             let _ = self.enqueue_upload_at(
                 EnqueueUpload {
@@ -1300,9 +1372,13 @@ impl TelegramDrive {
 
         // 2. Cache miss requires an active connection to Telegram.
         self.require_ready()?;
+        if let Some(proxy) = self.remote_proxy() {
+            return proxy.fetch_to_cache(&node.path, u64::MAX);
+        }
+        let client = self.local_client()?;
         let channel = self.ensure_drive_channel()?;
 
-        let msg = match self.client.get_message(channel.chat_id, msg_id) {
+        let msg = match client.get_message(channel.chat_id, msg_id) {
             Ok(msg) => msg,
             Err(err) if is_deleted_message_error(&err) => {
                 return Err(RemoteError::Server(format!(
@@ -1326,9 +1402,7 @@ impl TelegramDrive {
         {
             path.clone()
         } else {
-            let td_file = self
-                .client
-                .download_file(DownloadOptions::full_sync(doc.file.id))?;
+            let td_file = client.download_file(DownloadOptions::full_sync(doc.file.id))?;
             td_file.local.path.ok_or_else(|| {
                 RemoteError::Server(format!(
                     "TDLib downloadFile did not return a local path for '{}'",
@@ -1350,10 +1424,6 @@ impl TelegramDrive {
         Ok(put.path)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "upload pipeline needs source, destination, metadata, edit flag, timestamp, and optional progress observer"
-    )]
     fn execute_dedup_or_upload(
         &self,
         local_source_path: &Path,
@@ -1403,14 +1473,15 @@ impl TelegramDrive {
 
             let req =
                 UploadDocumentRequest::new(channel.chat_id, local_source_path, file_size, caption);
-            let sent = self
-                .client
-                .send_document_with_progress(&req, observer)
-                .map_err(|err| match err {
-                    TdError::Cancelled => UploadFailure::Cancelled,
-                    err if err.is_retryable() => UploadFailure::Retryable(err),
-                    err => UploadFailure::Fatal(err.into()),
-                })?;
+            let client = self.local_client().map_err(UploadFailure::Fatal)?;
+            let sent =
+                client
+                    .send_document_with_progress(&req, observer)
+                    .map_err(|err| match err {
+                        TdError::Cancelled => UploadFailure::Cancelled,
+                        err if err.is_retryable() => UploadFailure::Retryable(err),
+                        err => UploadFailure::Fatal(err.into()),
+                    })?;
             let remote_id = sent
                 .document()
                 .map_or_else(|| format!("msg_{}", sent.id), document_file_id);
@@ -1475,7 +1546,8 @@ impl TelegramDrive {
         if real_ids.is_empty() {
             return Ok(());
         }
-        self.retry_flood_wait(|| self.client.delete_messages(chat_id, &real_ids, true))
+        let client = self.local_client()?;
+        self.retry_flood_wait(|| client.delete_messages(chat_id, &real_ids, true))
     }
 
     fn cleanup_if_staged(&self, path: &Path) {

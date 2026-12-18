@@ -161,6 +161,9 @@ impl IpcServer {
                 self.serve_subscription(stream)?;
                 return Ok(true);
             }
+            Request::TgProcessUploadJob { job_id } => {
+                self.serve_upload_job(stream, job_id)?;
+            }
             other => {
                 let reply = self.handle_unary_request(other);
                 write_reply(stream, &reply)?;
@@ -224,10 +227,173 @@ impl IpcServer {
                 self.daemon
                     .register_sync_folder(&local_path, remote_path.as_deref()),
             ),
-            Request::Hello { .. } | Request::Subscribe | Request::Shutdown => {
+            Request::Hello { .. }
+            | Request::Subscribe
+            | Request::Shutdown
+            | Request::TgProcessUploadJob { .. } => {
                 Reply::Error("unexpected control request".to_owned())
             }
+            other => self.handle_tg_request(other),
         }
+    }
+
+    fn handle_tg_request(&self, req: Request) -> Reply {
+        match req {
+            Request::TgReloadTdlib { .. }
+            | Request::TgRemoteState
+            | Request::TgInitTdlib
+            | Request::TgRefreshAuthState
+            | Request::TgSubmitPhoneNumber { .. }
+            | Request::TgSubmitAuthCode { .. }
+            | Request::TgSubmit2faPassword { .. }
+            | Request::TgRequestQrLogin
+            | Request::TgPollAuthState { .. }
+            | Request::TgRefreshProfile
+            | Request::TgLogout { .. }
+            | Request::TgSetOnline { .. }
+            | Request::TgEnsureDriveChannel => self.handle_tg_auth_request(req),
+            other => self.handle_tg_drive_request(other),
+        }
+    }
+
+    fn handle_tg_auth_request(&self, req: Request) -> Reply {
+        match req {
+            Request::TgReloadTdlib { tdlib_dir } => {
+                map_tg_ack(self.daemon.tg_reload_tdlib(tdlib_dir.as_deref()))
+            }
+            Request::TgRemoteState => {
+                map_tg_reply(self.daemon.tg_remote_state(), Reply::TgDriveState)
+            }
+            Request::TgInitTdlib => map_tg_reply(self.daemon.tg_init_tdlib(), Reply::TgDriveState),
+            Request::TgRefreshAuthState => {
+                map_tg_reply(self.daemon.tg_refresh_auth_state(), Reply::TgDriveState)
+            }
+            Request::TgSubmitPhoneNumber { phone_number } => map_tg_reply(
+                self.daemon.tg_submit_phone_number(&phone_number),
+                Reply::TgDriveState,
+            ),
+            Request::TgSubmitAuthCode { code } => {
+                map_tg_reply(self.daemon.tg_submit_auth_code(&code), Reply::TgDriveState)
+            }
+            Request::TgSubmit2faPassword { password } => map_tg_reply(
+                self.daemon.tg_submit_2fa_password(&password),
+                Reply::TgDriveState,
+            ),
+            Request::TgRequestQrLogin => {
+                map_tg_reply(self.daemon.tg_request_qr_login(), Reply::TgQrLink)
+            }
+            Request::TgPollAuthState { timeout_ms } => map_tg_reply(
+                self.daemon.tg_poll_auth_state(timeout_ms),
+                Reply::TgDriveState,
+            ),
+            Request::TgRefreshProfile => {
+                map_tg_reply(self.daemon.tg_refresh_profile(), Reply::TgProfile)
+            }
+            Request::TgLogout { force } => {
+                map_tg_reply(self.daemon.tg_logout(force), Reply::TgLogoutSummary)
+            }
+            Request::TgSetOnline { online } => map_tg_ack(self.daemon.tg_set_online(online)),
+            Request::TgEnsureDriveChannel => {
+                map_tg_reply(self.daemon.tg_ensure_drive_channel(), Reply::TgChannel)
+            }
+            _ => Reply::Error("unexpected auth request".to_owned()),
+        }
+    }
+
+    fn handle_tg_drive_request(&self, req: Request) -> Reply {
+        match req {
+            Request::TgSync { now_ms } => {
+                map_tg_reply(self.daemon.tg_sync(now_ms), Reply::TgSyncReport)
+            }
+            Request::TgSyncInbox { now_ms } => {
+                map_tg_reply(self.daemon.tg_sync_inbox(now_ms), Reply::TgCount)
+            }
+            Request::TgReconcileMissingMessage { drive_path, now_ms } => map_tg_reply(
+                self.daemon
+                    .tg_reconcile_missing_message(&drive_path, now_ms),
+                Reply::TgBool,
+            ),
+            Request::TgMaybeFlushManifest { now_ms } => map_tg_reply(
+                self.daemon.tg_maybe_flush_manifest(now_ms),
+                Reply::TgMaybeManifestFlush,
+            ),
+            Request::TgFlushManifestNow { now_ms } => map_tg_reply(
+                self.daemon.tg_flush_manifest_now(now_ms),
+                Reply::TgManifestFlush,
+            ),
+            Request::TgThumbnail { drive_path } => {
+                map_tg_reply(self.daemon.tg_thumbnail(&drive_path), Reply::TgThumbnail)
+            }
+            Request::TgFetchToCache { drive_path, max } => map_tg_reply(
+                self.daemon.tg_fetch_to_cache(&drive_path, max),
+                Reply::TgPath,
+            ),
+            Request::TgMkdir { drive_path, now_ms } => {
+                map_tg_ack(self.daemon.tg_mkdir(&drive_path, now_ms))
+            }
+            Request::TgRename {
+                from_path,
+                to_path,
+                now_ms,
+            } => map_tg_ack(self.daemon.tg_rename(&from_path, &to_path, now_ms)),
+            Request::TgMoveToTrash { drive_path, now_ms } => map_tg_reply(
+                self.daemon.tg_move_to_trash(&drive_path, now_ms),
+                Reply::TgTrashList,
+            ),
+            Request::TgRestoreFromTrash {
+                trash_id,
+                target_path_override,
+                now_ms,
+            } => map_tg_reply(
+                self.daemon.tg_restore_from_trash(
+                    &trash_id,
+                    target_path_override.as_deref(),
+                    now_ms,
+                ),
+                Reply::TgDriveNode,
+            ),
+            Request::TgPermanentlyDeleteTrashEntry { trash_id, now_ms } => map_tg_reply(
+                self.daemon
+                    .tg_permanently_delete_trash_entry(&trash_id, now_ms),
+                Reply::TgDeletedIds,
+            ),
+            Request::TgEmptyTrash { now_ms } => {
+                map_tg_reply(self.daemon.tg_empty_trash(now_ms), Reply::TgDeletedIds)
+            }
+            Request::TgPurgeExpiredTrash {
+                now_ms,
+                retention_ms,
+            } => map_tg_reply(
+                self.daemon.tg_purge_expired_trash(now_ms, retention_ms),
+                Reply::TgTrashPurge,
+            ),
+            Request::TgPermanentDelete { drive_path, now_ms } => map_tg_reply(
+                self.daemon.tg_permanent_delete(&drive_path, now_ms),
+                Reply::TgDeletedIds,
+            ),
+            Request::TgSetForegroundUpload { active } => {
+                map_tg_ack(self.daemon.tg_set_foreground_upload(active))
+            }
+            Request::TgCancelUpload { job_id } => map_tg_ack(self.daemon.tg_cancel_upload(job_id)),
+            Request::TgProcessUploadQueueOnce { now_ms } => map_tg_reply(
+                self.daemon.tg_process_upload_queue_once(now_ms),
+                Reply::TgQueueStep,
+            ),
+            _ => Reply::Error("unexpected control request".to_owned()),
+        }
+    }
+
+    fn serve_upload_job<S: ClientStream>(&self, stream: &mut S, job_id: i64) -> io::Result<()> {
+        let locked = parking_lot::Mutex::new(stream);
+        let final_res = self
+            .daemon
+            .tg_process_upload_job(job_id, &|uploaded, total| {
+                let mut guard = locked.lock();
+                let _ = write_reply(&mut **guard, &Reply::TgUploadProgress { uploaded, total });
+            });
+        let reply = map_tg_reply(final_res, Reply::TgQueueStep);
+        let mut guard = locked.lock();
+        write_reply(&mut **guard, &reply)
     }
 
     fn serve_subscription<S: ClientStream>(&self, stream: &mut S) -> io::Result<()> {
@@ -268,7 +434,21 @@ fn ack_or_error(res: Result<(), crate::daemon::SyncError>) -> Reply {
     }
 }
 
-trait ClientStream: Read + Write {
+fn map_tg_ack(res: Result<(), crate::proto::RemoteRpcError>) -> Reply {
+    match res {
+        Ok(()) => Reply::Ack,
+        Err(err) => Reply::RemoteError(err),
+    }
+}
+
+fn map_tg_reply<T>(res: Result<T, crate::proto::RemoteRpcError>, ok: fn(T) -> Reply) -> Reply {
+    match res {
+        Ok(val) => ok(val),
+        Err(err) => Reply::RemoteError(err),
+    }
+}
+
+trait ClientStream: Read + Write + Send {
     fn verify_peer(&self) -> io::Result<()>;
     fn peer_gone(&self) -> bool;
 }
@@ -2212,6 +2392,163 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(daemon.error_logs().len(), 1);
         daemon.shutdown(Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end auth, mkdir, and streaming upload IPC test"
+    )]
+    fn tg_ipc_auth_mkdir_and_streaming_upload_roundtrip() -> io::Result<()> {
+        use std::sync::atomic::AtomicU64;
+
+        use arke_remote::tg::{QueueStepOutcome, TelegramDrive, TelegramDriveConfig};
+        use arke_remote::tg_ffi::{AuthState, MockTdJson, TdClientConfig, UploadProgressObserver};
+        use arke_remote::tg_store::{CollisionPolicy, EnqueueUpload};
+
+        struct RecordingObserver(AtomicU64, AtomicBool);
+        impl UploadProgressObserver for RecordingObserver {
+            fn on_progress(&self, uploaded: u64, _total: u64) {
+                self.0.store(uploaded, Ordering::SeqCst);
+            }
+            fn is_cancelled(&self) -> bool {
+                self.1.load(Ordering::SeqCst)
+            }
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let mock = Arc::new(MockTdJson::new());
+        let auth_phase = Arc::new(parking_lot::Mutex::new(0u8));
+        let phase_ref = Arc::clone(&auth_phase);
+        mock.set_handler(Arc::new(move |req| {
+            let extra = req["@extra"].clone();
+            let ty = req["@type"].as_str().unwrap_or("");
+            let mut p = phase_ref.lock();
+            let reply = match ty {
+                "setTdlibParameters" | "setAuthenticationPhoneNumber" | "checkAuthenticationCode" => {
+                    *p = (*p + 1).min(3);
+                    serde_json::json!({ "@type": "ok", "@extra": extra })
+                }
+                "getAuthorizationState" => match *p {
+                    0 => serde_json::json!({ "@type": "authorizationStateWaitTdlibParameters", "@extra": extra }),
+                    1 => serde_json::json!({ "@type": "authorizationStateWaitPhoneNumber", "@extra": extra }),
+                    2 => serde_json::json!({ "@type": "authorizationStateWaitCode", "@extra": extra }),
+                    _ => serde_json::json!({ "@type": "authorizationStateReady", "@extra": extra }),
+                },
+                "getMe" => serde_json::json!({
+                    "@type": "user", "@extra": extra, "id": 11,
+                    "first_name": "Nehal", "last_name": "", "is_premium": false
+                }),
+                "getChats" => serde_json::json!({ "@type": "chats", "@extra": extra, "chat_ids": [-100555] }),
+                "getChat" => serde_json::json!({
+                    "@type": "chat", "@extra": extra, "id": -100555, "title": "ARC Drive",
+                    "type": { "@type": "chatTypeSupergroup", "supergroup_id": 555, "is_channel": true }
+                }),
+                "getSupergroupFullInfo" => serde_json::json!({
+                    "@type": "supergroupFullInfo", "@extra": extra,
+                    "description": "ARC Drive [arc-drive:v1]"
+                }),
+                "getChatPinnedMessage" => serde_json::json!({ "@type": "error", "@extra": extra, "code": 404, "message": "Not Found" }),
+                "sendMessage" => {
+                    let is_doc = req["input_message_content"]["@type"] == "inputMessageDocument";
+                    serde_json::json!({
+                        "@type": "message", "@extra": extra, "id": 701, "chat_id": -100555, "date": 1_760_000_000,
+                        "content": if is_doc {
+                            serde_json::json!({
+                                "@type": "messageDocument",
+                                "document": {
+                                    "@type": "document",
+                                    "file_name": "hello.txt",
+                                    "mime_type": "text/plain",
+                                    "document": {
+                                        "@type": "file", "id": 1, "size": 5, "expected_size": 5,
+                                        "local": { "@type": "localFile", "is_downloading_completed": false },
+                                        "remote": { "@type": "remoteFile", "id": "rf_1", "unique_id": "ru_1", "is_uploading_completed": true, "uploaded_size": 5 }
+                                    }
+                                },
+                                "caption": { "@type": "formattedText", "text": "" }
+                            })
+                        } else {
+                            serde_json::json!({ "@type": "messageText", "text": { "@type": "formattedText", "text": "{}" } })
+                        }
+                    })
+                }
+                _ => serde_json::json!({ "@type": "ok", "@extra": extra }),
+            };
+            vec![reply]
+        }));
+
+        let drive = Arc::new(
+            TelegramDrive::with_transport(
+                mock,
+                TdClientConfig {
+                    request_timeout: Duration::from_millis(200),
+                    receive_poll_secs: 0.01,
+                },
+                TelegramDriveConfig::new(tmp.path().join("acct")),
+            )
+            .map_err(io::Error::other)?,
+        );
+        let ep = unique_endpoint("tg_ipc_roundtrip")?;
+        let backend = TestBackend::new(0);
+        let daemon = SyncDaemon::start(
+            Arc::clone(&backend) as Arc<dyn SyncBackend>,
+            Duration::from_millis(50),
+        );
+        daemon.attach_telegram_drive(Arc::clone(&drive));
+        let server = IpcServer::new(Arc::clone(&daemon), &ep.endpoint);
+        let handle = server.spawn_run()?;
+
+        let mut client = SyncClient::connect(&ep.endpoint, Duration::from_secs(2))?;
+        assert_eq!(
+            client.tg_init_tdlib().map_err(io::Error::other)?.auth_state,
+            AuthState::WaitPhoneNumber
+        );
+        assert!(matches!(
+            client
+                .tg_submit_phone_number("+1555")
+                .map_err(io::Error::other)?
+                .auth_state,
+            AuthState::WaitCode { .. }
+        ));
+        assert_eq!(
+            client
+                .tg_submit_auth_code("12345")
+                .map_err(io::Error::other)?
+                .auth_state,
+            AuthState::Ready
+        );
+
+        client
+            .tg_mkdir("/Docs", 1_760_000_000_000)
+            .map_err(io::Error::other)?;
+        assert!(
+            drive
+                .stat_node("/Docs")
+                .map_err(io::Error::other)?
+                .is_some()
+        );
+
+        let src = tmp.path().join("hello.txt");
+        std::fs::write(&src, b"hello")?;
+        let job = drive
+            .enqueue_upload(EnqueueUpload {
+                local_source_path: src,
+                target_drive_path: "/Docs/hello.txt".to_owned(),
+                collision_policy: CollisionPolicy::Replace,
+                is_live_edit: false,
+            })
+            .map_err(io::Error::other)?;
+        let obs = RecordingObserver(AtomicU64::new(0), AtomicBool::new(false));
+        let step = client
+            .tg_process_upload_job(job.id, Some(&obs), || {})
+            .map_err(io::Error::other)?;
+        assert!(matches!(step, QueueStepOutcome::Uploaded { .. }));
+
+        server.stop();
+        daemon.shutdown(Duration::from_secs(1));
+        let _ = handle.join();
         Ok(())
     }
 }

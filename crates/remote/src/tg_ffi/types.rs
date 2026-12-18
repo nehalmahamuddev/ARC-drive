@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::tg_ffi::error::{TdError, TdResult, max_file_size};
@@ -76,7 +77,7 @@ impl TdlibParameters {
 }
 
 /// Current state of TDLib's authorization state machine (`AuthorizationState`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthState {
     /// Waiting for `setTdlibParameters`.
     WaitTdlibParameters,
@@ -172,7 +173,7 @@ impl AuthState {
 }
 
 /// Authenticated Telegram user profile returned by `getMe`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserProfile {
     /// Unique Telegram user ID.
     pub id: i64,
@@ -262,7 +263,7 @@ impl UserProfile {
 }
 
 /// Discovered or newly created private Drive Channel (`ARC Drive`, ADR-0001).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveChannel {
     /// TDLib chat ID for sending, pinning, reading history, and deleting messages.
     pub chat_id: i64,

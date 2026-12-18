@@ -569,9 +569,14 @@ struct DaemonInner {
     error_logs: VecDeque<ErrorLogEntry>,
 }
 
+type TdlibReloadHook = Arc<dyn Fn(Option<&Path>) -> Result<(), String> + Send + Sync>;
+
 /// Owns the single-account background sync loop and broadcasts live status updates to IPC clients.
 pub struct SyncDaemon {
-    backend: Arc<dyn SyncBackend>,
+    backend: parking_lot::RwLock<Arc<dyn SyncBackend>>,
+    telegram_drive: parking_lot::RwLock<Option<Arc<TelegramDrive>>>,
+    reload_hook: Mutex<Option<TdlibReloadHook>>,
+    active_upload_cancels: Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>,
     safety_guard: Arc<SafetyGuard>,
     vfs: Mutex<Option<Arc<ArcDriveVfs>>>,
     mount: Mutex<Option<Arc<MountManager>>>,
@@ -631,7 +636,10 @@ impl SyncDaemon {
         let (cmd_tx, cmd_rx) = flume::unbounded();
         let safety_guard = SafetyGuard::with_defaults(None);
         let daemon = Arc::new(Self {
-            backend,
+            backend: parking_lot::RwLock::new(backend),
+            telegram_drive: parking_lot::RwLock::new(None),
+            reload_hook: Mutex::new(None),
+            active_upload_cancels: Mutex::new(std::collections::HashMap::new()),
             safety_guard: Arc::clone(&safety_guard),
             vfs: Mutex::new(None),
             mount: Mutex::new(None),
@@ -672,9 +680,40 @@ impl SyncDaemon {
         daemon
     }
 
+    fn current_backend(&self) -> Arc<dyn SyncBackend> {
+        Arc::clone(&self.backend.read())
+    }
+
+    /// Attaches the process-owned [`TelegramDrive`] so IPC clients can drive auth and transfers
+    /// without opening a competing TDLib (`td.binlog`) lock.
+    pub fn attach_telegram_drive(&self, drive: Arc<TelegramDrive>) {
+        *self.telegram_drive.write() = Some(drive);
+    }
+
+    /// Returns the attached [`TelegramDrive`], if initialized.
+    pub fn telegram_drive(&self) -> Option<Arc<TelegramDrive>> {
+        self.telegram_drive.read().as_ref().map(Arc::clone)
+    }
+
+    /// Replaces the active [`SyncBackend`] (for instance after lazy TDLib download or logout)
+    /// and wakes the sync loop immediately.
+    pub fn swap_backend(&self, backend: Arc<dyn SyncBackend>) {
+        *self.backend.write() = backend;
+        self.refresh_status(ErrorUpdate::Keep);
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+    }
+
+    /// Registers a factory callback invoked on `TgReloadTdlib` / post-logout reset.
+    pub fn set_tdlib_reload_hook<F>(&self, hook: F)
+    where
+        F: Fn(Option<&Path>) -> Result<(), String> + Send + Sync + 'static,
+    {
+        *self.reload_hook.lock() = Some(Arc::new(hook));
+    }
+
     /// Returns the latest [`DaemonStatus`] snapshot merged with live transfer telemetry.
     pub fn status(&self) -> DaemonStatus {
-        let telemetry = self.backend.transfer_telemetry();
+        let telemetry = self.current_backend().transfer_telemetry();
         let mut status = self.inner.lock().status.clone();
         status.active_transfers = telemetry.active_transfers;
         status.upload_bytes_per_sec = telemetry.upload_bytes_per_sec;
@@ -712,7 +751,7 @@ impl SyncDaemon {
 
     /// Updates and persists the `Content Cache` maximum disk budget in bytes.
     pub fn set_cache_budget(&self, max_bytes: u64) -> Result<(), SyncError> {
-        self.backend.set_cache_budget(max_bytes)
+        self.current_backend().set_cache_budget(max_bytes)
     }
 
     /// Downloads and pins `drive_path` (or a local/Smart-Synced file or folder path) in the
@@ -738,7 +777,7 @@ impl SyncDaemon {
                 "path '{drive_path}' is not a valid ARC Drive path or connected local sync folder"
             ))
         })?;
-        self.backend.pin_to_device(&resolved)
+        self.current_backend().pin_to_device(&resolved)
     }
 
     /// Evicts `drive_path` from the `Content Cache` (`Free up space`), or transitions a connected
@@ -772,7 +811,7 @@ impl SyncDaemon {
                     "path '{drive_path}' is not a valid ARC Drive path or connected local sync folder"
                 ))
             })?;
-            return self.backend.free_up_space(&canonical);
+            return self.current_backend().free_up_space(&canonical);
         };
 
         let folder_sync = self.folder_sync.lock().clone();
@@ -1055,7 +1094,7 @@ impl SyncDaemon {
         else {
             return ShellItemState::default();
         };
-        let drive_status = self.backend.drive_path_sync_status(&drive_path);
+        let drive_status = self.current_backend().drive_path_sync_status(&drive_path);
         let is_folder = match drive_status.presence {
             DriveNodePresence::Folder { .. } => true,
             DriveNodePresence::File { .. } => false,
@@ -1102,7 +1141,7 @@ impl SyncDaemon {
         };
         let folder_key = normalize_local_path_key(&folder.local_path);
         let is_folder_root = norm_input == folder_key;
-        let drive_status = self.backend.drive_path_sync_status(&drive_path);
+        let drive_status = self.current_backend().drive_path_sync_status(&drive_path);
         let is_folder = if is_folder_root {
             true
         } else {
@@ -1386,7 +1425,9 @@ impl SyncDaemon {
                         "sync is paused; resume sync before retrying failed uploads".to_owned(),
                     ));
                 }
-                let _ = self.backend.retry_failed_uploads(entry.path.as_deref())?;
+                let _ = self
+                    .current_backend()
+                    .retry_failed_uploads(entry.path.as_deref())?;
                 self.clear_error_log(Some(id));
                 let _ = self.cmd_tx.send(LoopCmd::Wake);
                 Ok(())
@@ -1435,7 +1476,7 @@ impl SyncDaemon {
             return;
         }
         let is_signed_in = matches!(
-            self.backend.connection_state(),
+            self.current_backend().connection_state(),
             ConnectionState::Connected { .. }
                 | ConnectionState::Offline {
                     has_cached_session: true,
@@ -1645,7 +1686,7 @@ impl SyncDaemon {
                     if due_for_sweep {
                         self.run_trash_sweep(&mut last_trash_sweep);
                     }
-                    let tick_res = self.backend.tick_sync(&self.paused);
+                    let tick_res = self.current_backend().tick_sync(&self.paused);
                     // Authentication may have just completed inside this tick: mount right away
                     // instead of waiting for the next one.
                     self.maybe_auto_mount_if_signed_in();
@@ -1653,7 +1694,7 @@ impl SyncDaemon {
                     if let Some(fs_mgr) = fs_mgr {
                         let report = fs_mgr.sync_once(true);
                         if report.uploaded > 0 {
-                            let _ = self.backend.tick_sync(&self.paused);
+                            let _ = self.current_backend().tick_sync(&self.paused);
                         }
                     }
                     match tick_res {
@@ -1709,7 +1750,7 @@ impl SyncDaemon {
             return tick.min(WRITEBACK_POLL_TICK);
         }
         let has_active_telemetry = {
-            let t = self.backend.transfer_telemetry();
+            let t = self.current_backend().transfer_telemetry();
             let st = &self.inner.lock().status;
             t.active_transfers > 0
                 || t.upload_bytes_per_sec > 0
@@ -1751,7 +1792,7 @@ impl SyncDaemon {
     }
 
     fn run_trash_sweep(&self, last_trash_sweep: &mut Option<Instant>) {
-        match self.backend.purge_expired_trash() {
+        match self.current_backend().purge_expired_trash() {
             Ok(TrashSweepOutcome::Completed { purged }) => {
                 *last_trash_sweep = Some(Instant::now());
                 if purged > 0 {
@@ -1782,7 +1823,7 @@ impl SyncDaemon {
         if let Some(wb) = wb {
             let _ = wb.flush_due();
         }
-        if let Err(err) = self.backend.flush_manifest() {
+        if let Err(err) = self.current_backend().flush_manifest() {
             log::warn!("arke-syncd manifest flush on shutdown failed: {err}");
         }
         self.broadcast(DaemonEvent::ShuttingDown);
@@ -1790,9 +1831,10 @@ impl SyncDaemon {
     }
 
     fn refresh_status(&self, error_update: ErrorUpdate) {
-        let connection = self.backend.connection_state();
-        let pending_uploads = self.backend.pending_uploads();
-        let telemetry = self.backend.transfer_telemetry();
+        let backend = self.current_backend();
+        let connection = backend.connection_state();
+        let pending_uploads = backend.pending_uploads();
+        let telemetry = backend.transfer_telemetry();
         let paused = self.paused.load(Ordering::SeqCst);
         let mounted_drive = self
             .mount
@@ -1915,6 +1957,516 @@ fn is_unc_network_path(raw: &str) -> bool {
         return false;
     }
     trimmed.starts_with(r"\\")
+}
+
+struct SyncdUploadObserver<'a> {
+    cancelled: &'a AtomicBool,
+    on_progress: &'a (dyn Fn(u64, u64) + Send + Sync),
+}
+
+impl arke_remote::tg_ffi::UploadProgressObserver for SyncdUploadObserver<'_> {
+    fn on_progress(&self, uploaded: u64, total: u64) {
+        (self.on_progress)(uploaded, total);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+struct ActiveUploadCancelGuard<'a> {
+    map: &'a Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>,
+    job_id: i64,
+}
+
+impl Drop for ActiveUploadCancelGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.map.lock().remove(&self.job_id);
+    }
+}
+
+impl SyncDaemon {
+    fn require_telegram_drive(&self) -> Result<Arc<TelegramDrive>, crate::proto::RemoteRpcError> {
+        if let Some(drive) = self.telegram_drive() {
+            return Ok(drive);
+        }
+        self.tg_reload_tdlib(None)?;
+        self.telegram_drive().ok_or_else(|| {
+            crate::proto::RemoteRpcError::Server(
+                "Telegram Drive is not initialized in arke-syncd".to_owned(),
+            )
+        })
+    }
+
+    fn drive_state_snapshot(drive: &TelegramDrive) -> arke_remote::tg::RemoteDriveState {
+        arke_remote::tg::RemoteDriveState {
+            auth_state: drive.auth_state(),
+            user_profile: drive.user_profile(),
+            drive_channel: drive.drive_channel(),
+            is_online: drive.is_online(),
+            is_premium: drive.is_premium(),
+            max_file_size: drive.max_file_size(),
+        }
+    }
+
+    fn notify_auth_transition(&self, drive: &TelegramDrive) {
+        if drive.auth_state() == AuthState::Ready {
+            self.refresh_status(ErrorUpdate::ClearTransient);
+            let _ = self.cmd_tx.send(LoopCmd::Wake);
+        }
+    }
+
+    /// Reloads TDLib (optionally checking `tdlib_dir`) when onboarding installs `tdjson.dll`.
+    pub fn tg_reload_tdlib(
+        &self,
+        tdlib_dir: Option<&str>,
+    ) -> Result<(), crate::proto::RemoteRpcError> {
+        let hook = self.reload_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(tdlib_dir.map(Path::new)).map_err(crate::proto::RemoteRpcError::Server)?;
+            self.refresh_status(ErrorUpdate::Keep);
+            let _ = self.cmd_tx.send(LoopCmd::Wake);
+            return Ok(());
+        }
+        if self.telegram_drive().is_some() {
+            Ok(())
+        } else {
+            Err(crate::proto::RemoteRpcError::Server(
+                "TDLib reload is not available in this arke-syncd mode".to_owned(),
+            ))
+        }
+    }
+
+    /// Returns a snapshot of TDLib auth/profile/channel runtime state.
+    pub fn tg_remote_state(
+        &self,
+    ) -> Result<arke_remote::tg::RemoteDriveState, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        Ok(Self::drive_state_snapshot(&drive))
+    }
+
+    /// Initializes TDLib parameters and returns updated [`arke_remote::tg::RemoteDriveState`].
+    pub fn tg_init_tdlib(
+        &self,
+    ) -> Result<arke_remote::tg::RemoteDriveState, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .init_tdlib()
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))?;
+        self.notify_auth_transition(&drive);
+        Ok(Self::drive_state_snapshot(&drive))
+    }
+
+    /// Refreshes TDLib authorization state and profile.
+    pub fn tg_refresh_auth_state(
+        &self,
+    ) -> Result<arke_remote::tg::RemoteDriveState, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .refresh_auth_state()
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))?;
+        self.notify_auth_transition(&drive);
+        Ok(Self::drive_state_snapshot(&drive))
+    }
+
+    /// Submits the phone number for OTP login.
+    pub fn tg_submit_phone_number(
+        &self,
+        phone_number: &str,
+    ) -> Result<arke_remote::tg::RemoteDriveState, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .submit_phone_number(phone_number)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))?;
+        self.notify_auth_transition(&drive);
+        Ok(Self::drive_state_snapshot(&drive))
+    }
+
+    /// Submits the SMS/Telegram OTP verification code.
+    pub fn tg_submit_auth_code(
+        &self,
+        code: &str,
+    ) -> Result<arke_remote::tg::RemoteDriveState, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .submit_auth_code(code)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))?;
+        self.notify_auth_transition(&drive);
+        Ok(Self::drive_state_snapshot(&drive))
+    }
+
+    /// Submits the 2FA cloud password.
+    pub fn tg_submit_2fa_password(
+        &self,
+        password: &str,
+    ) -> Result<arke_remote::tg::RemoteDriveState, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .submit_2fa_password(password)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))?;
+        self.notify_auth_transition(&drive);
+        Ok(Self::drive_state_snapshot(&drive))
+    }
+
+    /// Requests QR authentication and returns the `tg://login?token=...` link.
+    pub fn tg_request_qr_login(&self) -> Result<String, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .request_qr_login()
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Polls TDLib updates for QR confirmation and returns the updated state.
+    pub fn tg_poll_auth_state(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<arke_remote::tg::RemoteDriveState, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let timeout_secs = Duration::from_millis(timeout_ms).as_secs_f64();
+        drive
+            .poll_auth_state(timeout_secs)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))?;
+        self.notify_auth_transition(&drive);
+        Ok(Self::drive_state_snapshot(&drive))
+    }
+
+    /// Fetches the authenticated user's profile (`getMe`).
+    pub fn tg_refresh_profile(
+        &self,
+    ) -> Result<arke_remote::tg_ffi::UserProfile, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .refresh_profile()
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Logs out of Telegram, unmounts virtual drive cleanly, wipes the account dir, and resets
+    /// the daemon to a signed-out state ready for a fresh sign-in.
+    pub fn tg_logout(
+        &self,
+        force: bool,
+    ) -> Result<arke_remote::tg::LogoutSummary, crate::proto::RemoteRpcError> {
+        let Some(drive) = self.telegram_drive() else {
+            let account_dir = self.account_dir.lock().clone().unwrap_or_default();
+            if !account_dir.as_os_str().is_empty() {
+                let _ = arke_remote::tg_store::DriveStore::wipe_account_dir(&account_dir);
+            }
+            self.swap_backend(Arc::new(IdleBackend::new(ConnectionState::SignedOut {
+                expired: false,
+            })));
+            return Ok(arke_remote::tg::LogoutSummary {
+                pending_uploads_discarded: 0,
+                tdlib_logged_out: false,
+                wiped_dir: account_dir,
+            });
+        };
+
+        let pending = match drive.pending_uploads_count() {
+            Ok(n) => n,
+            Err(arke_remote::error::RemoteError::NeedsLogin) => 0,
+            Err(err) => return Err(crate::proto::RemoteRpcError::from(&err)),
+        };
+        if pending > 0 && !force {
+            return Err(crate::proto::RemoteRpcError::Server(format!(
+                "cannot log out with {pending} pending upload(s); retry with force=true after user confirmation"
+            )));
+        }
+
+        {
+            let _op = self.mount_op_lock.lock();
+            let mount_mgr = self.mount.lock().take();
+            if let Some(mgr) = mount_mgr {
+                let _ = mgr.unmount();
+            }
+            self.auto_mount_attempted.store(false, Ordering::SeqCst);
+            self.user_unmounted.store(false, Ordering::SeqCst);
+        }
+        *self.writeback.lock() = None;
+        *self.folder_sync.lock() = None;
+        *self.smart_sync.lock() = None;
+        *self.vfs.lock() = None;
+        *self.telegram_drive.write() = None;
+        *self.backend.write() = Arc::new(IdleBackend::new(ConnectionState::SignedOut {
+            expired: false,
+        }));
+
+        let summary = drive
+            .logout(force)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))?;
+        drop(drive);
+        let _ = self.tg_reload_tdlib(None);
+        self.refresh_status(ErrorUpdate::Clear);
+        Ok(summary)
+    }
+
+    /// Updates online/offline connectivity on the attached `TelegramDrive`.
+    pub fn tg_set_online(&self, online: bool) -> Result<(), crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive.set_online(online);
+        self.refresh_status(ErrorUpdate::Keep);
+        let _ = self.cmd_tx.send(LoopCmd::Wake);
+        Ok(())
+    }
+
+    /// Ensures the private `ARC Drive` channel exists or is discovered.
+    pub fn tg_ensure_drive_channel(
+        &self,
+    ) -> Result<arke_remote::tg_ffi::DriveChannel, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .ensure_drive_channel()
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Synchronizes SQLite Metadata Cache with Telegram Manifest / channel history.
+    pub fn tg_sync(
+        &self,
+        now_ms: i64,
+    ) -> Result<arke_remote::tg::SyncReport, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let res = drive
+            .sync_at(now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
+
+    /// Scans Drive Channel history into virtual `/Inbox`.
+    pub fn tg_sync_inbox(&self, now_ms: i64) -> Result<usize, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .sync_inbox_at(now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Reconciles a missing Telegram message entry from SQLite.
+    pub fn tg_reconcile_missing_message(
+        &self,
+        drive_path: &str,
+        now_ms: i64,
+    ) -> Result<bool, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .reconcile_missing_message_at(drive_path, now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Flushes dirty Manifest mutations if batch/throttle thresholds are met.
+    pub fn tg_maybe_flush_manifest(
+        &self,
+        now_ms: i64,
+    ) -> Result<Option<arke_remote::tg::ManifestFlushResult>, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .maybe_flush_manifest_at(now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Immediately commits and pins the local Manifest to Telegram.
+    pub fn tg_flush_manifest_now(
+        &self,
+        now_ms: i64,
+    ) -> Result<arke_remote::tg::ManifestFlushResult, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .flush_manifest_now_at(now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Fetches thumbnail bytes for `drive_path`.
+    pub fn tg_thumbnail(
+        &self,
+        drive_path: &str,
+    ) -> Result<Option<Vec<u8>>, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .thumbnail(drive_path)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Downloads `drive_path` into Content Cache up to `max` bytes and returns its local path.
+    pub fn tg_fetch_to_cache(
+        &self,
+        drive_path: &str,
+        max: u64,
+    ) -> Result<String, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .fetch_to_cache(drive_path, max)
+            .map(|p| p.display().to_string())
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Creates a folder in metadata and triggers Manifest flush.
+    pub fn tg_mkdir(
+        &self,
+        drive_path: &str,
+        now_ms: i64,
+    ) -> Result<(), crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let res = drive
+            .mkdir_at(drive_path, now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
+
+    /// Renames or moves a file/folder subtree and triggers Manifest flush.
+    pub fn tg_rename(
+        &self,
+        from_path: &str,
+        to_path: &str,
+        now_ms: i64,
+    ) -> Result<(), crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let res = drive
+            .rename_at(from_path, to_path, now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
+
+    /// Soft-deletes a path into virtual Trash and triggers Manifest flush.
+    pub fn tg_move_to_trash(
+        &self,
+        drive_path: &str,
+        now_ms: i64,
+    ) -> Result<Vec<arke_remote::tg_store::TrashEntry>, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let res = drive
+            .move_to_trash_at(drive_path, now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
+
+    /// Restores a Trash entry and triggers Manifest flush.
+    pub fn tg_restore_from_trash(
+        &self,
+        trash_id: &str,
+        target_path_override: Option<&str>,
+        now_ms: i64,
+    ) -> Result<arke_remote::tg_store::DriveNode, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let res = drive
+            .restore_from_trash_at(trash_id, target_path_override, now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
+
+    /// Permanently deletes a single Trash entry (ref-counted Telegram deletion).
+    pub fn tg_permanently_delete_trash_entry(
+        &self,
+        trash_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let res = drive
+            .permanently_delete_trash_entry_at(trash_id, now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
+
+    /// Empties virtual Trash (ref-counted Telegram deletion).
+    pub fn tg_empty_trash(&self, now_ms: i64) -> Result<Vec<i64>, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let res = drive
+            .empty_trash_at(now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
+
+    /// Purges expired Trash entries older than `retention_ms`.
+    pub fn tg_purge_expired_trash(
+        &self,
+        now_ms: i64,
+        retention_ms: i64,
+    ) -> Result<arke_remote::tg::TrashPurgeReport, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive
+            .purge_expired_trash_at(now_ms, retention_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err))
+    }
+
+    /// Permanently deletes an active path bypassing Trash.
+    pub fn tg_permanent_delete(
+        &self,
+        drive_path: &str,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let res = drive
+            .permanent_delete_at(drive_path, now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
+
+    /// Sets whether the UI currently owns an active foreground upload batch.
+    pub fn tg_set_foreground_upload(
+        &self,
+        active: bool,
+    ) -> Result<(), crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        drive.set_remote_foreground_upload(active);
+        Ok(())
+    }
+
+    /// Signals cooperative cancellation for an active streamed `job_id` upload.
+    pub fn tg_cancel_upload(&self, job_id: i64) -> Result<(), crate::proto::RemoteRpcError> {
+        if let Some(flag) = self.active_upload_cancels.lock().get(&job_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(drive) = self.telegram_drive() {
+            let _ = drive.cancel_upload_job(job_id);
+        }
+        self.refresh_status(ErrorUpdate::Keep);
+        Ok(())
+    }
+
+    /// Processes a single queued upload job immediately with live byte progress streaming.
+    pub fn tg_process_upload_job(
+        &self,
+        job_id: i64,
+        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<arke_remote::tg::QueueStepOutcome, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            self.active_upload_cancels
+                .lock()
+                .insert(job_id, Arc::clone(&cancelled));
+        }
+        let _guard = ActiveUploadCancelGuard {
+            map: &self.active_upload_cancels,
+            job_id,
+        };
+        let observer = SyncdUploadObserver {
+            cancelled: &cancelled,
+            on_progress,
+        };
+        let res = drive
+            .process_upload_job_with_progress(job_id, Some(&observer))
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
+
+    /// Processes the next eligible job from the durable Upload Queue.
+    pub fn tg_process_upload_queue_once(
+        &self,
+        now_ms: i64,
+    ) -> Result<arke_remote::tg::QueueStepOutcome, crate::proto::RemoteRpcError> {
+        let drive = self.require_telegram_drive()?;
+        let res = drive
+            .process_upload_queue_once_at(now_ms)
+            .map_err(|err| crate::proto::RemoteRpcError::from(&err));
+        self.refresh_status(ErrorUpdate::Keep);
+        res
+    }
 }
 
 fn now_epoch_ms() -> i64 {

@@ -673,21 +673,26 @@ impl TgCoordinator {
         };
 
         if let Some(old) = old_drive {
-            let state = old.auth_state();
-            if !matches!(state, AuthState::Closed | AuthState::WaitTdlibParameters) {
-                if !matches!(state, AuthState::LoggingOut | AuthState::Closing) {
-                    let _ = old.client().close();
+            if !old.is_remote_proxy() {
+                let state = old.auth_state();
+                if !matches!(state, AuthState::Closed | AuthState::WaitTdlibParameters)
+                    && let Some(client) = old.client()
+                {
+                    if !matches!(state, AuthState::LoggingOut | AuthState::Closing) {
+                        let _ = client.close();
+                    }
+                    let _ = client.wait_until_closed(Duration::from_secs(3));
                 }
-                let _ = old.client().wait_until_closed(Duration::from_secs(3));
             }
             drop(old);
         }
 
-        let fresh = TelegramDrive::from_dynamic(
-            &self.search_config,
-            TelegramDriveConfig::new(&self.account_dir),
-        )
-        .map_err(|err| TgAuthError::Backend(err.to_string()))?;
+        let fresh = self
+            .open_drive(
+                &self.search_config,
+                TelegramDriveConfig::new(&self.account_dir),
+            )
+            .map_err(|err| TgAuthError::Backend(err.to_string()))?;
         let fresh = Arc::new(fresh);
         let mut guard = self.inner.lock();
         guard.drive = Some(Arc::clone(&fresh));
@@ -741,6 +746,26 @@ impl TgCoordinator {
     /// Loads `TelegramDrive` dynamically if not already loaded. When `allow_auto_download` is
     /// `true` and `tdjson.dll` / `libtdjson.so` cannot be found on disk, automatically downloads
     /// and verifies the pinned prebuilt library into [`managed_tdlib_dir`] and retries loading.
+    fn open_drive(
+        &self,
+        search: &TdLibSearchConfig,
+        config: TelegramDriveConfig,
+    ) -> arke_remote::RemoteResult<TelegramDrive> {
+        use arke_remote::tg::TelegramDriveRemote as _;
+        if self.status_tx.is_some() && crate::syncd_bridge::ensure_syncd_running() {
+            let proxy = Arc::new(crate::syncd_bridge::DaemonTelegramProxy::default());
+            if proxy.remote_state().is_err() {
+                let tdlib_dir = search
+                    .configured_path
+                    .as_deref()
+                    .or_else(|| search.extra_search_dirs.first().map(PathBuf::as_path));
+                proxy.reload_tdlib(tdlib_dir)?;
+            }
+            return TelegramDrive::with_remote_proxy(proxy, config);
+        }
+        TelegramDrive::from_dynamic(search, config)
+    }
+
     fn ensure_drive_loaded(
         self: &Arc<Self>,
         allow_auto_download: bool,
@@ -765,7 +790,7 @@ impl TgCoordinator {
         }
 
         let config = TelegramDriveConfig::new(&self.account_dir);
-        match TelegramDrive::from_dynamic(&self.search_config, config.clone()) {
+        match self.open_drive(&self.search_config, config.clone()) {
             Ok(drive) => {
                 let drive = Arc::new(drive);
                 let mut guard = self.inner.lock();
@@ -793,7 +818,7 @@ impl TgCoordinator {
                         if !search.extra_search_dirs.contains(&target_dir) {
                             search.extra_search_dirs.insert(0, target_dir);
                         }
-                        match TelegramDrive::from_dynamic(&search, config) {
+                        match self.open_drive(&search, config) {
                             Ok(drive) => {
                                 let drive = Arc::new(drive);
                                 let mut guard = self.inner.lock();
@@ -921,9 +946,10 @@ impl TgCoordinator {
             remotes.set_telegram(Some(Arc::clone(drive)));
         }
 
-        // Start the background worker if not already running (only for live runtimes with a
-        // status channel; unit tests with injected mocks control worker lifecycle themselves).
-        if self.status_tx.is_some() {
+        // Start the in-app background worker only in standalone mode (when `arke-syncd` is not
+        // active); when proxying to `arke-syncd`, the daemon owns upload draining and manifest
+        // commits so the two processes never race.
+        if self.status_tx.is_some() && !drive.is_remote_proxy() {
             let mut guard = self.inner.lock();
             if guard.worker.is_none() {
                 let weak = Arc::downgrade(self);
@@ -966,7 +992,7 @@ impl TgCoordinator {
         if recreate_drive && self.inner.lock().dynamic_factory {
             let old_drive = self.inner.lock().drive.take();
             drop(old_drive);
-            if let Ok(fresh) = TelegramDrive::from_dynamic(
+            if let Ok(fresh) = self.open_drive(
                 &self.search_config,
                 TelegramDriveConfig::new(&self.account_dir),
             ) {
@@ -996,7 +1022,7 @@ impl TgCoordinator {
         drop(guard);
 
         if should_recreate
-            && let Ok(fresh) = TelegramDrive::from_dynamic(
+            && let Ok(fresh) = self.open_drive(
                 &self.search_config,
                 TelegramDriveConfig::new(&self.account_dir),
             )
@@ -1052,7 +1078,7 @@ impl TgCoordinator {
         // Recreate a clean TDLib client when running dynamically so the user can immediately sign
         // in again without restarting ARC Drive (TDLib closes a client instance after `logOut`).
         if dynamic_factory {
-            match TelegramDrive::from_dynamic(
+            match self.open_drive(
                 &self.search_config,
                 TelegramDriveConfig::new(&self.account_dir),
             ) {

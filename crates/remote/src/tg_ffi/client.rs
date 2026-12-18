@@ -1063,6 +1063,10 @@ impl TdClient {
         self.await_sent_message_with_progress(method, provisional, 0, timeout, None)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "waits across provisional send confirmations, upload progress, and cancellation"
+    )]
     fn await_sent_message_with_progress(
         &self,
         method: &str,
@@ -1272,10 +1276,7 @@ impl TdClient {
             // client's state.
             return None;
         }
-        let extra_key = msg
-            .get("@extra")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let extra_key = msg.get("@extra").and_then(Value::as_str).map(str::to_owned);
 
         let msg_type = msg.get("@type").and_then(Value::as_str).unwrap_or("");
         let new_auth = if msg_type == "updateAuthorizationState" {
@@ -2196,8 +2197,8 @@ mod tests {
                 "@type": "updateNewMessage",
                 "message": {
                     "@type": "message",
-                    "id": i as i64,
-                    "chat_id": -100_431_809_0518_i64
+                    "id": i64::try_from(i).unwrap_or(0),
+                    "chat_id": -1_004_318_090_518_i64
                 }
             }));
         }

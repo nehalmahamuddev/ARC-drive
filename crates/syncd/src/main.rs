@@ -136,10 +136,20 @@ struct VirtualDriveBundle {
 }
 
 fn build_backend(account_dir: PathBuf) -> (Arc<dyn SyncBackend>, Option<VirtualDriveBundle>) {
+    build_backend_with_extra(account_dir, None)
+}
+
+fn build_backend_with_extra(
+    account_dir: PathBuf,
+    extra_tdlib_dir: Option<&std::path::Path>,
+) -> (Arc<dyn SyncBackend>, Option<VirtualDriveBundle>) {
     let has_cached_session = account_dir.join(SESSION_MARKER_FILE).is_file()
         && account_dir.join("metadata.db").is_file();
     let cfg = TelegramDriveConfig::new(account_dir);
-    let search = tdlib_search_config();
+    let mut search = tdlib_search_config();
+    if let Some(dir) = extra_tdlib_dir {
+        search.extra_search_dirs.insert(0, dir.to_path_buf());
+    }
 
     match TelegramDrive::from_dynamic(&search, cfg) {
         Ok(drive) => {
@@ -189,6 +199,11 @@ fn build_backend(account_dir: PathBuf) -> (Arc<dyn SyncBackend>, Option<VirtualD
 }
 
 fn run_daemon(args: &[String]) -> ExitCode {
+    #[cfg(windows)]
+    if arke_platform::windows::redirection_guard::restart_unguarded(|| false) {
+        return ExitCode::SUCCESS;
+    }
+
     let endpoint = arg_value(args, "--pipe").map_or_else(default_endpoint, str::to_owned);
     let account_dir =
         arg_value(args, "--account-dir").map_or_else(default_account_dir, PathBuf::from);
@@ -206,53 +221,25 @@ fn run_daemon(args: &[String]) -> ExitCode {
     let (backend, vfs_bundle) = build_backend(account_dir.clone());
     let daemon = SyncDaemon::start(backend, DEFAULT_SYNC_TICK);
     if let Some(bundle) = vfs_bundle {
-        let daemon_err_wb = Arc::clone(&daemon);
-        let writeback = Arc::new(WritebackCoordinator::with_defaults(
-            Arc::new(TelegramWritebackSink::new(Arc::clone(&bundle.drive))),
-            Arc::new(move |entry| {
-                let _ = daemon_err_wb.record_error(entry);
-            }),
-        ));
-        let vfs_for_release = Arc::clone(&bundle.vfs);
-        writeback.set_on_staging_released(Arc::new(move |drive_path| {
-            vfs_for_release.clear_active_staging(drive_path);
-        }));
-        bundle
-            .vfs
-            .set_write_observer(Arc::clone(&writeback) as Arc<dyn VfsWriteObserver>);
-        daemon.attach_vfs(bundle.vfs);
-        daemon.attach_writeback_coordinator(writeback);
-
-        let daemon_err_fs = Arc::clone(&daemon);
-        let folder_sync = Arc::new(LocalFolderSyncManager::with_defaults(
-            Arc::new(
-                TelegramFolderSyncBackend::new(Arc::clone(&bundle.drive))
-                    .with_transfer_meter(bundle.meter),
-            ),
-            Some(account_dir.join("folder_sync_state.json")),
-            Some(account_dir.join("sync_folders.json")),
-            Arc::new(move |entry| {
-                let _ = daemon_err_fs.record_error(entry);
-            }),
-        ));
-        daemon.attach_folder_sync_manager(folder_sync);
-
-        let smart_err_daemon = Arc::clone(&daemon);
-        let smart_sync = Arc::new(SmartSyncManager::with_defaults(
-            Arc::new(TelegramSmartSyncBackend::new(bundle.drive)),
-            Arc::new(move |entry| {
-                let _ = smart_err_daemon.record_error(entry);
-            }),
-        ));
-        daemon.attach_smart_sync_manager(smart_sync);
-        daemon.attach_mount_manager(bundle.mount);
-        daemon.set_account_dir(account_dir.clone());
-        let preferred_letter = load_configured_drive_letter(
-            &account_dir,
-            arke_platform::paths::settings_file().as_deref(),
-        );
-        daemon.enable_auto_mount(preferred_letter);
+        attach_live_bundle(&daemon, &account_dir, bundle);
     }
+    let weak_daemon = Arc::downgrade(&daemon);
+    let reload_account_dir = account_dir;
+    daemon.set_tdlib_reload_hook(move |extra_dir| {
+        let Some(daemon) = weak_daemon.upgrade() else {
+            return Err("daemon is shutting down".to_owned());
+        };
+        if daemon.telegram_drive().is_some() {
+            return Ok(());
+        }
+        let (backend, vfs_bundle) = build_backend_with_extra(reload_account_dir.clone(), extra_dir);
+        let Some(bundle) = vfs_bundle else {
+            return Err("TDLib shared library could not be loaded by arke-syncd".to_owned());
+        };
+        daemon.swap_backend(backend);
+        attach_live_bundle(&daemon, &reload_account_dir, bundle);
+        Ok(())
+    });
     let server = IpcServer::new(Arc::clone(&daemon), &endpoint);
     log::info!("arke-syncd listening on {endpoint}");
 
@@ -262,6 +249,60 @@ fn run_daemon(args: &[String]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => fail(&format!("IPC server exited with error: {err}")),
     }
+}
+
+fn attach_live_bundle(
+    daemon: &Arc<SyncDaemon>,
+    account_dir: &std::path::Path,
+    bundle: VirtualDriveBundle,
+) {
+    daemon.attach_telegram_drive(Arc::clone(&bundle.drive));
+    let daemon_err_wb = Arc::clone(daemon);
+    let writeback = Arc::new(WritebackCoordinator::with_defaults(
+        Arc::new(TelegramWritebackSink::new(Arc::clone(&bundle.drive))),
+        Arc::new(move |entry| {
+            let _ = daemon_err_wb.record_error(entry);
+        }),
+    ));
+    let vfs_for_release = Arc::clone(&bundle.vfs);
+    writeback.set_on_staging_released(Arc::new(move |drive_path| {
+        vfs_for_release.clear_active_staging(drive_path);
+    }));
+    bundle
+        .vfs
+        .set_write_observer(Arc::clone(&writeback) as Arc<dyn VfsWriteObserver>);
+    daemon.attach_vfs(bundle.vfs);
+    daemon.attach_writeback_coordinator(writeback);
+
+    let daemon_err_fs = Arc::clone(daemon);
+    let folder_sync = Arc::new(LocalFolderSyncManager::with_defaults(
+        Arc::new(
+            TelegramFolderSyncBackend::new(Arc::clone(&bundle.drive))
+                .with_transfer_meter(bundle.meter),
+        ),
+        Some(account_dir.join("folder_sync_state.json")),
+        Some(account_dir.join("sync_folders.json")),
+        Arc::new(move |entry| {
+            let _ = daemon_err_fs.record_error(entry);
+        }),
+    ));
+    daemon.attach_folder_sync_manager(folder_sync);
+
+    let smart_err_daemon = Arc::clone(daemon);
+    let smart_sync = Arc::new(SmartSyncManager::with_defaults(
+        Arc::new(TelegramSmartSyncBackend::new(bundle.drive)),
+        Arc::new(move |entry| {
+            let _ = smart_err_daemon.record_error(entry);
+        }),
+    ));
+    daemon.attach_smart_sync_manager(smart_sync);
+    daemon.attach_mount_manager(bundle.mount);
+    daemon.set_account_dir(account_dir.to_path_buf());
+    let preferred_letter = load_configured_drive_letter(
+        account_dir,
+        arke_platform::paths::settings_file().as_deref(),
+    );
+    daemon.enable_auto_mount(preferred_letter);
 }
 
 fn run_client_cmd(cmd: ClientCommand, args: &[String]) -> ExitCode {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
+use serde::{Deserialize, Serialize};
 
 use super::dedup::DedupMatch;
 use super::error::{StoreError, StoreResult};
@@ -24,7 +25,7 @@ use super::schema::{with_conn, with_tx};
 pub const DEFAULT_SEARCH_LIMIT: usize = 200;
 
 /// An active folder or File Reference stored in the local SQLite Metadata Cache.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveNode {
     /// Canonical Drive path (e.g. `"/Docs"` or `"/Docs/report.pdf"`).
     pub path: String,
@@ -1331,33 +1332,30 @@ fn purge_trash_rows_tx(
     cutoff_ms: Option<i64>,
     now_ms: i64,
 ) -> StoreResult<TrashPurgeSummary> {
-    let candidates: BTreeSet<i64> = match cutoff_ms {
-        Some(cutoff) => {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT telegram_message_id
-                 FROM trash_entries
-                 WHERE deleted_at <= ?1 AND telegram_message_id IS NOT NULL",
-            )?;
-            let rows = stmt.query_map([cutoff], |r| r.get::<_, i64>(0))?;
-            let mut set = BTreeSet::new();
-            for r in rows {
-                set.insert(r?);
-            }
-            set
+    let candidates: BTreeSet<i64> = if let Some(cutoff) = cutoff_ms {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT telegram_message_id
+             FROM trash_entries
+             WHERE deleted_at <= ?1 AND telegram_message_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([cutoff], |r| r.get::<_, i64>(0))?;
+        let mut set = BTreeSet::new();
+        for r in rows {
+            set.insert(r?);
         }
-        None => {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT telegram_message_id
-                 FROM trash_entries
-                 WHERE telegram_message_id IS NOT NULL",
-            )?;
-            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-            let mut set = BTreeSet::new();
-            for r in rows {
-                set.insert(r?);
-            }
-            set
+        set
+    } else {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT telegram_message_id
+             FROM trash_entries
+             WHERE telegram_message_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        let mut set = BTreeSet::new();
+        for r in rows {
+            set.insert(r?);
         }
+        set
     };
 
     let purged_entries = match cutoff_ms {

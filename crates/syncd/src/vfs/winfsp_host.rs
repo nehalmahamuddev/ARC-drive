@@ -414,7 +414,11 @@ impl VolumeMounter for WinFspMounter {
         letter: DriveLetter,
         vfs: Arc<ArcDriveVfs>,
     ) -> Result<Box<dyn MountedVolume>, MountError> {
-        winfsp::winfsp_init_or_die();
+        // `winfsp_init()` initializes process-global WinFsp delay-load dispatch
+        // and returns `Err(ERROR_DELAY_LOAD_FAILED)` cleanly if the DLL is absent.
+        winfsp::winfsp_init().map_err(|err| {
+            MountError::DriverUnavailable(format!("WinFsp driver DLL unavailable: {err}"))
+        })?;
         let writable = vfs.is_writable();
         let ctx = ArcDriveWinFspContext::new(vfs)?;
         let mut params = VolumeParams::new();

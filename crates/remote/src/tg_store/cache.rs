@@ -217,7 +217,7 @@ impl ContentCache {
                     |row| row.get(0),
                 )
                 .optional()?;
-            if !entry_pinned.is_some_and(|v| v != 0) {
+            if entry_pinned.is_none_or(|v| v == 0) {
                 return Ok(false);
             }
             let tracked_total: i64 = conn.query_row(
