@@ -69,7 +69,7 @@ windows = "0.62"
 windows-core = "0.62"
 # The lists WinRT calls take (`IIterable`), which `windows` uses but doesn't pass on
 windows-collections = "0.3"
-notify = "8"
+notify = "9"
 flume = "0.12"
 # Search index scan threads, kept between queries (already in the build through image and gpui)
 rayon-core = "1"
