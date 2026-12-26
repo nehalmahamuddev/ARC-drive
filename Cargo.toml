@@ -64,7 +64,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 # Its Windows platform (patched, see `[patch.crates-io]`): Arke takes dropped virtual files from it
 gpui_windows = { package = "gpui-pre-windows", version = "=0.3.14" }
 
-windows = "0.62"
+windows = "0.101"
 # `#[implement]` expands to ::windows_core; keep in step with `windows`
 windows-core = "0.62"
 # The lists WinRT calls take (`IIterable`), which `windows` uses but doesn't pass on
