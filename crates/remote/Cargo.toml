@@ -19,7 +19,7 @@ rust-i18n.workspace = true
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2"] }
 ring = "0.17"
 num-bigint = "0.5"
-russh-sftp = "3"
+russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 # PROPFIND responses
 roxmltree = "0.21"
